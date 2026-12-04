@@ -1,0 +1,78 @@
+//! Query text: ё folded into е (unicode61 lowercases but does not fold it), and
+//! words turned into FTS5 terms, stemmed to a prefix with Snowball (Russian and
+//! English). Adapted from solograph's text.rs (github.com/fortunto2/solograph).
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use rust_stemmers::{Algorithm, Stemmer};
+
+static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\w+").expect("static regex"));
+static RU: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::Russian));
+static EN: LazyLock<Stemmer> = LazyLock::new(|| Stemmer::create(Algorithm::English));
+
+pub fn fold(text: &str) -> String {
+    text.replace('ё', "е").replace('Ё', "Е")
+}
+
+/// Any of the words: an FTS5 OR-query. BM25 ranks more and rarer matches higher.
+pub fn match_expression(query: &str) -> String {
+    unique_terms(query).join(" OR ")
+}
+
+/// Every word required: the first, stricter pass of a search.
+pub fn all_terms(text: &str) -> String {
+    unique_terms(text).join(" AND ")
+}
+
+fn unique_terms(text: &str) -> Vec<String> {
+    let folded = fold(&text.to_lowercase());
+    let mut terms: Vec<String> = Vec::new();
+    for m in WORD.find_iter(&folded) {
+        let t = term(m.as_str());
+        if !terms.contains(&t) {
+            terms.push(t);
+        }
+    }
+    terms
+}
+
+/// Short words and words with digits stay whole; the rest become the longest
+/// prefix the word shares with its stem ("invoices" → "invoic"*), since a
+/// Snowball stem is not always a prefix and a prefix query needs one.
+fn term(token: &str) -> String {
+    if token.chars().count() < 3 || token.chars().any(char::is_numeric) {
+        return format!("\"{token}\"");
+    }
+    let cyrillic = token.chars().any(|c| ('а'..='я').contains(&c));
+    let stemmed = if cyrillic {
+        RU.stem(token)
+    } else {
+        EN.stem(token)
+    };
+    let prefix: String = stemmed
+        .chars()
+        .zip(token.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a)
+        .collect();
+    if prefix.chars().count() >= 3 {
+        format!("\"{prefix}\"*")
+    } else {
+        format!("\"{token}\"")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terms_stem_fold_and_keep_short_words() {
+        assert_eq!(all_terms("Счёт invoices"), "\"счет\"* AND \"invoic\"*");
+        assert_eq!(
+            match_expression("песочнице 2026 ai"),
+            "\"песочниц\"* OR \"2026\" OR \"ai\""
+        );
+    }
+}

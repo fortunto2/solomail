@@ -1,0 +1,28 @@
+# A tag `vX.Y.Z` builds the macOS (Apple silicon) binary and publishes a release:
+#   curl -fL -o ~/.solo/bin/solomail \
+#     https://github.com/fortunto2/solomail/releases/latest/download/solomail-macos-arm64
+# The release stays a draft until the binary is attached, so `latest` never
+# points at a release without one. macOS only: tokens live in the Keychain.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Smoke test and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/solomail solomail-macos-arm64
+          ./solomail-macos-arm64 --version
+          gh release create "$GITHUB_REF_NAME" --draft --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          gh release upload "$GITHUB_REF_NAME" solomail-macos-arm64 --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false

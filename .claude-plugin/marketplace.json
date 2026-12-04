@@ -1,0 +1,22 @@
+{
+  "name": "solomail",
+  "description": "A local, read-only Gmail index for coding agents.",
+  "owner": {
+    "name": "Rustam Salavatov",
+    "url": "https://github.com/fortunto2"
+  },
+  "plugins": [
+    {
+      "name": "solomail",
+      "source": "./",
+      "description": "Search your Gmail boxes offline: skill + MCP server",
+      "version": "0.1.0",
+      "author": {
+        "name": "Rustam Salavatov",
+        "url": "https://github.com/fortunto2"
+      },
+      "license": "MIT",
+      "category": "productivity"
+    }
+  ]
+}
