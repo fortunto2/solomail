@@ -5,6 +5,50 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
+/// What a client cannot rely on in a tools/list answer: a tool with no annotations
+/// (the spec then reads it as destructive, and some clients prompt only on an
+/// explicit `destructiveHint: true`), no readOnlyHint or openWorldHint, or a
+/// writer without an explicit destructiveHint.
+fn annotation_gaps(tools: &Value) -> Vec<String> {
+    tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| {
+            let a = &t["annotations"];
+            let gap = if !a.is_object() {
+                "no annotations"
+            } else if !a["readOnlyHint"].is_boolean() {
+                "no readOnlyHint"
+            } else if a["readOnlyHint"] == false && !a["destructiveHint"].is_boolean() {
+                "writes but no explicit destructiveHint"
+            } else if !a["openWorldHint"].is_boolean() {
+                "no openWorldHint"
+            } else {
+                return None;
+            };
+            Some(format!("{}: {gap}", t["name"].as_str().unwrap_or("?")))
+        })
+        .collect()
+}
+
+#[test]
+fn annotation_gaps_sees_a_missing_or_partial_annotation() {
+    let tools = json!([
+        {"name": "bare"},
+        {"name": "writer", "annotations": {"readOnlyHint": false, "openWorldHint": false}},
+        {"name": "reader", "annotations": {"readOnlyHint": true, "openWorldHint": false}},
+        {"name": "safe_writer", "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}},
+    ]);
+    assert_eq!(
+        annotation_gaps(&tools),
+        [
+            "bare: no annotations",
+            "writer: writes but no explicit destructiveHint"
+        ]
+    );
+}
+
 #[test]
 fn mcp_lists_both_tools_and_answers_on_an_empty_index() {
     let dir = tempfile::tempdir().unwrap();
@@ -55,6 +99,8 @@ fn mcp_lists_both_tools_and_answers_on_an_empty_index() {
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert_eq!(names.len(), 4, "{names:?}");
+    let gaps = annotation_gaps(&tools["result"]["tools"]);
+    assert!(gaps.is_empty(), "{gaps:#?}");
     assert!(names.contains(&"mail_graph") && names.contains(&"mail_inbox"));
     assert!(names.contains(&"mail_search") && names.contains(&"mail_people"));
     let hit = rpc(
