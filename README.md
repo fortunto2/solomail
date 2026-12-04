@@ -152,8 +152,11 @@ sizes (a selector cannot be listed, only guessed; a `*._domainkey` wildcard is d
 ignored). RSA under 1024 bits can be factored for about a hundred dollars of cloud time; 1024
 has been below RFC 8301's floor since 2018. Your own domains are checked by default (freemail is
 the provider's business); `--contacts 25` checks your top correspondents', `solomail auth
-example.com` any domain. Keys one provider publishes for many customers can be flagged from
-`~/.solo/mail/shared-keys.json` (sha256 of the RSA modulus → advice).
+example.com` any domain. Keys one provider publishes for many customers (three 1024-bit keys,
+each in over 20,000 domains' DNS) are flagged from the census's public list: a copy is built
+in, and a newer one is fetched at most once a week from
+[shared-keys.json](https://github.com/SuperDuperAi/dkim-census-2026/blob/main/shared-keys.json)
+(`SOLOMAIL_SHARED_KEYS_URL=off` stops it).
 
 ## Search and people
 

@@ -6,9 +6,10 @@
 //! The method is the one of the DKIM census (SuperDuperAI, December 2026,
 //! `mail-auth-check`): a key under 1024 bits can be factored for about a hundred
 //! dollars of cloud time; 1024-bit RSA has been below RFC 8301's floor since
-//! 2018; keys that one provider publishes for many customers are listed in
-//! `~/.solo/mail/shared-keys.json` (sha256 of the RSA modulus → what to do),
-//! when that file is there.
+//! 2018. Keys that one provider publishes for many customers come from the
+//! census's public list (`shared-keys.json`): a copy is built in, and a newer
+//! one is fetched at most once a week into `~/.solo/mail/shared-keys.json`.
+//! `SOLOMAIL_SHARED_KEYS_URL` points elsewhere; `off` stops the fetch.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -254,13 +255,74 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// sha256 of a modulus → what to do about that shared key.
-pub fn shared_keys() -> HashMap<String, String> {
-    let path = crate::db_path().with_file_name("shared-keys.json");
-    std::fs::read_to_string(path)
+pub const SHARED_KEYS_URL: &str =
+    "https://raw.githubusercontent.com/SuperDuperAi/dkim-census-2026/main/shared-keys.json";
+const BUNDLED: &str = include_str!("shared-keys.json");
+const WEEK: u64 = 7 * 86_400;
+
+/// A list as the census publishes it: `keys` maps sha256 of a modulus to
+/// `{provider, selector, bits, domains, advice}`. Anything else is not a list.
+fn parse_list(text: &str) -> Option<HashMap<String, String>> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let keys = v["keys"].as_object()?;
+    let out: HashMap<String, String> = keys
+        .iter()
+        .filter(|(fp, _)| fp.len() == 64 && fp.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter_map(|(fp, k)| Some((fp.to_lowercase(), k["advice"].as_str()?.to_string())))
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Fetch a newer list when the cached one is a week old. Quiet on failure:
+/// the cached or built-in list stands.
+fn refresh_list(cache: &std::path::Path) {
+    let url = std::env::var("SOLOMAIL_SHARED_KEYS_URL").unwrap_or_else(|_| SHARED_KEYS_URL.into());
+    if url == "off" {
+        return;
+    }
+    let age = std::fs::metadata(cache)
+        .and_then(|m| m.modified())
         .ok()
-        .and_then(|t| serde_json::from_str::<HashMap<String, String>>(&t).ok())
-        .unwrap_or_default()
+        .and_then(|t| t.elapsed().ok())
+        .map_or(u64::MAX, |d| d.as_secs());
+    if age < WEEK {
+        return;
+    }
+    let ok = agent()
+        .get(&url)
+        .call()
+        .ok()
+        .filter(|r| r.status() == 200)
+        .and_then(|mut r| r.body_mut().read_to_string().ok())
+        .filter(|t| parse_list(t).is_some());
+    match ok {
+        Some(text) => {
+            let _ = std::fs::write(cache, text);
+        }
+        // Not there (yet), or offline: try again in a week, not on every run.
+        None if cache.exists() => {
+            let _ = std::fs::File::options()
+                .append(true)
+                .open(cache)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+        }
+        None => {}
+    }
+}
+
+/// sha256 of a modulus → what to do about that shared key: the built-in
+/// list, updated by the fetched one.
+pub fn shared_keys() -> HashMap<String, String> {
+    let cache = crate::db_path().with_file_name("shared-keys.json");
+    refresh_list(&cache);
+    let mut out = parse_list(BUNDLED).unwrap_or_default();
+    if let Some(newer) = std::fs::read_to_string(&cache)
+        .ok()
+        .and_then(|t| parse_list(&t))
+    {
+        out.extend(newer);
+    }
+    out
 }
 
 /// Check one domain: the census's rules, in its words.
@@ -419,6 +481,16 @@ pub fn contact_domains(db: &rusqlite::Connection, n: usize) -> Result<Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_built_in_list_parses_and_junk_is_no_list() {
+        let l = parse_list(BUNDLED).unwrap();
+        assert_eq!(l.len(), 3);
+        assert!(l.values().all(|a| !a.is_empty()));
+        assert!(parse_list("{}").is_none());
+        assert!(parse_list(r#"{"keys": {"not-a-hash": {"advice": "x"}}}"#).is_none());
+        assert!(parse_list("<html>404</html>").is_none());
+    }
 
     #[test]
     fn txt_answers_are_joined_and_tags_read() {

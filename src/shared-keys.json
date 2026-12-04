@@ -1,0 +1,31 @@
+{
+ "about": "RSA keys one provider publishes in many customers' DNS: forging mail with one forges it for every domain on it. Key: sha256 of the RSA modulus (big-endian, no leading zeros). Domains: Tranco top-1M scan of the date in `seen`. No domain lists, by design.",
+ "source": "https://github.com/SuperDuperAi/dkim-census-2026",
+ "updated": "2026-12-04",
+ "keys": {
+  "250a14c258c3d807cf52f88deeb866259205097bd7b52a1612a9e1a76038514f": {
+   "provider": "Mailchimp/Mandrill",
+   "selector": "mandrill",
+   "bits": 1024,
+   "domains": 27153,
+   "seen": "2026-12-04",
+   "advice": "Mailchimp/Mandrill legacy `mandrill` record (27,153 domains). Mandrill no longer signs with it: delete the record."
+  },
+  "413bf06adbef1c63b77d939fbde81feb08bbc0de826f9547c7118f72131d5f55": {
+   "provider": "Mailchimp",
+   "selector": "k1",
+   "bits": 1024,
+   "domains": 23851,
+   "seen": "2026-12-04",
+   "advice": "Mailchimp `k1` (CNAME to dkim.mcsv.net, 23,851 domains). Only Mailchimp can rotate it; k2/k3 are 2048-bit."
+  },
+  "3d0ad0e10f84d375fdc3887ff5dfa72a53fdc436f2dbd866544646f78c9a6f1f": {
+   "provider": "Brevo",
+   "selector": "mail",
+   "bits": 1024,
+   "domains": 20848,
+   "seen": "2026-12-04",
+   "advice": "Brevo (ex-Sendinblue) copied `mail` record (20,848 domains). Re-authenticate the domain in Brevo, or delete it if unused."
+  }
+ }
+}
