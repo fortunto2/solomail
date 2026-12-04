@@ -11,6 +11,7 @@ pub mod google;
 pub mod graph;
 pub mod inbox;
 pub mod judge;
+pub mod keystore;
 pub mod mcp;
 pub mod parse;
 mod paths;

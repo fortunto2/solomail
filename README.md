@@ -37,7 +37,11 @@ minute per user, about 3 full messages a second; an older project ran at 18.
 
 ## Install
 
-macOS (tokens live in the Keychain):
+macOS or Linux. Tokens and keys live in the OS keystore, the way `solo secret` keeps them:
+the macOS Keychain (`security`), libsecret on Linux (`secret-tool`), or, where neither exists,
+`SECRETS_BACKEND=file SECRETS_FILE_STORE=<dir>` (one 0600 file per item). Item: service
+`solomail`, account = the mailbox name. The release binary is for Apple silicon; elsewhere
+use `cargo install`.
 
 ```bash
 curl -fL -o ~/.solo/bin/solomail --create-dirs \
@@ -76,7 +80,7 @@ solomail sync                          # first time: everything; later: what cha
 ```
 
 `--from-gws` reads gws's refresh token with `gws auth export --unmasked` and pipes it straight
-into the Keychain; nothing is printed. gws usually holds a wide grant (Drive, Calendar,
+into the keystore; nothing is printed. gws usually holds a wide grant (Drive, Calendar,
 `gmail.modify`). Every access token solomail makes from it is narrowed at refresh to
 `gmail.readonly`, or to `gmail.modify` alone when the grant has no `gmail.readonly` (Google
 narrows only to scopes granted verbatim), and a token that comes back wider is refused. solomail
@@ -129,7 +133,7 @@ solomail unsubscribe news@x.example --yes # RFC 8058 one-click; a mailto: link i
 message (reply, read, archive, unsubscribe, trash) and how much it matters; `solomail judge`
 labels your top correspondents (client, partner, vendor, government...). It sends the sender,
 the subject and the first 1,500 characters of the body, so it is off unless you ask. Key:
-`TYPESAFE_API_KEY` or the Keychain item `typesafe-api-key`; `TYPESAFE_BASE_URL` points it at a
+`TYPESAFE_API_KEY` or the keystore item `typesafe-api-key`; `TYPESAFE_BASE_URL` points it at a
 local server that speaks the same format. Verdicts are stored, so a message is asked about once.
 The model's importance weighs more than its action: a security alert is "archive" and still
 matters, and nothing with an important label or a high importance is suggested for the trash.

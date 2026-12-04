@@ -25,8 +25,8 @@ pub const USAGE: &str =
   solomail auth [DOMAIN..] [--contacts N] SPF, DMARC and DKIM key sizes of your domains
                                           (or of your N top correspondents' domains)
 
-  solomail login --account A|all          browser consent, refresh token into the macOS
-           [--from-gws] [--write]         Keychain; --from-gws takes gws's token; --write
+  solomail login --account A|all          browser consent, refresh token into the OS
+           [--from-gws] [--write]         keystore; --from-gws takes gws's token; --write
                                           asks for gmail.modify (needed by --yes commands)
   solomail sync [--account A]             full import the first time (resumable), then
            [-n N] [--workers N] [--rate R]  incremental from Gmail's history
@@ -113,7 +113,11 @@ fn login(a: &Args) -> Result<()> {
         } else {
             google::login(&acct, a.on("write"))?
         };
-        println!("{}: {email}, token in the Keychain", acct.name);
+        println!(
+            "{}: {email}, token in the {}",
+            acct.name,
+            crate::keystore::backend()?.name()
+        );
     }
     Ok(())
 }

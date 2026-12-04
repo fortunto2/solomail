@@ -4,7 +4,6 @@
 //! `client_secret.json`, read where it lies, never copied). Every write to a
 //! mailbox stays in gws.
 
-use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -64,56 +63,21 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-// ---- Keychain, through /usr/bin/security --------------------------------------
+// ---- The refresh token, in the OS keystore (see keystore.rs) ------------------
 
 /// The stored refresh token, None when there is none.
 pub fn keychain_get(account: &str) -> Result<Option<String>> {
-    let out = Command::new("security")
-        .args([
-            "find-generic-password",
-            "-s",
-            KEYCHAIN_SERVICE,
-            "-a",
-            account,
-            "-w",
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .context("running security(1)")?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|t| !t.is_empty()))
+    crate::keystore::backend()?.get(KEYCHAIN_SERVICE, Some(account))
 }
 
-/// Store a refresh token. It goes through `security -i` on stdin, so it never
-/// appears in a process list the way an argv value would.
+/// Store a refresh token: on stdin or into a 0600 file, never argv.
 pub fn keychain_set(account: &str, token: &str) -> Result<()> {
-    let safe = |s: &str| {
-        !s.is_empty()
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./~+=".contains(c))
-    };
-    if !safe(token) || !safe(account) {
-        bail!("refusing to store a token or account name with unexpected characters");
-    }
-    let mut child = Command::new("security")
-        .arg("-i")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("running security(1)")?;
-    writeln!(
-        child.stdin.take().expect("piped"),
-        "add-generic-password -U -s {KEYCHAIN_SERVICE} -a {account} -l \"solomail {account}\" -w \"{token}\""
-    )?;
-    let out = child.wait_with_output()?;
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() || err.contains("rror") {
-        bail!("Keychain write failed: {}", err.trim());
-    }
-    Ok(())
+    crate::keystore::backend()?.set(
+        KEYCHAIN_SERVICE,
+        account,
+        &format!("solomail {account}"),
+        token,
+    )
 }
 
 // ---- OAuth login -------------------------------------------------------------

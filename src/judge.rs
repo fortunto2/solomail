@@ -3,12 +3,11 @@
 //! mail on the machine). Off unless asked (`--judge`): it sends the sender,
 //! subject and the first lines of a message to that server.
 //!
-//! Key: TYPESAFE_API_KEY, else the Keychain item `typesafe-api-key`.
+//! Key: TYPESAFE_API_KEY, else the keystore item `typesafe-api-key` (any account).
 //! Server: TYPESAFE_BASE_URL (default https://api.typesafe.ai), model
 //! TYPESAFE_MODEL (default jev-latest). Answers are stored (`verdicts`,
 //! `kinds`), so a message or a person is asked about once.
 
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
@@ -79,16 +78,10 @@ impl Judge {
             .trim_end_matches('/')
             .to_string();
         let mut key = std::env::var("TYPESAFE_API_KEY").unwrap_or_default();
-        if key.is_empty() {
-            let out = Command::new("security")
-                .args(["find-generic-password", "-s", "typesafe-api-key", "-w"])
-                .stderr(Stdio::null())
-                .output();
-            if let Ok(o) = out
-                && o.status.success()
-            {
-                key = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            }
+        if key.is_empty()
+            && let Ok(store) = crate::keystore::backend()
+        {
+            key = store.get("typesafe-api-key", None)?.unwrap_or_default();
         }
         if key.is_empty() && base.contains("typesafe.ai") {
             return Ok(None);
