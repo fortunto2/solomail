@@ -3,6 +3,8 @@
 //! `newer_than:`/`older_than:` (7d, 2m, 1y), `account:`. Words go to FTS5 (BM25
 //! over stems, every word first, any word when that finds nothing); operators
 //! become SQL filters. Operators alone list the newest messages that pass.
+//! A leading `-` negates a word or an operator, as in Gmail: `-from:noreply`,
+//! `-in:inbox`, `-newsletter`.
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, types::Value as Sql};
@@ -16,6 +18,8 @@ pub struct Query {
     pub words: Vec<String>,
     filters: String,
     args: Vec<Sql>,
+    /// The token being parsed had a leading `-`.
+    neg: bool,
 }
 
 /// Words, with `op:"two words"` and `"a phrase"` kept as one token.
@@ -72,10 +76,15 @@ impl Query {
             out.filter(" AND m.account = ?", [a.to_string().into()]);
         }
         for t in tokens(q) {
+            let (neg, t) = match t.strip_prefix('-') {
+                Some(rest) if !rest.is_empty() => (true, rest.to_string()),
+                _ => (false, t),
+            };
+            out.neg = neg;
             let Some((op, v)) = t.split_once(':').filter(|(op, v)| {
                 !v.is_empty() && op.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
             }) else {
-                out.words.push(t);
+                out.word(t);
                 continue;
             };
             let like = format!("%{}%", v.to_lowercase());
@@ -92,7 +101,7 @@ impl Query {
                 ),
                 "label" | "in" | "is" => out.label(v),
                 "has" if v.eq_ignore_ascii_case("attachment") => {
-                    out.filters.push_str(" AND m.attachments != ''");
+                    out.filter(" AND m.attachments != ''", []);
                 }
                 "after" | "since" => out.filter(" AND m.date_ms >= ?", [day_ms(v)?.into()]),
                 "before" | "until" => out.filter(" AND m.date_ms < ?", [day_ms(v)?.into()]),
@@ -101,15 +110,34 @@ impl Query {
                 "account" => out.filter(" AND m.account = ?", [v.to_string().into()]),
                 "thread" => out.filter(" AND m.thread_id = ?", [v.to_string().into()]),
                 // Not an operator we know (a URL, "Re:"): a word.
-                _ => out.words.push(t),
+                _ => out.word(t),
             }
         }
         Ok(out)
     }
 
+    /// One condition, `sql` starting with " AND "; negated when the token was.
     fn filter<const N: usize>(&mut self, sql: &str, args: [Sql; N]) {
-        self.filters.push_str(sql);
+        let cond = sql.strip_prefix(" AND ").unwrap_or(sql);
+        let not = if self.neg { "NOT " } else { "" };
+        self.filters.push_str(&format!(" AND {not}({cond})"));
         self.args.extend(args);
+    }
+
+    /// A free word; a negated one excludes the messages that contain it (FTS5
+    /// has no NOT on its own, so it is a filter, not part of the MATCH).
+    fn word(&mut self, t: String) {
+        if !self.neg {
+            self.words.push(t);
+            return;
+        }
+        let expr = all_terms(&t);
+        if !expr.is_empty() {
+            self.filter(
+                " AND m.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?)",
+                [expr.into()],
+            );
+        }
     }
 
     /// `label:Clients`, `in:inbox`, `is:unread`: a system label by id, a user label

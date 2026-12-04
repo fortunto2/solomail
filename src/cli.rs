@@ -33,7 +33,7 @@ pub const USAGE: &str =
   solomail search QUERY [--account A] [-n N]
                                           words plus Gmail operators: from: to: label: in:
                                           is: has:attachment after: before: newer_than:
-                                          older_than: account: thread:
+                                          older_than: account: thread:; a leading - negates
   solomail thread ID [--account A]        a whole thread (thread or message id), bodies
   solomail people [FILTER] [--account A] [-n N]
                                           who wrote, who got mail from you, two-way threads

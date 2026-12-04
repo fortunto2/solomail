@@ -725,3 +725,36 @@ fn unsubscribe_one_click_only_with_the_post_header_and_https() {
         "never over plain http"
     );
 }
+
+#[test]
+fn a_minus_negates_operators_and_words() {
+    let (_d, mut s) = store();
+    sync(&mut s, "rs", &mailbox(), &opt()).unwrap();
+    let mut all = find(&s, "in:anywhere");
+    all.sort();
+    let mut not_noreply = find(&s, "-from:noreply");
+    not_noreply.sort();
+    assert_eq!(
+        not_noreply.len(),
+        all.len() - 1,
+        "{not_noreply:?} of {all:?}"
+    );
+    assert!(!not_noreply.contains(&"m3".to_string()));
+    let inbox = find(&s, "in:inbox -from:noreply");
+    assert!(
+        inbox.contains(&"m1".to_string()) && !inbox.contains(&"m3".to_string()),
+        "{inbox:?}"
+    );
+    assert!(!find(&s, "-in:inbox").contains(&"m1".to_string()));
+    assert!(!find(&s, "-digest").contains(&"m3".to_string()));
+    assert_eq!(
+        find(&s, "invoice -paid"),
+        ["m1"],
+        "a negated word is not searched for"
+    );
+    assert_eq!(
+        find(&s, "-"),
+        find(&s, "\"-\""),
+        "a lone minus is a word, not a negation"
+    );
+}

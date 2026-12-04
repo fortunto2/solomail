@@ -170,7 +170,7 @@ solomail status
 
 Every command takes `--json`. Search operators: `from:` `to:` `cc:` `label:` (system id or
 your label's name) `in:` `is:` `has:attachment` `after:` `before:` `newer_than:` `older_than:`
-`account:` `thread:`. Words are BM25 over English and Russian stems; every word is required
+`account:` `thread:`, each negated by a leading `-` (`-from:noreply`, `-newsletter`). Words are BM25 over English and Russian stems; every word is required
 first, any word if that finds nothing.
 
 MCP (`solomail mcp`, stdio only, read-only): `mail_search` (query, account, thread_id,

@@ -25,7 +25,8 @@ solomail status                                              # accounts, counts,
   finds nothing. Quote a phrase or an address with commas: `from:"Doe, Jane"`.
 - Operators: `from:` `to:` `cc:` `label:` (system id or your label's name) `in:` `is:unread`
   `is:starred` `has:attachment` `after:YYYY-MM-DD` `before:` `newer_than:7d` `older_than:1y`
-  `account:<name>` `thread:<id>`. An unknown operator is searched as a word.
+  `account:<name>` `thread:<id>`. An unknown operator is searched as a word. A leading `-`
+  negates a word or an operator: `newer_than:30d -from:noreply -in:inbox`.
 - Operators alone list the newest matching mail (`is:unread newer_than:1d`).
 - Each hit carries `id` (Gmail message id), `thread_id`, account, date, from, to, subject,
   labels (user labels by name) and a snippet with the match in `[brackets]`.
