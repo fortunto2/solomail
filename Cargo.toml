@@ -1,6 +1,6 @@
 [package]
 name = "solomail"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "A local, read-only index of Gmail boxes: SQLite FTS5, offline search in milliseconds, CLI and MCP"
 license = "MIT"

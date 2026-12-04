@@ -1,7 +1,7 @@
 {
   "name": "solomail",
   "description": "Search your Gmail boxes offline from a local SQLite index: a skill and an MCP server (mail_search, mail_people). Read-only.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": {
     "name": "Rustam Salavatov",
     "url": "https://github.com/fortunto2"

@@ -92,7 +92,18 @@ fn sync_cmd(a: &Args) -> Result<()> {
     };
     let mut store = Store::open(&super::db_path())?;
     let (mut reports, mut failed) = (Vec::new(), Vec::new());
+    let (mut busy, mut _locks) = (Vec::new(), Vec::new());
     for acct in super::pick(a.val("account"))? {
+        // One sync per account at a time: a scheduled run that finds the first
+        // import still going skips that account instead of fetching the same queue.
+        match lock(&acct.name)? {
+            Some(f) => _locks.push(f),
+            None => {
+                eprintln!("{}: another sync is running, skipped", acct.name);
+                busy.push(acct.name.clone());
+                continue;
+            }
+        }
         let api = match Google::connect(&acct) {
             Ok(api) => api,
             Err(e) => {
@@ -134,7 +145,10 @@ fn sync_cmd(a: &Args) -> Result<()> {
         }
     }
     if a.on("json") {
-        println!("{}", pretty(&json!({"synced": reports, "failed": failed})));
+        println!(
+            "{}",
+            pretty(&json!({"synced": reports, "failed": failed, "busy": busy}))
+        );
     }
     if !failed.is_empty() {
         bail!(
@@ -144,6 +158,20 @@ fn sync_cmd(a: &Args) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// An exclusive lock on `sync-<account>.lock` next to the index, held while the
+/// file stays open; None when another process holds it.
+fn lock(account: &str) -> Result<Option<std::fs::File>> {
+    let db = super::db_path();
+    let dir = db.parent().unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let f = std::fs::File::create(dir.join(format!("sync-{account}.lock")))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 fn search(a: &Args) -> Result<()> {
