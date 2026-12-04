@@ -1,0 +1,283 @@
+//! Optional: a decision model sorts mail and people. Jev (TypeSafe), or any
+//! server speaking its `/v1/systemone` wire format (Laya, run locally, keeps
+//! mail on the machine). Off unless asked (`--judge`): it sends the sender,
+//! subject and the first lines of a message to that server.
+//!
+//! Key: TYPESAFE_API_KEY, else the Keychain item `typesafe-api-key`.
+//! Server: TYPESAFE_BASE_URL (default https://api.typesafe.ai), model
+//! TYPESAFE_MODEL (default jev-latest). Answers are stored (`verdicts`,
+//! `kinds`), so a message or a person is asked about once.
+
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+pub const ACTIONS: &[(&str, &str)] = &[
+    (
+        "reply",
+        "a real person wrote to the owner personally and expects an answer or a decision",
+    ),
+    (
+        "read",
+        "worth reading: a personal or business message, no answer needed now",
+    ),
+    (
+        "archive",
+        "routine: a receipt, a notification, a confirmation, a status update; keep it, out of the inbox",
+    ),
+    (
+        "unsubscribe",
+        "bulk marketing, a newsletter or promotions the owner does not read",
+    ),
+    ("trash", "spam-like, phishing, or worthless"),
+];
+
+pub const KINDS: &[(&str, &str)] = &[
+    ("client", "a customer or client of the owner's business"),
+    (
+        "partner",
+        "a business partner, collaborator, co-founder, advisor or investor",
+    ),
+    (
+        "vendor",
+        "a supplier or service provider the owner pays or deals with: accountant, lawyer, agency, SaaS support",
+    ),
+    (
+        "government",
+        "a government office, consulate, tax or immigration authority, a bank",
+    ),
+    (
+        "colleague",
+        "a colleague or employer, someone the owner works with day to day",
+    ),
+    ("personal", "family or a friend"),
+    (
+        "community",
+        "an event organizer, a hackathon, a community, a university or a conference",
+    ),
+    (
+        "robot",
+        "an automated sender: notifications, newsletters, marketing, no-reply",
+    ),
+];
+
+pub struct Judge {
+    base: String,
+    key: String,
+    model: String,
+    agent: ureq::Agent,
+}
+
+impl Judge {
+    /// None when there is neither a key nor a local server.
+    pub fn from_env() -> Result<Option<Self>> {
+        let base = std::env::var("TYPESAFE_BASE_URL")
+            .unwrap_or_else(|_| "https://api.typesafe.ai".into())
+            .trim_end_matches('/')
+            .to_string();
+        let mut key = std::env::var("TYPESAFE_API_KEY").unwrap_or_default();
+        if key.is_empty() {
+            let out = Command::new("security")
+                .args(["find-generic-password", "-s", "typesafe-api-key", "-w"])
+                .stderr(Stdio::null())
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+            {
+                key = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            }
+        }
+        if key.is_empty() && base.contains("typesafe.ai") {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            base,
+            key: if key.is_empty() { "local".into() } else { key },
+            model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "jev-latest".into()),
+            agent: ureq::Agent::config_builder()
+                .timeout_global(Some(std::time::Duration::from_secs(30)))
+                .http_status_as_error(false)
+                .build()
+                .into(),
+        }))
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn ask(&self, state: &str, questions: Value) -> Result<Value> {
+        let body = json!({"state": state, "model": self.model, "questions": questions});
+        let mut resp = self
+            .agent
+            .post(format!("{}/v1/systemone", self.base))
+            .header("Authorization", format!("Bearer {}", self.key))
+            .send_json(&body)?;
+        let status = resp.status().as_u16();
+        let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+        if status != 200 {
+            bail!("decision model: HTTP {status}: {}", v["error"]);
+        }
+        v.get("answers")
+            .cloned()
+            .context("decision model sent no answers")
+    }
+
+    /// What to do with one message, and how much it matters (0..1).
+    pub fn message(&self, state: &str) -> Result<(String, f64, f64)> {
+        let crit: serde_json::Map<String, Value> = ACTIONS
+            .iter()
+            .map(|(k, d)| (k.to_string(), json!(d)))
+            .collect();
+        let a = self.ask(
+            state,
+            json!({
+                "action": {"type": "choice", "instructions": "What should the mailbox owner do with this email?", "criteria": crit},
+                "importance": {"type": "score", "instructions": "How much does this email matter to the owner?",
+                               "criteria": ["not at all", "a little", "somewhat", "a lot", "urgent"]},
+            }),
+        )?;
+        let action = a["action"]["choice"].as_str().unwrap_or("read").to_string();
+        let p = a["action"]["probabilities"][&action]
+            .as_f64()
+            .unwrap_or(0.0);
+        Ok((action, p, a["importance"]["score"].as_f64().unwrap_or(0.0)))
+    }
+
+    /// Who a correspondent is to the owner.
+    pub fn person(&self, state: &str) -> Result<(String, f64)> {
+        let crit: serde_json::Map<String, Value> = KINDS
+            .iter()
+            .map(|(k, d)| (k.to_string(), json!(d)))
+            .collect();
+        let a = self.ask(
+            state,
+            json!({"kind": {"type": "choice", "instructions": "Who is this correspondent to the mailbox owner?", "criteria": crit}}),
+        )?;
+        let kind = a["kind"]["choice"].as_str().unwrap_or("robot").to_string();
+        let p = a["kind"]["probabilities"][&kind].as_f64().unwrap_or(0.0);
+        Ok((kind, p))
+    }
+}
+
+/// Run `f` over `items` on a few threads; each result is kept or its error counted.
+fn each<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R> + Sync) -> (Vec<R>, usize) {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let mut out = Vec::new();
+    std::thread::scope(|s| {
+        let hs: Vec<_> = (0..4.min(items.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    while let Some(it) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        match f(it) {
+                            Ok(r) => mine.push(r),
+                            Err(_) => {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    mine
+                })
+            })
+            .collect();
+        for h in hs {
+            out.extend(h.join().unwrap_or_default());
+        }
+    });
+    (out, failed.into_inner())
+}
+
+/// Judge the messages in `(account, id)` that have no verdict yet. Returns (judged, failed).
+pub fn messages(
+    db: &Connection,
+    judge: &Judge,
+    keys: &[(String, String)],
+) -> Result<(usize, usize)> {
+    let mut todo = Vec::new();
+    for (account, id) in keys {
+        let have: i64 = db.query_row(
+            "SELECT count(*) FROM verdicts WHERE account = ? AND id = ?",
+            params![account, id],
+            |r| r.get(0),
+        )?;
+        if have > 0 {
+            continue;
+        }
+        let state: String = db.query_row(
+            "SELECT 'From: ' || m.from_addr || char(10) || 'To: ' || m.to_addr || char(10) ||
+                    'Subject: ' || m.subject || char(10) || char(10) || substr(f.body, 1, 1500)
+             FROM messages m JOIN fts f ON f.rowid = m.rowid WHERE m.account = ? AND m.id = ?",
+            params![account, id],
+            |r| r.get(0),
+        )?;
+        todo.push((account.clone(), id.clone(), state));
+    }
+    let (got, failed) = each(&todo, |(account, id, state)| {
+        let (action, p, importance) = judge.message(state)?;
+        Ok((account.clone(), id.clone(), action, p, importance))
+    });
+    for (account, id, action, p, importance) in &got {
+        db.execute(
+            "INSERT OR REPLACE INTO verdicts(account, id, action, p, importance, model, at)
+             VALUES(?, ?, ?, ?, ?, ?, ?)",
+            params![
+                account,
+                id,
+                action,
+                p,
+                importance,
+                judge.model(),
+                chrono::Utc::now().timestamp()
+            ],
+        )?;
+    }
+    Ok((got.len(), failed))
+}
+
+/// Label the `n` best-connected people that have no kind yet. Returns (labelled, failed).
+pub fn people(db: &Connection, judge: &Judge, n: usize) -> Result<(usize, usize)> {
+    let mut st = db.prepare(
+        "SELECT nd.email, ifnull(nd.name, ''),
+                (SELECT group_concat(subject, ' | ') FROM (
+                   SELECT m.subject FROM addrs a JOIN messages m ON m.rowid = a.msg
+                   WHERE a.email = nd.email ORDER BY m.date_ms DESC LIMIT 6))
+         FROM nodes nd
+         WHERE nd.email NOT IN (SELECT email FROM own) AND nd.email NOT IN (SELECT email FROM kinds)
+         ORDER BY nd.weight DESC LIMIT ?",
+    )?;
+    let todo: Vec<(String, String)> = st
+        .query_map([n as i64], |r| {
+            let (email, name, subjects): (String, String, Option<String>) =
+                (r.get(0)?, r.get(1)?, r.get(2)?);
+            Ok((
+                email.clone(),
+                format!(
+                    "Correspondent: {name} <{email}>\nRecent subjects: {}",
+                    subjects.unwrap_or_default()
+                ),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let (got, failed) = each(&todo, |(email, state)| {
+        let (kind, p) = judge.person(state)?;
+        Ok((email.clone(), kind, p))
+    });
+    for (email, kind, p) in &got {
+        db.execute(
+            "INSERT OR REPLACE INTO kinds(email, kind, p, model, at) VALUES(?, ?, ?, ?, ?)",
+            params![
+                email,
+                kind,
+                p,
+                judge.model(),
+                chrono::Utc::now().timestamp()
+            ],
+        )?;
+    }
+    Ok((got.len(), failed))
+}

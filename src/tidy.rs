@@ -1,0 +1,448 @@
+//! The commands that look at the inbox and act on it: inbox (the default view),
+//! apply, archive, trash, undo, unsubscribe, judge, auth. Every change shows
+//! itself first and needs `--yes`.
+
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+
+use crate::act::{self, Action, GmailWrite, Pick};
+use crate::args::Args;
+use crate::cli::{graph_store, pretty, s, who};
+use crate::google::Google;
+use crate::store::Store;
+
+fn writer(account: &str) -> Result<Box<dyn GmailWrite>> {
+    let acct = crate::pick(Some(account))?.remove(0);
+    Ok(Box::new(Google::connect_write(&acct)?))
+}
+
+fn show_picks(picks: &[Pick], n: usize) {
+    for p in picks.iter().take(n) {
+        println!(
+            "  {}  {:4} {}  {}  \"{}\"",
+            p.date, p.account, p.id, p.from, p.subject
+        );
+    }
+    if picks.len() > n {
+        println!("  … and {} more", picks.len() - n);
+    }
+}
+
+/// Run `action` on `picks`, or say what it would do.
+fn act_on(store: &mut Store, picks: &[Pick], action: Action, yes: bool) -> Result<()> {
+    if picks.is_empty() {
+        println!("Nothing to {}.", action.name());
+        return Ok(());
+    }
+    if !yes {
+        println!("Would {} {} message(s):", action.name(), picks.len());
+        show_picks(picks, 12);
+        println!("Run again with --yes to do it (`solomail undo` reverses it).");
+        return Ok(());
+    }
+    let n = act::apply(store, picks, action, &writer)?;
+    println!(
+        "{}: {n} message(s). `solomail undo --yes` reverses it.",
+        action.name()
+    );
+    Ok(())
+}
+
+pub fn inbox(a: &Args) -> Result<()> {
+    let days = a.val("days").map(str::parse).transpose()?.unwrap_or(3i64);
+    let store = graph_store()?;
+    if a.on("judge") {
+        judge_recent(&store, days)?;
+    }
+    let v = crate::inbox::view(&store.db, days, chrono::Utc::now().timestamp_millis())?;
+    if a.on("json") {
+        println!("{}", pretty(&v));
+        return Ok(());
+    }
+    let n = a.num("limit", 15)?;
+    let important = v["important"].as_array().cloned().unwrap_or_default();
+    println!(
+        "Inbox, last {days} day(s): {} new, {} that matter\n",
+        v["new_in_inbox"],
+        important.len()
+    );
+    for m in important.iter().take(n) {
+        let verdict = m["verdict"]["action"]
+            .as_str()
+            .map(|x| format!("  [{x}]"))
+            .unwrap_or_default();
+        println!(
+            "{}  {:4} {}  {}{}\n    {}",
+            s(m, "date"),
+            s(m, "account"),
+            s(m, "id"),
+            s(m, "from"),
+            verdict,
+            s(m, "subject")
+        );
+    }
+    if important.len() > n {
+        println!("… and {} more (-n to see them)", important.len() - n);
+    }
+    let groups = v["groups"].as_array().cloned().unwrap_or_default();
+    if !groups.is_empty() {
+        println!("\nThe rest:");
+    }
+    for g in &groups {
+        let senders: Vec<String> = g["top_senders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|t| format!("{} ({})", s(t, "from"), t["messages"]))
+            .collect();
+        let name = s(g, "group");
+        let cmd = if name == "other" {
+            String::new()
+        } else {
+            format!("\n    → solomail apply {name} --yes")
+        };
+        println!(
+            "  {:13} {:>4}  {}\n    {}{cmd}",
+            name,
+            g["messages"],
+            s(g, "action"),
+            senders.join(", ")
+        );
+    }
+    if let Some(line) = auth_summary(&store)? {
+        println!("\n{line}");
+    }
+    Ok(())
+}
+
+/// Judge the inbox's recent messages that have no verdict.
+fn judge_recent(store: &Store, days: i64) -> Result<()> {
+    let Some(j) = crate::judge::Judge::from_env()? else {
+        bail!(
+            "--judge needs TYPESAFE_API_KEY, the Keychain item `typesafe-api-key`, or TYPESAFE_BASE_URL"
+        );
+    };
+    let since = chrono::Utc::now().timestamp_millis() - days * 86_400_000;
+    let keys: Vec<(String, String)> = crate::inbox::items(&store.db, since, i64::MAX)?
+        .into_iter()
+        .map(|i| (i.account, i.id))
+        .collect();
+    let (done, failed) = crate::judge::messages(&store.db, &j, &keys)?;
+    if done + failed > 0 {
+        eprintln!(
+            "decision model ({}): {done} judged, {failed} failed",
+            j.model()
+        );
+    }
+    Ok(())
+}
+
+pub fn apply(a: &Args) -> Result<()> {
+    let group = a
+        .arg(0, "a group from the inbox plan (or `all`)")?
+        .to_string();
+    let names: Vec<String> = if group == "all" {
+        let text = std::fs::read_to_string(crate::inbox::plan_path())?;
+        let plan: Value = serde_json::from_str(&text)?;
+        plan["groups"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    } else {
+        vec![group]
+    };
+    let mut store = Store::open(&crate::db_path())?;
+    for name in names {
+        let (g, age) = crate::inbox::planned(&name)?;
+        if age > 24 * 60 {
+            bail!(
+                "the plan is {} hours old: run `solomail` again first",
+                age / 60
+            );
+        }
+        let picks: Vec<Pick> = g["picks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(Pick::from_hit)
+            .collect();
+        println!("── {name} (plan made {age} min ago)");
+        if g["unsubscribe"] == true {
+            let mut senders: Vec<String> = g["picks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["email"].as_str().map(String::from))
+                .collect();
+            senders.sort();
+            senders.dedup();
+            for sender in &senders {
+                unsubscribe_one(&store, sender, a.on("yes"))?;
+            }
+        }
+        let action = if g["action"] == "trash" {
+            Action::Trash
+        } else {
+            Action::Archive
+        };
+        act_on(&mut store, &picks, action, a.on("yes"))?;
+    }
+    Ok(())
+}
+
+pub fn by_query(a: &Args, action: Action) -> Result<()> {
+    let q = a.words(
+        0,
+        "a query (words and Gmail operators, e.g. 'in:inbox from:shop.com')",
+    )?;
+    let n = a.num("limit", 500)?;
+    let hits = crate::search_at(&crate::db_path(), &q, a.val("account"), n)?;
+    let picks: Vec<Pick> = hits.iter().map(Pick::from_hit).collect();
+    let mut store = Store::open(&crate::db_path())?;
+    act_on(&mut store, &picks, action, a.on("yes"))
+}
+
+pub fn undo(a: &Args) -> Result<()> {
+    let Some(last) = act::last_action()? else {
+        println!("Nothing to undo.");
+        return Ok(());
+    };
+    let ids = last["ids"].as_array().map_or(0, Vec::len);
+    let what = format!(
+        "{} of {ids} message(s) in {} at {}",
+        s(&last, "action"),
+        s(&last, "account"),
+        s(&last, "at")
+    );
+    if !a.on("yes") {
+        println!("Would undo: {what}\nRun again with --yes to do it.");
+        return Ok(());
+    }
+    let mut store = Store::open(&crate::db_path())?;
+    let api = writer(s(&last, "account"))?;
+    let n = act::undo(&mut store, &last, api.as_ref())?;
+    println!("Undone: {what} ({n} restored).");
+    Ok(())
+}
+
+/// Read a sender's List-Unsubscribe and use its one-click URL (with `yes`).
+fn unsubscribe_one(store: &Store, sender: &str, yes: bool) -> Result<()> {
+    let Some((account, id)) = act::latest_from(&store.db, sender)? else {
+        println!("  {sender}: no message from them in the index");
+        return Ok(());
+    };
+    let acct = crate::pick(Some(&account))?.remove(0);
+    let api = Google::connect(&acct)?;
+    let headers = GmailWrite::headers(&api, &id, &["List-Unsubscribe", "List-Unsubscribe-Post"])?;
+    let u = act::parse_unsubscribe(&headers);
+    match (&u.one_click, yes) {
+        (Some(url), true) => {
+            let status = act::one_click(url)?;
+            act::log_unsubscribe(sender, url, status)?;
+            println!("  {sender}: one-click unsubscribe sent (HTTP {status})");
+        }
+        (Some(url), false) => println!(
+            "  {sender}: one-click unsubscribe available ({})",
+            url.split('/').nth(2).unwrap_or("")
+        ),
+        (None, _) if u.links.is_empty() => println!("  {sender}: no List-Unsubscribe header"),
+        (None, _) => println!(
+            "  {sender}: no one-click; unsubscribe by hand: {}",
+            u.links.join("  ")
+        ),
+    }
+    Ok(())
+}
+
+pub fn unsubscribe(a: &Args) -> Result<()> {
+    let store = graph_store()?;
+    if let Some(sender) = a.pos.first() {
+        let (email, _) = crate::graph::resolve(&store.db, sender)
+            .or_else(|_| Ok::<_, anyhow::Error>((sender.to_lowercase(), String::new())))?;
+        unsubscribe_one(&store, &email, a.on("yes"))?;
+        if !a.on("yes") {
+            println!("Run again with --yes to unsubscribe.");
+        }
+        return Ok(());
+    }
+    let days = a.val("days").map(str::parse).transpose()?.unwrap_or(90i64);
+    let rows = act::unsubscribe_candidates(&store.db, days, a.num("limit", 25)?)?;
+    if a.on("json") {
+        println!("{}", pretty(&Value::Array(rows)));
+        return Ok(());
+    }
+    println!(
+        "Senders you never wrote to, last {days} days, most unread first:\n{:>5} {:>7} {:>6}  {:16}  sender",
+        "msgs", "unread", "inbox", "last"
+    );
+    for r in &rows {
+        println!(
+            "{:>5} {:>6.0}% {:>6}  {:16}  {}",
+            r["messages"],
+            r["unread_share"].as_f64().unwrap_or(0.0) * 100.0,
+            r["in_inbox"],
+            s(r, "last"),
+            who(r)
+        );
+    }
+    println!(
+        "\n→ solomail unsubscribe <sender> [--yes]   (one-click where the sender supports it)"
+    );
+    Ok(())
+}
+
+/// Label people with the decision model.
+pub fn judge(a: &Args) -> Result<()> {
+    let store = graph_store()?;
+    let Some(j) = crate::judge::Judge::from_env()? else {
+        bail!(
+            "judge needs TYPESAFE_API_KEY, the Keychain item `typesafe-api-key`, or TYPESAFE_BASE_URL"
+        );
+    };
+    let n = a.num("limit", 50)?;
+    let (done, failed) = crate::judge::people(&store.db, &j, n)?;
+    println!(
+        "decision model ({}): {done} people labelled, {failed} failed",
+        j.model()
+    );
+    let mut st = store
+        .db
+        .prepare("SELECT kind, count(*) FROM kinds GROUP BY kind ORDER BY 2 DESC")?;
+    let rows: Vec<(String, i64)> = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (k, c) in rows {
+        println!("  {k:12} {c}");
+    }
+    Ok(())
+}
+
+pub fn auth(a: &Args) -> Result<()> {
+    let store = graph_store()?;
+    let mut domains: Vec<String> = a.pos.iter().map(|d| d.to_lowercase()).collect();
+    if domains.is_empty() {
+        domains = crate::auth::own_domains(&store.db)?;
+        if let Some(n) = a.val("contacts") {
+            domains.extend(crate::auth::contact_domains(&store.db, n.parse()?)?);
+        }
+    }
+    if domains.is_empty() {
+        println!(
+            "No domains of your own (freemail is the provider's). Name one: solomail auth example.com"
+        );
+        return Ok(());
+    }
+    let shared = crate::auth::shared_keys();
+    let mut results = Vec::new();
+    for d in &domains {
+        match crate::auth::check(d, &shared) {
+            Ok(r) => results.push(r),
+            Err(e) => results.push(json!({"domain": d, "error": format!("{e:#}")})),
+        }
+    }
+    // Own domains are remembered for the inbox view.
+    if a.pos.is_empty() {
+        store.db.execute(
+            "INSERT INTO meta(k, v) VALUES('auth', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            [json!({"at": chrono::Utc::now().timestamp(), "results": results}).to_string()],
+        )?;
+    }
+    if a.on("json") {
+        println!("{}", pretty(&Value::Array(results)));
+        return Ok(());
+    }
+    for r in &results {
+        if let Some(e) = r["error"].as_str() {
+            println!("\n{}\n  lookup failed: {e}", s(r, "domain"));
+            continue;
+        }
+        let keys: Vec<String> = r["dkim"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|k| {
+                if k["revoked"] == true {
+                    format!("{}:revoked", s(k, "selector"))
+                } else {
+                    format!("{}:{}", s(k, "selector"), k["bits"])
+                }
+            })
+            .collect();
+        println!(
+            "\n{}\n  MX     {}\n  SPF    {}\n  DMARC  {}\n  DKIM   {}",
+            s(r, "domain"),
+            join(&r["mx"]),
+            join(&r["spf"]),
+            r["dmarc"].as_str().unwrap_or("none"),
+            if keys.is_empty() {
+                "none found".into()
+            } else {
+                keys.join(", ")
+            }
+        );
+        let findings = r["findings"].as_array().cloned().unwrap_or_default();
+        for f in &findings {
+            println!("  - {}", f.as_str().unwrap_or(""));
+        }
+        if findings.is_empty() {
+            println!("  ok: nothing to fix");
+        }
+    }
+    Ok(())
+}
+
+fn join(v: &Value) -> String {
+    let parts: Vec<&str> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(" | ")
+    }
+}
+
+/// One line for the inbox view from the last `solomail auth` run.
+fn auth_summary(store: &Store) -> Result<Option<String>> {
+    let v: Option<String> = rusqlite::OptionalExtension::optional(store.db.query_row(
+        "SELECT v FROM meta WHERE k = 'auth'",
+        [],
+        |r| r.get(0),
+    ))?;
+    let Some(v) = v else {
+        return Ok(Some(
+            "Mail auth of your domains: not checked yet (solomail auth)".into(),
+        ));
+    };
+    let v: Value = serde_json::from_str(&v)?;
+    let age_days = (chrono::Utc::now().timestamp() - v["at"].as_i64().unwrap_or(0)) / 86_400;
+    let bad: Vec<String> = v["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["findings"].as_array().is_some_and(|f| !f.is_empty()))
+        .map(|r| {
+            format!(
+                "{} ({})",
+                s(r, "domain"),
+                r["findings"].as_array().map_or(0, Vec::len)
+            )
+        })
+        .collect();
+    let stale = if age_days >= 7 {
+        format!(", checked {age_days} days ago")
+    } else {
+        String::new()
+    };
+    Ok(Some(if bad.is_empty() {
+        format!("Mail auth of your domains: ok{stale}")
+    } else {
+        format!(
+            "Mail auth: findings on {}{stale} → solomail auth",
+            bad.join(", ")
+        )
+    }))
+}

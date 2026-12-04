@@ -65,6 +65,30 @@ CREATE TABLE IF NOT EXISTS labels(
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, people, body,
     tokenize='unicode61 remove_diacritics 2');
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS edges(
+    src TEXT NOT NULL,
+    dst TEXT NOT NULL,
+    n INTEGER NOT NULL,
+    first_ms INTEGER,
+    last_ms INTEGER,
+    last_msg INTEGER,
+    PRIMARY KEY(src, dst)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS edges_dst ON edges(dst);
+CREATE TABLE IF NOT EXISTS nodes(email TEXT PRIMARY KEY, name TEXT, weight INTEGER) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS own(email TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS verdicts(
+    account TEXT NOT NULL,
+    id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    p REAL,
+    importance REAL,
+    model TEXT,
+    at INTEGER,
+    PRIMARY KEY(account, id)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS kinds(email TEXT PRIMARY KEY, kind TEXT NOT NULL, p REAL, model TEXT, at INTEGER) WITHOUT ROWID;
 ";
 
 /// Subject, then names and addresses, then the body.

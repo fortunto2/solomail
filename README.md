@@ -1,12 +1,17 @@
 # solomail
 
-A local, read-only index of your Gmail boxes, for you and your coding agents. One Rust binary,
-one SQLite file: search answers in milliseconds, offline, with no API quota spent, and an MCP
-server gives Claude Code (or any MCP client) the same search as a tool.
+A local index of your Gmail boxes, for you and your coding agents. One Rust binary, one SQLite
+file: search answers in milliseconds, offline, with no API quota spent, and an MCP server gives
+Claude Code (or any MCP client) the same search as a tool.
 
-solomail only reads. It never sends, labels, archives or deletes. Every result carries the Gmail
-message id, so the tool you already use for writes (for example
-[gws](https://github.com/googleworkspace/cli) `batchModify`) can act on it.
+On top of the index: `solomail` alone shows what matters in the inbox and a plan for the rest
+(archive the promotions, unsubscribe from what you never read); a people graph answers who
+introduced whom and the chain of people between two; `solomail auth` checks that mail from
+your domains is hard to forge.
+
+**Nothing changes a mailbox without `--yes`.** Without it, every command prints what it would
+do. Trash is Gmail's trash (30 days), never a permanent delete; every change is logged and
+`solomail undo` reverses the last one. solomail never sends mail. The MCP tools only read.
 
 ```
 $ solomail search "invoice from:stripe newer_than:60d" -n 1
@@ -77,13 +82,89 @@ into the Keychain; nothing is printed. gws usually holds a wide grant (Drive, Ca
 narrows only to scopes granted verbatim), and a token that comes back wider is refused. solomail
 itself only issues GETs. For a token that is read-only at Google's end, use the browser login.
 
-## Use
+## The inbox
+
+```
+$ solomail
+Inbox, last 3 day(s): 98 new, 8 that matter
+
+2026-12-02 20:16  work 1a237c2646f5fc50  Acme <failed-payments@stripe.example>
+    US$28.00 payment to Acme was unsuccessful again
+...
+The rest:
+  notifications   47  archive
+    Meta for Business (10), OpenReview (3), Discord (3), ORCID (3)
+    → solomail apply notifications --yes
+  unsubscribe     39  unsubscribe the sender, archive
+    → solomail apply unsubscribe --yes
+Mail auth of your domains: ok
+```
+
+A message matters when it comes from someone you write to, sits in a thread you answered,
+carries a label you listed as important, or Gmail marks it important; promotions, social,
+forums and no-reply senders count against it. The view saves its plan, and `apply` does
+exactly what was shown (a plan older than a day is refused).
+
+```toml
+# accounts.toml: your labels (by name; a prefix matches its children)
+[inbox]
+important = ["Finance", "Clients", "Gov"]
+noise = ["Noise", "Alerts"]
+```
+
+Writes need `gmail.modify`: `solomail login --account work --write` (or `--from-gws`, when
+gws's grant has it).
+
+```bash
+solomail archive "in:inbox from:shop.example" --yes
+solomail trash "older_than:2y from:alerts.example" --yes
+solomail undo --yes
+solomail unsubscribe                      # senders you never wrote to, most unread first
+solomail unsubscribe news@x.example --yes # RFC 8058 one-click; a mailto: link is only printed
+```
+
+### A decision model, optional
+
+`--judge` asks [Jev](https://typesafe.ai) (TypeSafe's `/v1/systemone`) what to do with each new
+message (reply, read, archive, unsubscribe, trash) and how much it matters; `solomail judge`
+labels your top correspondents (client, partner, vendor, government...). It sends the sender,
+the subject and the first 1,500 characters of the body, so it is off unless you ask. Key:
+`TYPESAFE_API_KEY` or the Keychain item `typesafe-api-key`; `TYPESAFE_BASE_URL` points it at a
+local server that speaks the same format. Verdicts are stored, so a message is asked about once.
+The model's importance weighs more than its action: a security alert is "archive" and still
+matters, and nothing with an important label or a high importance is suggested for the trash.
+
+## Mail authentication
+
+```
+$ solomail auth
+example.com
+  MX     aspmx.l.google.com | alt1.aspmx.l.google.com
+  SPF    v=spf1 include:_spf.google.com ~all
+  DMARC  v=DMARC1; p=none; rua=mailto:dmarc@example.com
+  DKIM   google:2048
+  ok: nothing to fix
+```
+
+The lookups a receiving server makes, over DNS-over-HTTPS: one SPF record and no `+all`, a
+DMARC record with a report address, and the DKIM keys under 58 common selectors, with their
+sizes (a selector cannot be listed, only guessed; a `*._domainkey` wildcard is detected and
+ignored). RSA under 1024 bits can be factored for about a hundred dollars of cloud time; 1024
+has been below RFC 8301's floor since 2018. Your own domains are checked by default (freemail is
+the provider's business); `--contacts 25` checks your top correspondents', `solomail auth
+example.com` any domain. Keys one provider publishes for many customers can be flagged from
+`~/.solo/mail/shared-keys.json` (sha256 of the RSA modulus → advice).
+
+## Search and people
 
 ```bash
 solomail search "contract label:clients after:2026-01-01"
 solomail search "is:unread newer_than:1d"          # operators alone list the newest
 solomail thread 1a1f047acb5186fc                    # thread or message id; bodies
 solomail people acme.com                            # who wrote, who you wrote to
+solomail graph jane@acme.example                    # her contacts, both ways
+solomail intro jane                                 # the first message she appears in
+solomail path bob@x.example                         # the chain of people from you to Bob
 solomail status
 ```
 
@@ -92,8 +173,9 @@ your label's name) `in:` `is:` `has:attachment` `after:` `before:` `newer_than:`
 `account:` `thread:`. Words are BM25 over English and Russian stems; every word is required
 first, any word if that finds nothing.
 
-MCP (`solomail mcp`, stdio only): `mail_search` (query, account, thread_id, n_results) and
-`mail_people` (filter, account, n_results).
+MCP (`solomail mcp`, stdio only, read-only): `mail_search` (query, account, thread_id,
+n_results), `mail_people` (filter, account, n_results), `mail_graph` (person, path_to) and
+`mail_inbox` (days).
 
 ## How it works
 
@@ -113,13 +195,16 @@ MCP (`solomail mcp`, stdio only): `mail_search` (query, account, thread_id, n_re
   small per-user quota keeps room for the other tools that share it.
 
 Tests run sync against a fake Gmail API (full import, label changes, deletes, expired history,
-resume after a cut), and search, parsing and the MCP server on their own.
+resume after a cut), archive, trash and undo against a fake write API, and search, parsing,
+inbox scoring, DKIM key parsing and the MCP server on their own.
 
 ## Credits
 
 - The history-cursor handling follows a reading of [mxr](https://github.com/planetaryescape/mxr)
   (MIT/Apache-2.0): keep the largest `historyId` any page reports, and treat a 404 on history as
   an expired cursor. No code was copied.
+- `solomail auth` is a port of `mail-auth-check` from the DKIM census (SuperDuperAI,
+  December 2026): the same selectors, checks and wording.
 - Query building, ё folding and secret redaction come from
   [solograph](https://github.com/fortunto2/solograph), which also offers `mail_search` from this
   crate inside its own MCP server.

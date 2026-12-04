@@ -1,0 +1,333 @@
+//! `solomail` with no command: what matters in the inbox now, and a plan for
+//! the rest. Offline, from the index and its graph.
+//!
+//! A message matters when it comes from someone you write to, sits in a thread
+//! you answered, or Gmail marks it important; promotions, social, forums and
+//! robot senders count against it. With the decision model's verdict
+//! (`--judge`), that verdict counts most. What does not matter is grouped
+//! (promotions, social, notifications, old inbox mail, senders to unsubscribe
+//! from), each group with the action it suggests. The plan is saved, and
+//! `solomail apply GROUP --yes` does exactly what was shown, nothing newer.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+
+use crate::store::iso;
+
+const ROBOT: &[&str] = &[
+    "noreply",
+    "no-reply",
+    "donotreply",
+    "do-not-reply",
+    "notification",
+    "mailer-daemon",
+    "bounce",
+    "newsletter",
+    "news@",
+    "info@",
+    "hello@",
+    "marketing",
+    "updates@",
+];
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub account: String,
+    pub id: String,
+    pub date_ms: i64,
+    pub email: String,
+    pub from: String,
+    pub subject: String,
+    pub labels: Vec<String>,
+    pub score: i32,
+    pub why: Vec<&'static str>,
+    pub verdict: Option<(String, f64)>,
+    /// The model's importance, 0 to 4.
+    pub importance: Option<f64>,
+    /// Carries a label from `[inbox] important`: never suggested for the trash.
+    pub protected: bool,
+}
+
+impl Item {
+    fn json(&self) -> Value {
+        json!({"account": self.account, "id": self.id, "date": iso(self.date_ms), "from": self.from,
+               "subject": self.subject, "score": self.score, "why": self.why,
+               "verdict": self.verdict.as_ref().map(|(a, p)| json!({"action": a, "p": p}))})
+    }
+}
+
+fn set(db: &Connection, sql: &str) -> Result<HashSet<String>> {
+    let mut st = db.prepare(sql)?;
+    Ok(st
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Inbox messages from `since_ms` on (or older than `before_ms`), scored.
+fn label_names(db: &Connection) -> Result<HashMap<(String, String), String>> {
+    let mut st = db.prepare("SELECT account, id, name FROM labels")?;
+    Ok(st
+        .query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn under(name: &str, roots: &[String]) -> bool {
+    roots.iter().any(|r| {
+        name.eq_ignore_ascii_case(r)
+            || name
+                .to_lowercase()
+                .starts_with(&format!("{}/", r.to_lowercase()))
+    })
+}
+
+pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>> {
+    let cfg = crate::inbox_config();
+    let names = label_names(db)?;
+    let contacts = set(
+        db,
+        "SELECT e.dst FROM edges e JOIN own o ON o.email = e.src",
+    )?;
+    let own = set(db, "SELECT email FROM own")?;
+    let answered = set(
+        db,
+        "SELECT DISTINCT account || ' ' || thread_id FROM messages WHERE labels LIKE '% SENT %'",
+    )?;
+    let mut st = db.prepare(
+        "SELECT m.account, m.id, m.thread_id, m.date_ms, ifnull(a.email, ''), m.from_addr, m.subject,
+                m.labels, v.action, v.p, v.importance
+         FROM messages m
+         LEFT JOIN addrs a ON a.msg = m.rowid AND a.role = 'from'
+         LEFT JOIN verdicts v ON v.account = m.account AND v.id = m.id
+         WHERE m.labels LIKE '% INBOX %' AND m.labels NOT LIKE '% SENT %'
+           AND m.date_ms >= ?1 AND m.date_ms < ?2
+         ORDER BY m.date_ms DESC",
+    )?;
+    let rows = st.query_map(params![since_ms, before_ms], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<f64>>(9)?,
+            r.get::<_, Option<f64>>(10)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (account, id, thread, date_ms, email, from, subject, labels, action, p, importance) =
+            row?;
+        if own.contains(&email) {
+            continue;
+        }
+        let labels: Vec<String> = labels.split_whitespace().map(String::from).collect();
+        let has = |l: &str| labels.iter().any(|x| x == l);
+        let mut score = 0;
+        let mut why = Vec::new();
+        if contacts.contains(&email) {
+            score += 3;
+            why.push("you write to them");
+        }
+        if answered.contains(&format!("{account} {thread}")) {
+            score += 2;
+            why.push("a thread you answered");
+        }
+        if has("IMPORTANT") {
+            score += 1;
+            why.push("Gmail: important");
+        }
+        let user: Vec<&String> = labels
+            .iter()
+            .filter_map(|l| names.get(&(account.clone(), l.clone())))
+            .collect();
+        let protected = user.iter().any(|n| under(n, &cfg.important));
+        if protected {
+            score += 3;
+            why.push("an important label");
+        }
+        if user.iter().any(|n| under(n, &cfg.noise)) {
+            score -= 3;
+            why.push("a noise label");
+        }
+        if has("STARRED") {
+            score += 2;
+            why.push("starred");
+        }
+        if ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"]
+            .iter()
+            .any(|c| has(c))
+        {
+            score -= 3;
+            why.push("promotions/social/forums");
+        } else if has("CATEGORY_UPDATES") {
+            score -= 1;
+            why.push("updates");
+        }
+        if ROBOT.iter().any(|r| email.contains(r)) {
+            score -= 2;
+            why.push("automated sender");
+        }
+        // The model's importance (0 to 4) says more than its action: a security
+        // alert is "archive" and still matters. "archive" itself is neutral.
+        if let (Some(a), Some(p)) = (&action, p) {
+            let w = match a.as_str() {
+                "reply" => 3,
+                "read" => 1,
+                "unsubscribe" | "trash" => -3,
+                _ => 0,
+            };
+            score += if p >= 0.6 { w } else { w / 2 };
+            why.push("decision model");
+        }
+        match importance {
+            Some(i) if i >= 2.5 => score += 2,
+            Some(i) if i >= 2.0 => score += 1,
+            Some(i) if i < 1.5 => score -= 1,
+            _ => {}
+        }
+        out.push(Item {
+            account,
+            id,
+            date_ms,
+            email,
+            from,
+            subject,
+            labels,
+            score,
+            why,
+            verdict: action.zip(p),
+            importance,
+            protected,
+        });
+    }
+    Ok(out)
+}
+
+pub const IMPORTANT: i32 = 2;
+
+/// Where a message that does not matter goes, and what to do with it.
+fn group_of(it: &Item, unsub: &HashSet<String>) -> (&'static str, &'static str) {
+    let has = |l: &str| it.labels.iter().any(|x| x == l);
+    if let Some((a, p)) = &it.verdict {
+        let safe = !it.protected && it.importance.unwrap_or(0.0) < 2.0;
+        match a.as_str() {
+            "trash" if *p >= 0.8 && safe => return ("trash", "move to trash (30 days to undo)"),
+            "unsubscribe" if *p >= 0.6 => {
+                return ("unsubscribe", "unsubscribe the sender, archive");
+            }
+            "archive" | "trash" if *p >= 0.6 => return ("notifications", "archive"),
+            _ => {}
+        }
+    }
+    if unsub.contains(&it.email) {
+        ("unsubscribe", "unsubscribe the sender, archive")
+    } else if has("CATEGORY_PROMOTIONS") {
+        ("promotions", "archive")
+    } else if has("CATEGORY_SOCIAL") || has("CATEGORY_FORUMS") {
+        ("social", "archive")
+    } else if has("CATEGORY_UPDATES") || ROBOT.iter().any(|r| it.email.contains(r)) {
+        ("notifications", "archive")
+    } else {
+        ("other", "read when you have time; nothing suggested")
+    }
+}
+
+pub fn plan_path() -> PathBuf {
+    crate::db_path().with_file_name("plan.json")
+}
+
+/// The inbox view and its plan. `days`: how far back counts as new.
+pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
+    let since = now_ms - days * 86_400_000;
+    let recent = items(db, since, i64::MAX)?;
+    let old_cut = now_ms - 30 * 86_400_000;
+    let old = items(db, 0, old_cut)?;
+    let unsub: HashSet<String> = crate::act::unsubscribe_candidates(db, 90, 200)?
+        .iter()
+        .filter_map(|c| c["email"].as_str().map(String::from))
+        .collect();
+
+    let mut important: Vec<&Item> = recent.iter().filter(|i| i.score >= IMPORTANT).collect();
+    important.sort_by(|a, b| b.score.cmp(&a.score).then(b.date_ms.cmp(&a.date_ms)));
+
+    let mut groups: BTreeMap<&str, (&str, Vec<&Item>)> = BTreeMap::new();
+    for it in recent.iter().filter(|i| i.score < IMPORTANT) {
+        let (g, action) = group_of(it, &unsub);
+        groups.entry(g).or_insert((action, Vec::new())).1.push(it);
+    }
+    let stale: Vec<&Item> = old.iter().filter(|i| i.score < IMPORTANT).collect();
+    if !stale.is_empty() {
+        groups.insert(
+            "old",
+            (
+                "archive: in the inbox for over 30 days, not important",
+                stale,
+            ),
+        );
+    }
+
+    let mut out_groups = Vec::new();
+    let mut saved = serde_json::Map::new();
+    for (name, (action, list)) in &groups {
+        let mut senders: HashMap<&str, usize> = HashMap::new();
+        for it in list {
+            *senders.entry(it.from.as_str()).or_default() += 1;
+        }
+        let mut top: Vec<(&str, usize)> = senders.into_iter().collect();
+        top.sort_by_key(|a| std::cmp::Reverse(a.1));
+        top.truncate(4);
+        out_groups.push(json!({
+            "group": name, "action": action, "messages": list.len(),
+            "top_senders": top.iter().map(|(s, n)| json!({"from": s, "messages": n})).collect::<Vec<_>>(),
+        }));
+        if *name != "other" {
+            saved.insert(
+                name.to_string(),
+                json!({
+                    "action": if *name == "trash" { "trash" } else { "archive" },
+                    "unsubscribe": *name == "unsubscribe",
+                    "picks": list.iter().map(|i| json!({"account": i.account, "id": i.id,
+                        "email": i.email, "from": i.from, "subject": i.subject, "date": iso(i.date_ms)}))
+                        .collect::<Vec<_>>(),
+                }),
+            );
+        }
+    }
+    let plan = json!({"made_at": now_ms, "days": days, "groups": saved});
+    std::fs::write(plan_path(), serde_json::to_string_pretty(&plan)?)?;
+
+    Ok(json!({
+        "days": days,
+        "new_in_inbox": recent.len(),
+        "important": important.iter().map(|i| i.json()).collect::<Vec<_>>(),
+        "groups": out_groups,
+    }))
+}
+
+/// A saved plan group, and how old the plan is in minutes.
+pub fn planned(group: &str) -> Result<(Value, i64)> {
+    let text = std::fs::read_to_string(plan_path())
+        .context("no plan yet: run `solomail` (or `solomail inbox`) first")?;
+    let plan: Value = serde_json::from_str(&text)?;
+    let age =
+        (chrono::Utc::now().timestamp_millis() - plan["made_at"].as_i64().unwrap_or(0)) / 60_000;
+    let g = plan["groups"].get(group).cloned().with_context(|| {
+        let names: Vec<&str> = plan["groups"]
+            .as_object()
+            .map(|m| m.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        format!(
+            "no group {group:?} in the plan; it has: {}",
+            names.join(", ")
+        )
+    })?;
+    Ok((g, age))
+}

@@ -14,8 +14,9 @@ use crate::store::Store;
 const INSTRUCTIONS: &str = "solomail searches the user's Gmail boxes in a local index, offline \
 (synced by `solomail sync`). mail_search takes words plus Gmail operators (from: label: \
 is:unread after: newer_than: account:) and returns Gmail message ids; with thread_id it reads a \
-whole thread. mail_people lists correspondents. Read-only: to label, archive or reply, pass the \
-ids to a tool that writes (gws).";
+whole thread. mail_people lists correspondents; mail_graph a person's contacts, first contact, \
+or the chain of people between two; mail_inbox what matters now and a plan for the rest. All \
+read-only: archiving, trash and unsubscribing are `solomail` commands the user confirms (--yes).";
 
 /// Clients send numbers as strings at times, and an empty string for "no filter".
 fn count<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
@@ -69,6 +70,48 @@ pub struct PeopleArgs {
     /// Number of people (default 30)
     #[serde(default = "thirty", deserialize_with = "count")]
     n_results: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GraphArgs {
+    /// A person: an address, part of one, or part of a name
+    person: String,
+    /// Optional second person: the shortest chain of people from `person` to them
+    #[serde(default, deserialize_with = "filter")]
+    path_to: Option<String>,
+    /// Number of contacts to list (default 20)
+    #[serde(default = "twenty", deserialize_with = "count")]
+    n_results: usize,
+}
+
+fn twenty() -> usize {
+    20
+}
+fn three() -> usize {
+    3
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct InboxArgs {
+    /// How many days back count as new (default 3)
+    #[serde(default = "three", deserialize_with = "count")]
+    days: usize,
+}
+
+/// mail_graph's work: a person's contacts and how they came in, or a chain.
+pub fn graph(person: &str, path_to: Option<&str>, n: usize) -> Result<Value> {
+    let mut store = Store::open(&crate::db_path())?;
+    crate::graph::refresh(&mut store)?;
+    let (email, name) = crate::graph::resolve(&store.db, person)?;
+    if let Some(to) = path_to {
+        let (to, _) = crate::graph::resolve(&store.db, to)?;
+        return crate::graph::path(&store.db, Some(&email), &to, 4);
+    }
+    Ok(json!({
+        "email": email, "name": name,
+        "contacts": crate::graph::neighbors(&store.db, &email, n)?,
+        "first_contact": crate::graph::intro(&store.db, &email)?,
+    }))
 }
 
 #[derive(Clone)]
@@ -139,6 +182,42 @@ impl Server {
         .await
         .unwrap_or_else(|e| Err(anyhow::anyhow!("mail_search panicked: {e}")));
         Ok(answer("mail_search", out))
+    }
+
+    #[tool(
+        description = "The people graph of the user's mail: for a person (address, part of one, or a name), whom they correspond with (messages each way, first and last date) and their first contact (the first message they appear in, who wrote it, who was copied: usually the introduction). With `path_to`: the shortest chain of people between the two, each hop with the message that links it. Local, read-only."
+    )]
+    async fn mail_graph(
+        &self,
+        Parameters(a): Parameters<GraphArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            graph(&a.person, a.path_to.as_deref(), a.n_results)
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("mail_graph panicked: {e}")));
+        Ok(answer("mail_graph", out))
+    }
+
+    #[tool(
+        description = "What matters in the user's inbox now, and a plan for the rest: important messages (from people the user writes to, threads they answered, important labels), then groups (promotions, social, notifications, old, senders to unsubscribe from) with a suggested action each. Read-only: to act, the user runs `solomail apply <group> --yes`; ask them first."
+    )]
+    async fn mail_inbox(
+        &self,
+        Parameters(a): Parameters<InboxArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            let mut store = Store::open(&crate::db_path())?;
+            crate::graph::refresh(&mut store)?;
+            crate::inbox::view(
+                &store.db,
+                a.days as i64,
+                chrono::Utc::now().timestamp_millis(),
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("mail_inbox panicked: {e}")));
+        Ok(answer("mail_inbox", out))
     }
 
     #[tool(

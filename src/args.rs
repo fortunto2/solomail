@@ -9,8 +9,17 @@ const VALUED: &[(&str, &[&str])] = &[
     ("account", &["-a", "--account"]),
     ("workers", &["--workers"]),
     ("rate", &["--rate"]),
+    ("days", &["--days"]),
+    ("contacts", &["--contacts"]),
 ];
-const SWITCHES: &[(&str, &[&str])] = &[("json", &["--json"]), ("from-gws", &["--from-gws"])];
+const SWITCHES: &[(&str, &[&str])] = &[
+    ("json", &["--json"]),
+    ("from-gws", &["--from-gws"]),
+    ("write", &["--write"]),
+    ("yes", &["-y", "--yes"]),
+    ("judge", &["--judge"]),
+    ("all", &["--all"]),
+];
 
 pub struct Args {
     pub pos: Vec<String>,

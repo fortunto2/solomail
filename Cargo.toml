@@ -1,6 +1,6 @@
 [package]
 name = "solomail"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2024"
 description = "A local, read-only index of Gmail boxes: SQLite FTS5, offline search in milliseconds, CLI and MCP"
 license = "MIT"
@@ -22,6 +22,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 rust-stemmers = "1.2"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 serde_json = { version = "1", features = ["preserve_order"] }
 tiny_http = "0.12"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std"] }

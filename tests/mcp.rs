@@ -54,7 +54,8 @@ fn mcp_lists_both_tools_and_answers_on_an_empty_index() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names.len(), 4, "{names:?}");
+    assert!(names.contains(&"mail_graph") && names.contains(&"mail_inbox"));
     assert!(names.contains(&"mail_search") && names.contains(&"mail_people"));
     let hit = rpc(
         "tools/call",

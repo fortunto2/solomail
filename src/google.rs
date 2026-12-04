@@ -172,7 +172,10 @@ fn random_state() -> String {
 /// The browser consent for one account: a loopback redirect on 127.0.0.1, the
 /// code exchanged for a refresh token, the token into the Keychain. Returns the
 /// mailbox address the token reads.
-pub fn login(acct: &Account) -> Result<String> {
+/// Browser consent. `write`: gmail.modify instead of gmail.readonly, for the
+/// commands that archive, trash and relabel.
+pub fn login(acct: &Account, write: bool) -> Result<String> {
+    let want = if write { MODIFY } else { SCOPE };
     let client = Client::load(acct)?;
     let server = tiny_http::Server::http("127.0.0.1:0")
         .map_err(|e| anyhow::anyhow!("cannot listen on 127.0.0.1: {e}"))?;
@@ -188,15 +191,16 @@ pub fn login(acct: &Account) -> Result<String> {
         client.auth_uri,
         pct(&client.id),
         pct(&redirect),
-        pct(SCOPE),
+        pct(want),
         state
     );
     if let Some(e) = &acct.email {
         url.push_str(&format!("&login_hint={}", pct(e)));
     }
     eprintln!(
-        "Opening the browser for {} (gmail.readonly). If it does not open:\n{url}\n",
-        acct.name
+        "Opening the browser for {} ({}). If it does not open:\n{url}\n",
+        acct.name,
+        want.rsplit('/').next().unwrap_or(want)
     );
     let _ = Command::new("open").arg(&url).status();
     let code = loop {
@@ -239,8 +243,8 @@ pub fn login(acct: &Account) -> Result<String> {
         bail!("token exchange failed ({status}): {}", v["error"]);
     }
     let granted = v["scope"].as_str().unwrap_or("");
-    if granted.split_whitespace().any(|s| s != SCOPE) {
-        bail!("Google granted more than gmail.readonly ({granted}); not storing it");
+    if granted.split_whitespace().any(|s| s != want) {
+        bail!("Google granted more than asked ({granted}); not storing it");
     }
     let refresh = v["refresh_token"]
         .as_str()
@@ -355,6 +359,14 @@ impl Google {
         Ok(api)
     }
 
+    /// The same account, with access tokens narrowed to gmail.modify: for the
+    /// commands that archive, trash or relabel, and only those.
+    pub fn connect_write(acct: &Account) -> Result<Self> {
+        let api = Self::connect(acct)?;
+        *api.scope.lock().unwrap_or_else(|e| e.into_inner()) = MODIFY;
+        Ok(api)
+    }
+
     fn token(&self, force: bool) -> Result<String> {
         let mut slot = self.access.lock().unwrap_or_else(|e| e.into_inner());
         if !force
@@ -404,17 +416,48 @@ impl Google {
     /// GET `path` under users/me. None on 404; retries rate limits and 5xx with
     /// backoff, and a 401 once with a fresh token.
     fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Option<Value>> {
+        self.call(None, path, query)
+    }
+
+    /// POST `body` to `path` under users/me; Null for an empty answer (204).
+    fn post_json(&self, path: &str, body: &Value) -> Result<Option<Value>> {
+        self.call(Some(body), path, &[])
+    }
+
+    fn call(
+        &self,
+        body: Option<&Value>,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Option<Value>> {
         let mut force = false;
         for attempt in 0..6u32 {
             let token = self.token(force)?;
-            let mut req = self
-                .agent
-                .get(format!("{API}/{path}"))
-                .header("Authorization", format!("Bearer {token}"));
-            for (k, v) in query {
-                req = req.query(*k, *v);
-            }
-            let mut resp = match req.call() {
+            let url = format!("{API}/{path}");
+            let sent = match body {
+                None => {
+                    let mut req = self
+                        .agent
+                        .get(&url)
+                        .header("Authorization", format!("Bearer {token}"));
+                    for (k, v) in query {
+                        req = req.query(*k, *v);
+                    }
+                    req.call()
+                }
+                Some(b) => {
+                    let req = self
+                        .agent
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {token}"));
+                    if b.is_null() {
+                        req.send_empty()
+                    } else {
+                        req.send_json(b)
+                    }
+                }
+            };
+            let mut resp = match sent {
                 Ok(r) => r,
                 // A dropped connection or a timeout: the same backoff as a 5xx.
                 Err(_) if attempt < 5 => {
@@ -425,13 +468,17 @@ impl Google {
             };
             let status = resp.status().as_u16();
             match status {
-                200 => {
-                    return Ok(Some(
-                        resp.body_mut()
-                            .with_config()
-                            .limit(64 * 1024 * 1024)
-                            .read_json()?,
-                    ));
+                200 | 204 => {
+                    let text = resp
+                        .body_mut()
+                        .with_config()
+                        .limit(64 * 1024 * 1024)
+                        .read_to_string()?;
+                    return Ok(Some(if text.trim().is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::from_str(&text)?
+                    }));
                 }
                 404 => return Ok(None),
                 401 if !force => {
@@ -440,15 +487,21 @@ impl Google {
                 }
                 _ => {}
             }
-            let body = resp.body_mut().read_to_string().unwrap_or_default();
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            if status == 403 && text.contains("insufficient") {
+                bail!(
+                    "this token cannot change mail (read-only): `solomail login --account A --write` \
+                     or `--from-gws` gives one that can"
+                );
+            }
             let retry = status == 429
                 || status >= 500
-                || (status == 403 && body.to_lowercase().contains("ratelimit"));
+                || (status == 403 && text.to_lowercase().contains("ratelimit"));
             if retry && attempt < 5 {
                 std::thread::sleep(Duration::from_millis(1000 << attempt));
                 continue;
             }
-            let short: String = body.chars().take(300).collect();
+            let short: String = text.chars().take(300).collect();
             bail!("Gmail API {path}: HTTP {status}: {short}");
         }
         bail!("Gmail API {path}: gave up after retries")
@@ -492,6 +545,50 @@ impl Gmail for Google {
             q.push(("pageToken", p));
         }
         self.get_json("history", &q)
+    }
+}
+
+impl crate::act::GmailWrite for Google {
+    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()> {
+        for chunk in ids.chunks(1000) {
+            let body =
+                serde_json::json!({"ids": chunk, "addLabelIds": add, "removeLabelIds": remove});
+            self.post_json("messages/batchModify", &body)?;
+        }
+        Ok(())
+    }
+
+    fn trash(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .post_json(&format!("messages/{id}/trash"), &Value::Null)?
+            .is_some())
+    }
+
+    fn untrash(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .post_json(&format!("messages/{id}/untrash"), &Value::Null)?
+            .is_some())
+    }
+
+    fn headers(&self, id: &str, names: &[&str]) -> Result<Vec<(String, String)>> {
+        let mut q = vec![("format", "metadata")];
+        for n in names {
+            q.push(("metadataHeaders", n));
+        }
+        let v = self
+            .get_json(&format!("messages/{id}"), &q)?
+            .unwrap_or_default();
+        Ok(v["payload"]["headers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| {
+                Some((
+                    h["name"].as_str()?.to_string(),
+                    h["value"].as_str()?.to_string(),
+                ))
+            })
+            .collect())
     }
 }
 

@@ -3,9 +3,14 @@
 //! deletes mail; the ids it prints are for a tool that does (`gws gmail
 //! users messages batchModify`).
 
+pub mod act;
 pub mod args;
+pub mod auth;
 pub mod cli;
 pub mod google;
+pub mod graph;
+pub mod inbox;
+pub mod judge;
 pub mod mcp;
 pub mod parse;
 mod paths;
@@ -16,6 +21,7 @@ pub mod sync;
 #[cfg(test)]
 mod tests;
 mod text;
+pub mod tidy;
 
 use std::path::{Path, PathBuf};
 
@@ -116,6 +122,36 @@ pub fn parse_accounts(raw: &str) -> Result<Vec<Account>> {
         });
     }
     Ok(out)
+}
+
+/// `[inbox]` in the accounts file: user labels (by name; a prefix matches its
+/// children, `Gov` matches `Gov/Tax`) that make a message matter or not.
+#[derive(Debug, Clone, Default)]
+pub struct InboxConfig {
+    pub important: Vec<String>,
+    pub noise: Vec<String>,
+}
+
+pub fn inbox_config() -> InboxConfig {
+    let Ok(raw) = std::fs::read_to_string(config_path()) else {
+        return InboxConfig::default();
+    };
+    let Ok(v) = toml::from_str::<toml::Value>(&raw) else {
+        return InboxConfig::default();
+    };
+    let list = |k: &str| -> Vec<String> {
+        v.get("inbox")
+            .and_then(|i| i.get(k))
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect()
+    };
+    InboxConfig {
+        important: list("important"),
+        noise: list("noise"),
+    }
 }
 
 /// The named account, or every account when `name` is None.

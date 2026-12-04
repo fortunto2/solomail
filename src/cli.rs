@@ -1,4 +1,5 @@
-//! The commands: login, sync, search, thread, people, status (and `mcp`, in main.rs).
+//! The commands: login, sync, search, thread, people, graph, status (and `mcp`, in
+//! main.rs); the inbox and the commands that change mail are in tidy.rs.
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -8,13 +9,24 @@ use super::store::Store;
 use super::sync::{self, Options};
 use crate::args::Args;
 
-pub const USAGE: &str = "solomail — a local, read-only index of Gmail boxes
+pub const USAGE: &str = "solomail — a local index of Gmail boxes: what matters, who is who, what to clear
 
-  solomail login --account A|all          browser consent (gmail.readonly), refresh token
-                                          into the macOS Keychain; once per account
-           [--from-gws]                   or take the token gws already holds; access tokens
-                                          are narrowed to gmail.readonly (or gmail.modify
-                                          alone, when that is all gws was granted)
+  solomail [--days N] [--judge] [-n N]    the inbox: what matters from the last N days (3),
+                                          then the rest in groups, each with an action;
+                                          --judge asks the decision model (Jev) first
+  solomail apply GROUP|all [--yes]        do what the last inbox view suggested for a group
+  solomail archive QUERY [--yes]          take matching mail out of the inbox
+  solomail trash QUERY [--yes]            move matching mail to Gmail's trash (30 days)
+  solomail undo [--yes]                   reverse the last archive or trash
+  solomail unsubscribe [SENDER] [--yes]   senders to unsubscribe from; with SENDER, the
+                                          RFC 8058 one-click POST (never sends mail)
+  solomail judge [-n N]                   the decision model labels your N top people
+  solomail auth [DOMAIN..] [--contacts N] SPF, DMARC and DKIM key sizes of your domains
+                                          (or of your N top correspondents' domains)
+
+  solomail login --account A|all          browser consent, refresh token into the macOS
+           [--from-gws] [--write]         Keychain; --from-gws takes gws's token; --write
+                                          asks for gmail.modify (needed by --yes commands)
   solomail sync [--account A]             full import the first time (resumable), then
            [-n N] [--workers N] [--rate R]  incremental from Gmail's history
   solomail search QUERY [--account A] [-n N]
@@ -24,11 +36,16 @@ pub const USAGE: &str = "solomail — a local, read-only index of Gmail boxes
   solomail thread ID [--account A]        a whole thread (thread or message id), bodies
   solomail people [FILTER] [--account A] [-n N]
                                           who wrote, who got mail from you, two-way threads
+  solomail graph PERSON [-n N]            whom a person corresponds with, both ways
+  solomail path [A] B [-n HOPS]           the shortest chain of people from A (or you)
+                                          to B, each hop with the message linking it
+  solomail intro PERSON                   the first message they appear in, who was on it
   solomail status                         accounts, tokens, counts, cursors
-  solomail mcp                            MCP server on stdio: mail_search, mail_people
+  solomail mcp                            MCP server on stdio (read-only): mail_search,
+                                          mail_people, mail_graph, mail_inbox
 
-Every command takes --json. Ids are Gmail message ids: hand them to a tool that writes
-(`gws gmail users messages batchModify`). solomail never writes to a mailbox.
+Every command takes --json. Nothing changes a mailbox without --yes: without it a
+command prints what it would do. Every change is logged (~/.solo/mail/actions.jsonl).
 
 Accounts: ~/.solo/mail/accounts.toml (SOLOMAIL_ACCOUNTS), one table per box:
   [accounts.work]
@@ -36,29 +53,46 @@ Accounts: ~/.solo/mail/accounts.toml (SOLOMAIL_ACCOUNTS), one table per box:
   email = \"me@example.com\"     # optional: the login must be this address
   query = \"newer_than:3y\"      # optional: limits what the full import lists
   rate = 2.5                   # optional: gets/s at most, room for gws in a small quota
+  [inbox]                      # optional: labels (by name, prefix = subtree) that
+  important = [\"Finance\"]      # make mail matter, or not
+  noise = [\"Noise\"]
 Without it, every ~/.config/gws-<name>/ with a client_secret.json is account <name>.
 Index: ~/.solo/mail/mail.db (SOLOMAIL_DB).";
 
-fn pretty(v: &Value) -> String {
+pub(crate) fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
 
-fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+pub(crate) fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 pub fn run(raw: &[String]) -> Result<()> {
-    let Some(sub) = raw.first() else {
-        println!("{USAGE}");
-        return Ok(());
+    // No command, or only options: the inbox view.
+    let Some(sub) = raw
+        .first()
+        .filter(|s| !s.starts_with('-') || s.as_str() == "-h" || s.as_str() == "--help")
+    else {
+        return crate::tidy::inbox(&Args::parse(raw)?);
     };
     let a = Args::parse(&raw[1..])?;
     match sub.as_str() {
+        "inbox" => crate::tidy::inbox(&a),
+        "apply" => crate::tidy::apply(&a),
+        "archive" => crate::tidy::by_query(&a, crate::act::Action::Archive),
+        "trash" => crate::tidy::by_query(&a, crate::act::Action::Trash),
+        "undo" => crate::tidy::undo(&a),
+        "unsubscribe" => crate::tidy::unsubscribe(&a),
+        "judge" => crate::tidy::judge(&a),
+        "auth" => crate::tidy::auth(&a),
         "login" => login(&a),
         "sync" => sync_cmd(&a),
         "search" => search(&a),
         "thread" => thread(&a),
         "people" => people(&a),
+        "graph" => graph_cmd(&a),
+        "path" => path_cmd(&a),
+        "intro" => intro_cmd(&a),
         "status" => status(&a),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
@@ -76,7 +110,7 @@ fn login(a: &Args) -> Result<()> {
         let email = if a.on("from-gws") {
             google::login_from_gws(&acct)?
         } else {
-            google::login(&acct)?
+            google::login(&acct, a.on("write"))?
         };
         println!("{}: {email}, token in the Keychain", acct.name);
     }
@@ -143,6 +177,11 @@ fn sync_cmd(a: &Args) -> Result<()> {
                 failed.push(acct.name.clone());
             }
         }
+    }
+    // The people graph follows the index; a no-op when nothing changed.
+    let t = std::time::Instant::now();
+    if super::graph::refresh(&mut store)? && !a.on("json") {
+        println!("graph rebuilt ({:.1}s)", t.elapsed().as_secs_f64());
     }
     if a.on("json") {
         println!(
@@ -227,6 +266,109 @@ fn thread(a: &Args) -> Result<()> {
             s(m, "subject"),
             s(m, "body")
         );
+    }
+    Ok(())
+}
+
+/// The index with its people graph current.
+pub(crate) fn graph_store() -> Result<Store> {
+    let mut store = Store::open(&super::db_path())?;
+    super::graph::refresh(&mut store)?;
+    Ok(store)
+}
+
+pub(crate) fn who(v: &Value) -> String {
+    let (name, email) = (s(v, "name"), s(v, "email"));
+    if name.is_empty() || name == email {
+        email.to_string()
+    } else {
+        format!("{name} <{email}>")
+    }
+}
+
+fn graph_cmd(a: &Args) -> Result<()> {
+    let store = graph_store()?;
+    let (email, name) = super::graph::resolve(&store.db, &a.words(0, "person")?)?;
+    let rows = super::graph::neighbors(&store.db, &email, a.num("limit", 20)?)?;
+    if a.on("json") {
+        println!(
+            "{}",
+            pretty(&json!({"email": email, "name": name, "neighbors": rows}))
+        );
+        return Ok(());
+    }
+    println!("{}", who(&json!({"email": email, "name": name})));
+    println!("{:>6} {:>6}  {:16}  who", "to", "from", "last");
+    for r in &rows {
+        println!(
+            "{:>6} {:>6}  {:16}  {}",
+            r["wrote_to_them"].as_i64().unwrap_or(0),
+            r["they_wrote"].as_i64().unwrap_or(0),
+            s(r, "last"),
+            who(r) + if r["you"] == true { "  (you)" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+fn path_cmd(a: &Args) -> Result<()> {
+    let store = graph_store()?;
+    let (from, to) = match a.pos.len() {
+        0 => bail!("path needs a person: `solomail path B` (from you) or `solomail path A B`"),
+        1 => (None, super::graph::resolve(&store.db, &a.pos[0])?.0),
+        _ => (
+            Some(super::graph::resolve(&store.db, &a.pos[0])?.0),
+            super::graph::resolve(&store.db, &a.pos[1])?.0,
+        ),
+    };
+    let p = super::graph::path(&store.db, from.as_deref(), &to, a.num("limit", 4)?)?;
+    if a.on("json") {
+        println!("{}", pretty(&p));
+        return Ok(());
+    }
+    if p["found"] != true {
+        println!("No chain to {to} within {} hops.", p["max_hops"]);
+        return Ok(());
+    }
+    let people = p["people"].as_array().cloned().unwrap_or_default();
+    for (i, person) in people.iter().enumerate() {
+        let you = if person["you"] == true { "  (you)" } else { "" };
+        println!("{}{}", who(person), you);
+        if let Some(h) = p["hops"].get(i) {
+            let v = &h["via"];
+            println!(
+                "   │ {} msgs, last {} {}  {}  \"{}\"",
+                v["messages"],
+                s(v, "date"),
+                s(v, "account"),
+                s(v, "id"),
+                s(v, "subject")
+            );
+        }
+    }
+    Ok(())
+}
+
+fn intro_cmd(a: &Args) -> Result<()> {
+    let store = graph_store()?;
+    let (email, _) = super::graph::resolve(&store.db, &a.words(0, "person")?)?;
+    let v = super::graph::intro(&store.db, &email)?;
+    if a.on("json") {
+        println!("{}", pretty(&v));
+        return Ok(());
+    }
+    let m = &v["message"];
+    println!(
+        "{}\nfirst seen {}: {}\n  {} {}  \"{}\"",
+        who(&v),
+        s(&v, "first_seen"),
+        s(&v, "how"),
+        s(m, "account"),
+        s(m, "id"),
+        s(m, "subject")
+    );
+    for o in v["others_on_it"].as_array().into_iter().flatten() {
+        println!("  {:4} {}", s(o, "role"), who(o));
     }
     Ok(())
 }

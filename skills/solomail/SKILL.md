@@ -1,6 +1,6 @@
 ---
 name: solomail
-description: "Search the user's Gmail boxes offline in a local index (solomail): find a message, a thread, a date or an amount, who wrote what, the people one corresponds with. Use when the user says 'find the email', 'what did X write', 'when did they reply', 'посмотри в почте', 'найди письмо', or a task needs facts that live in mail. Read-only: to label, archive or reply, hand the message ids to a tool that writes (gws). Do NOT use to send or change mail."
+description: "Search the user's Gmail boxes offline in a local index (solomail): find a message, a thread, a date or an amount, who wrote what, the people one corresponds with. Use when the user says 'find the email', 'what did X write', 'when did they reply', 'посмотри в почте', 'найди письмо', or a task needs facts that live in mail. Also: what matters in the inbox now and what to clear ('разбери почту', 'что важного', 'отпишись'), who introduced whom, and whether a domain's SPF/DMARC/DKIM is sound. Writes only with --yes after the user agrees. Do NOT use to send mail."
 allowed-tools: Bash, Read
 argument-hint: "[words and Gmail operators, e.g. 'invoice from:acme newer_than:30d']"
 ---
@@ -30,16 +30,33 @@ solomail status                                              # accounts, counts,
 - Each hit carries `id` (Gmail message id), `thread_id`, account, date, from, to, subject,
   labels (user labels by name) and a snippet with the match in `[brackets]`.
 
-## Acting on results
-
-solomail never writes. Pass the ids to the tool that does, e.g. with gws:
+## The inbox and acting on mail
 
 ```bash
-gws gmail users messages batchModify --params '{"userId":"me"}' \
-  --json '{"ids":["<id>","<id>"],"removeLabelIds":["INBOX"]}'
+solomail --json                     # MCP: mail_inbox. What matters (last 3 days), then groups
+solomail apply notifications        # what it would do; add --yes to do it
+solomail archive "in:inbox from:shop.example"   # likewise, --yes to do it
+solomail undo                       # the last archive or trash; --yes to do it
+solomail unsubscribe [sender]       # candidates, or one sender's one-click unsubscribe
+solomail --judge                    # first ask the decision model (sends mail text to it)
 ```
 
-Ask the user before anything that changes a mailbox.
+Show the user the list and get a yes before any `--yes`. Trash is reversible for 30 days; a
+`mailto:` unsubscribe is printed, never sent. A 403 "insufficient" means the token is read-only:
+the user runs `solomail login --account A --write`.
+
+## People and chains
+
+```bash
+solomail graph jane@acme.example    # MCP: mail_graph. Contacts both ways, first contact
+solomail intro jane                 # who introduced them
+solomail path bob@x.example         # MCP: mail_graph path_to. The chain from the user to Bob
+```
+
+## Mail authentication
+
+`solomail auth [domain..] [--contacts N] --json`: SPF, DMARC and DKIM key sizes, with the fix
+for each finding. Without a domain: the user's own domains (freemail skipped).
 
 ## Freshness
 

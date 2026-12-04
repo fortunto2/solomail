@@ -575,3 +575,153 @@ fn accounts_file_parses() {
     assert!(a[0].gws_dir.ends_with(".config/gws-x") && a[0].gws_dir.is_absolute());
     assert!(super::parse_accounts("[accounts.x]\nemail = \"a@b\"\n").is_err());
 }
+
+// ---- Inbox view, archive/trash/undo, unsubscribe headers -----------------------------
+
+#[derive(Default)]
+struct FakeWrite {
+    calls: Mutex<Vec<String>>,
+}
+
+impl crate::act::GmailWrite for FakeWrite {
+    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("modify {} +{add:?} -{remove:?}", ids.join(",")));
+        Ok(())
+    }
+    fn trash(&self, id: &str) -> Result<bool> {
+        self.calls.lock().unwrap().push(format!("trash {id}"));
+        Ok(id != "gone")
+    }
+    fn untrash(&self, id: &str) -> Result<bool> {
+        self.calls.lock().unwrap().push(format!("untrash {id}"));
+        Ok(true)
+    }
+    fn headers(&self, _id: &str, _names: &[&str]) -> Result<Vec<(String, String)>> {
+        Ok(vec![])
+    }
+}
+
+#[test]
+fn inbox_puts_people_you_answer_above_robots() {
+    let (_d, mut s) = store();
+    sync(&mut s, "rs", &mailbox(), &opt()).unwrap();
+    crate::graph::refresh(&mut s).unwrap();
+    let items = crate::inbox::items(&s.db, 0, i64::MAX).unwrap();
+    let score = |id: &str| items.iter().find(|i| i.id == id).map(|i| i.score);
+    let jane = score("m1").unwrap();
+    let news = score("m3").unwrap();
+    assert!(
+        jane >= crate::inbox::IMPORTANT,
+        "contact + answered thread: {jane}"
+    );
+    assert!(news < crate::inbox::IMPORTANT, "noreply digest: {news}");
+    assert!(score("m2").is_none(), "your own sent mail is not inbox");
+}
+
+#[test]
+fn archive_trash_and_undo_change_gmail_and_the_index_and_log() {
+    let (d, mut s) = store();
+    // SAFETY: the only test that reads SOLOMAIL_DB (for the action log path).
+    unsafe { std::env::set_var("SOLOMAIL_DB", d.path().join("mail.db")) };
+    sync(&mut s, "rs", &mailbox(), &opt()).unwrap();
+    let w = std::sync::Arc::new(FakeWrite::default());
+    let pick = |id: &str| crate::act::Pick {
+        account: "rs".into(),
+        id: id.into(),
+        from: String::new(),
+        subject: String::new(),
+        date: String::new(),
+    };
+    let api = {
+        let w = w.clone();
+        move |_: &str| -> Result<Box<dyn crate::act::GmailWrite>> {
+            struct Shared(std::sync::Arc<FakeWrite>);
+            impl crate::act::GmailWrite for Shared {
+                fn modify(&self, i: &[String], a: &[&str], r: &[&str]) -> Result<()> {
+                    self.0.modify(i, a, r)
+                }
+                fn trash(&self, id: &str) -> Result<bool> {
+                    self.0.trash(id)
+                }
+                fn untrash(&self, id: &str) -> Result<bool> {
+                    self.0.untrash(id)
+                }
+                fn headers(&self, id: &str, n: &[&str]) -> Result<Vec<(String, String)>> {
+                    self.0.headers(id, n)
+                }
+            }
+            Ok(Box::new(Shared(w.clone())))
+        }
+    };
+    let n = crate::act::apply(&mut s, &[pick("m1")], crate::act::Action::Archive, &api).unwrap();
+    assert_eq!(n, 1);
+    assert!(
+        find(&s, "in:inbox invoice").is_empty(),
+        "local copy left the inbox"
+    );
+    let n = crate::act::apply(
+        &mut s,
+        &[pick("m3"), pick("gone")],
+        crate::act::Action::Trash,
+        &api,
+    )
+    .unwrap();
+    assert_eq!(n, 1, "a 404 is not counted");
+    assert!(
+        find(&s, "digest").is_empty(),
+        "trashed mail leaves the index"
+    );
+
+    // Undo reverses the newest change first: the trash.
+    let last = crate::act::last_action().unwrap().unwrap();
+    assert_eq!(last["action"], "trash");
+    crate::act::undo(&mut s, &last, w.as_ref()).unwrap();
+    let last = crate::act::last_action().unwrap().unwrap();
+    assert_eq!(
+        last["action"], "archive",
+        "the trash is undone, the archive is next"
+    );
+    crate::act::undo(&mut s, &last, w.as_ref()).unwrap();
+    assert_eq!(find(&s, "in:inbox invoice"), ["m1"]);
+    assert!(crate::act::last_action().unwrap().is_none());
+    assert_eq!(
+        *w.calls.lock().unwrap(),
+        [
+            "modify m1 +[] -[\"INBOX\"]",
+            "trash m3",
+            "trash gone",
+            "untrash m3",
+            "modify m1 +[\"INBOX\"] -[]"
+        ]
+    );
+}
+
+#[test]
+fn unsubscribe_one_click_only_with_the_post_header_and_https() {
+    let h = |a: &str, b: Option<&str>| {
+        let mut v = vec![("List-Unsubscribe".to_string(), a.to_string())];
+        if let Some(b) = b {
+            v.push(("list-unsubscribe-post".to_string(), b.to_string()));
+        }
+        crate::act::parse_unsubscribe(&v)
+    };
+    let u = h(
+        "<mailto:u@x.io?subject=unsub>, <https://x.io/u/1>",
+        Some("List-Unsubscribe=One-Click"),
+    );
+    assert_eq!(u.one_click.as_deref(), Some("https://x.io/u/1"));
+    assert_eq!(u.links.len(), 2);
+    assert!(
+        h("<https://x.io/u/1>", None).one_click.is_none(),
+        "no RFC 8058 header"
+    );
+    assert!(
+        h("<http://x.io/u/1>", Some("List-Unsubscribe=One-Click"))
+            .one_click
+            .is_none(),
+        "never over plain http"
+    );
+}
