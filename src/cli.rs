@@ -9,7 +9,8 @@ use super::store::Store;
 use super::sync::{self, Options};
 use crate::args::Args;
 
-pub const USAGE: &str = "solomail — a local index of Gmail boxes: what matters, who is who, what to clear
+pub const USAGE: &str =
+    "solomail — a local index of Gmail boxes: what matters, who is who, what to clear
 
   solomail [--days N] [--judge] [-n N]    the inbox: what matters from the last N days (3),
                                           then the rest in groups, each with an action;
