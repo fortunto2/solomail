@@ -23,6 +23,7 @@ pub const USAGE: &str =
                                           RFC 8058 one-click POST (never sends mail)
   solomail judge [-n N]                   the decision model labels your N top people
   solomail auth [DOMAIN..] [--contacts N] SPF, DMARC and DKIM key sizes of your domains
+      [--selectors a,b] [--headers FILE]  also try these DKIM selectors / the s= a raw mail signed with
                                           (or of your N top correspondents' domains)
 
   solomail login --account A|all          browser consent, refresh token into the OS

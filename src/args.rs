@@ -11,6 +11,8 @@ const VALUED: &[(&str, &[&str])] = &[
     ("rate", &["--rate"]),
     ("days", &["--days"]),
     ("contacts", &["--contacts"]),
+    ("selectors", &["--selectors"]),
+    ("headers", &["--headers"]),
 ];
 const SWITCHES: &[(&str, &[&str])] = &[
     ("json", &["--json"]),

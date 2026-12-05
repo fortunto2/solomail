@@ -351,7 +351,45 @@ pub fn spf_lookups(
 }
 
 /// Check one domain: the census's rules, in its words.
-pub fn check(domain: &str, shared: &HashMap<String, String>) -> Result<Value> {
+/// `s=` of every DKIM-Signature signed for `domain` (`d=`) in a mail's raw headers: the selector a
+/// provider really signs with, which no common list holds (SES, for one, uses random tokens).
+pub fn selectors_from_headers(text: &str, domain: &str) -> Vec<String> {
+    let unfolded = text
+        .replace("\r\n", "\n")
+        .replace("\n ", " ")
+        .replace("\n\t", " ");
+    let mut out: Vec<String> = Vec::new();
+    for line in unfolded.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("dkim-signature") {
+            continue;
+        }
+        let t = tags(value);
+        let (Some(d), Some(sel)) = (t.get("d"), t.get("s")) else {
+            continue;
+        };
+        if d.eq_ignore_ascii_case(domain) && !sel.is_empty() && !out.contains(sel) {
+            out.push(sel.clone());
+        }
+    }
+    out
+}
+
+/// `check` with extra selectors tried after the common ones (from `--selectors` or `--headers`).
+pub fn check(domain: &str, shared: &HashMap<String, String>, extra: &[String]) -> Result<Value> {
+    let selectors: Vec<String> = SELECTORS
+        .iter()
+        .map(|s| s.to_string())
+        .chain(extra.iter().map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+        .fold(Vec::new(), |mut v, s| {
+            if !v.contains(&s) {
+                v.push(s);
+            }
+            v
+        });
     let a = agent();
     let mut findings: Vec<String> = Vec::new();
     let mx = dns(&a, domain, 15);
@@ -432,7 +470,7 @@ pub fn check(domain: &str, shared: &HashMap<String, String>) -> Result<Value> {
                 s.spawn(|| {
                     let a = agent();
                     let mut mine = Vec::new();
-                    while let Some(sel) = SELECTORS.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    while let Some(sel) = selectors.get(next.fetch_add(1, Ordering::Relaxed)) {
                         let r =
                             dns(&a, &format!("{sel}._domainkey.{domain}"), 16).unwrap_or_default();
                         mine.push((sel.to_string(), r));
@@ -478,7 +516,7 @@ pub fn check(domain: &str, shared: &HashMap<String, String>) -> Result<Value> {
     if keys.is_empty() && !mx.is_empty() {
         findings.push(format!(
             "no DKIM key under {} common selectors (custom selectors cannot be listed; check your provider).",
-            SELECTORS.len()
+            selectors.len()
         ));
     }
     Ok(json!({
@@ -594,6 +632,16 @@ mod tests {
         assert_eq!(c("v=spf1 mx redirect=i1.test"), Some(3));
         assert_eq!(c("v=spf1 include:missing.test -all"), None);
         assert_eq!(c("v=spf1 include:%{d}.spf.test -all"), Some(1));
+    }
+
+    #[test]
+    fn selectors_come_from_dkim_signatures_of_that_domain_only() {
+        let raw = "Received: x\r\nDKIM-Signature: v=1; a=rsa-sha256; d=reply.example.com;\r\n\ts=7i37qaqlvf; h=from\r\nDKIM-Signature: v=1; d=amazonses.com; s=ug7nbtf\r\ndkim-signature: d=Reply.Example.com; s=7i37qaqlvf\r\nDKIM-Signature: d=reply.example.com; s=second\r\nSubject: hi\r\n";
+        assert_eq!(
+            selectors_from_headers(raw, "reply.example.com"),
+            vec!["7i37qaqlvf".to_string(), "second".to_string()]
+        );
+        assert!(selectors_from_headers(raw, "example.com").is_empty());
     }
 
     #[test]

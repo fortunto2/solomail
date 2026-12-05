@@ -2,7 +2,7 @@
 //! apply, archive, trash, undo, unsubscribe, judge, auth. Every change shows
 //! itself first and needs `--yes`.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::act::{self, Action, GmailWrite, Pick};
@@ -379,9 +379,20 @@ pub fn auth(a: &Args) -> Result<()> {
         return Ok(());
     }
     let shared = crate::auth::shared_keys();
+    // Selectors no common list holds: named, or read from a mail's raw headers (s= of d=<domain>).
+    let named: Vec<String> = a
+        .val("selectors")
+        .map(|s| s.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
+    let headers = match a.val("headers") {
+        Some(f) => std::fs::read_to_string(f).with_context(|| format!("reading {f}"))?,
+        None => String::new(),
+    };
     let mut results = Vec::new();
     for d in &domains {
-        match crate::auth::check(d, &shared) {
+        let mut extra = named.clone();
+        extra.extend(crate::auth::selectors_from_headers(&headers, d));
+        match crate::auth::check(d, &shared, &extra) {
             Ok(r) => results.push(r),
             Err(e) => results.push(json!({"domain": d, "error": format!("{e:#}")})),
         }
