@@ -4,6 +4,7 @@
 //! users messages batchModify`).
 
 pub mod act;
+pub mod approve;
 pub mod args;
 pub mod auth;
 pub mod cli;
@@ -54,7 +55,7 @@ pub fn db_path() -> PathBuf {
     env_path("SOLOMAIL_DB").unwrap_or_else(|| home().join(".solo").join("mail").join("mail.db"))
 }
 
-fn config_path() -> PathBuf {
+pub(crate) fn config_path() -> PathBuf {
     env_path("SOLOMAIL_ACCOUNTS")
         .unwrap_or_else(|| home().join(".solo").join("mail").join("accounts.toml"))
 }

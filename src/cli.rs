@@ -47,6 +47,9 @@ pub const USAGE: &str =
 
 Every command takes --json. Nothing changes a mailbox without --yes: without it a
 command prints what it would do. Every change is logged (~/.solo/mail/actions.jsonl).
+Trash and unsubscribe with --yes also open an approval window when ~/.solo/bin/approve
+is installed (Touch ID or the password; SOLOMAIL_APPROVE=off or [approve] window = []
+turns it off; add \"archive\" to that list to ask for archiving too).
 
 Accounts: ~/.solo/mail/accounts.toml (SOLOMAIL_ACCOUNTS), one table per box:
   [accounts.work]

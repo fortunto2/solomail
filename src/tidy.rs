@@ -31,6 +31,32 @@ fn show_picks(picks: &[Pick], n: usize) {
     }
 }
 
+/// The picks as the approval window lists them.
+fn picks_text(picks: &[Pick], n: usize) -> String {
+    let mut out: Vec<String> = picks
+        .iter()
+        .take(n)
+        .map(|p| format!("{}  {}  {}  \"{}\"", p.date, p.account, p.from, p.subject))
+        .collect();
+    if picks.len() > n {
+        out.push(format!("… and {} more", picks.len() - n));
+    }
+    out.join("\n")
+}
+
+/// Unsubscribing tells each sender: one window for the whole list.
+fn approve_unsubscribe(senders: &[String]) -> Result<bool> {
+    let body = format!(
+        "One-click unsubscribe (RFC 8058) from:\n\n{}",
+        senders.join("\n")
+    );
+    crate::approve::confirm(
+        "unsubscribe",
+        &format!("Unsubscribe from {} sender(s)?", senders.len()),
+        &body,
+    )
+}
+
 /// Run `action` on `picks`, or say what it would do.
 fn act_on(store: &mut Store, picks: &[Pick], action: Action, yes: bool) -> Result<()> {
     if picks.is_empty() {
@@ -41,6 +67,11 @@ fn act_on(store: &mut Store, picks: &[Pick], action: Action, yes: bool) -> Resul
         println!("Would {} {} message(s):", action.name(), picks.len());
         show_picks(picks, 12);
         println!("Run again with --yes to do it (`solomail undo` reverses it).");
+        return Ok(());
+    }
+    let title = format!("{} {} message(s)?", action.name(), picks.len());
+    if !crate::approve::confirm(action.name(), &title, &picks_text(picks, 40))? {
+        println!("Not approved in the window: nothing changed.");
         return Ok(());
     }
     let n = act::apply(store, picks, action, &writer)?;
@@ -179,8 +210,12 @@ pub fn apply(a: &Args) -> Result<()> {
                 .collect();
             senders.sort();
             senders.dedup();
+            let yes = a.on("yes") && !senders.is_empty() && approve_unsubscribe(&senders)?;
+            if a.on("yes") && !senders.is_empty() && !yes {
+                println!("  unsubscribe not approved in the window: skipped");
+            }
             for sender in &senders {
-                unsubscribe_one(&store, sender, a.on("yes"))?;
+                unsubscribe_one(&store, sender, yes)?;
             }
         }
         let action = if g["action"] == "trash" {
@@ -265,7 +300,12 @@ pub fn unsubscribe(a: &Args) -> Result<()> {
     if let Some(sender) = a.pos.first() {
         let (email, _) = crate::graph::resolve(&store.db, sender)
             .or_else(|_| Ok::<_, anyhow::Error>((sender.to_lowercase(), String::new())))?;
-        unsubscribe_one(&store, &email, a.on("yes"))?;
+        let yes = a.on("yes") && approve_unsubscribe(std::slice::from_ref(&email))?;
+        if a.on("yes") && !yes {
+            println!("Not approved in the window: nothing sent.");
+            return Ok(());
+        }
+        unsubscribe_one(&store, &email, yes)?;
         if !a.on("yes") {
             println!("Run again with --yes to unsubscribe.");
         }

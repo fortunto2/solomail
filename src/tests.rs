@@ -758,3 +758,51 @@ fn a_minus_negates_operators_and_words() {
         "a lone minus is a word, not a negation"
     );
 }
+
+#[test]
+fn approve_window_asks_for_trash_and_unsubscribe_by_default_and_obeys_the_config() {
+    use crate::approve::wanted_in;
+    assert!(wanted_in(None, "trash") && wanted_in(None, "unsubscribe"));
+    assert!(
+        !wanted_in(None, "archive"),
+        "archive is undone by `solomail undo`"
+    );
+    let cfg = "[approve]\nwindow = [\"archive\"]\n";
+    assert!(wanted_in(Some(cfg), "archive") && !wanted_in(Some(cfg), "trash"));
+    assert!(!wanted_in(Some("[approve]\nwindow = []\n"), "unsubscribe"));
+}
+
+#[test]
+fn approve_window_answer_is_read_from_its_exit_and_json() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let tool = |name: &str, script: &str| {
+        let p = d.path().join(name);
+        std::fs::write(
+            &p,
+            format!("#!/bin/sh\ncat > {}/seen\n{script}\n", d.path().display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    };
+    let yes = tool(
+        "yes",
+        "echo '{\"approved\": true, \"how\": \"owner-auth\"}'",
+    );
+    let no = tool(
+        "no",
+        "echo '{\"approved\": false, \"how\": \"refused\"}'; exit 1",
+    );
+    let liar = tool("liar", "echo 'ok'");
+    assert!(crate::approve::ask(&yes, "Trash 3 message(s)?", "a\nb").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("seen")).unwrap(),
+        "a\nb"
+    );
+    assert!(!crate::approve::ask(&no, "t", "b").unwrap());
+    assert!(
+        !crate::approve::ask(&liar, "t", "b").unwrap(),
+        "exit 0 without the JSON is not a yes"
+    );
+}
