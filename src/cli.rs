@@ -57,7 +57,7 @@ Accounts: ~/.solo/mail/accounts.toml (SOLOMAIL_ACCOUNTS), one table per box:
   [inbox]                      # optional: labels (by name, prefix = subtree) that
   important = [\"Finance\"]      # make mail matter, or not
   noise = [\"Noise\"]
-  [accounts.icloud]            # an IMAP box instead, read-only (iCloud, Fastmail...):
+  [accounts.icloud]            # an IMAP box instead (iCloud, Fastmail...):
   imap = \"imap.mail.me.com\"    # TLS on 993; `pbpaste | solomail login --account icloud`
   email = \"me@icloud.com\"      # keeps its app password in the keystore
 Without it, every ~/.config/gws-<name>/ with a client_secret.json is account <name>.

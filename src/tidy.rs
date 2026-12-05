@@ -13,6 +13,9 @@ use crate::store::Store;
 
 fn writer(account: &str) -> Result<Box<dyn GmailWrite>> {
     let acct = crate::pick(Some(account))?.remove(0);
+    if acct.imap.is_some() {
+        return Ok(Box::new(crate::imap::Writer::connect(&acct)?));
+    }
     Ok(Box::new(Google::connect_write(&acct)?))
 }
 
@@ -232,8 +235,11 @@ fn unsubscribe_one(store: &Store, sender: &str, yes: bool) -> Result<()> {
         return Ok(());
     };
     let acct = crate::pick(Some(&account))?.remove(0);
-    let api = Google::connect(&acct)?;
-    let headers = GmailWrite::headers(&api, &id, &["List-Unsubscribe", "List-Unsubscribe-Post"])?;
+    let api: Box<dyn GmailWrite> = match acct.imap {
+        Some(_) => Box::new(crate::imap::Writer::connect(&acct)?),
+        None => Box::new(Google::connect(&acct)?),
+    };
+    let headers = api.headers(&id, &["List-Unsubscribe", "List-Unsubscribe-Post"])?;
     let u = act::parse_unsubscribe(&headers);
     match (&u.one_click, yes) {
         (Some(url), true) => {

@@ -66,6 +66,15 @@ CREATE TABLE IF NOT EXISTS labels(
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, people, body,
     tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS imap_uids(
+    account TEXT NOT NULL,
+    id TEXT NOT NULL,
+    folder TEXT NOT NULL,
+    validity INTEGER NOT NULL,
+    uid INTEGER NOT NULL,
+    PRIMARY KEY(account, id)
+);
+CREATE INDEX IF NOT EXISTS imap_uids_at ON imap_uids(account, folder, validity, uid);
 CREATE TABLE IF NOT EXISTS edges(
     src TEXT NOT NULL,
     dst TEXT NOT NULL,

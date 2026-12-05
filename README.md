@@ -88,8 +88,8 @@ itself only issues GETs. For a token that is read-only at Google's end, use the 
 
 ### An IMAP box (iCloud, Fastmail, ...)
 
-A box that is not Gmail goes into the same index over IMAP, read-only: folders are opened with
-EXAMINE and bodies fetched with `BODY.PEEK[]`, so nothing is marked read on the server. It needs
+A box that is not Gmail goes into the same index over IMAP. Sync never changes the server:
+folders are opened with EXAMINE and bodies fetched with `BODY.PEEK[]`, so nothing is marked read. It needs
 an app password (iCloud: account.apple.com, Sign-In and Security, App-Specific Passwords), kept
 in the keystore like the Gmail tokens.
 
@@ -106,8 +106,13 @@ solomail sync --account icloud
 
 Folders become the labels search knows (INBOX, SENT, DRAFT, `Archive`), unseen messages get
 UNREAD, flagged ones STARRED; Junk and Deleted stay out, as spam and trash do for Gmail. A
-reply lands in the thread of what it answers (the root of References). Archive, trash and
-unsubscribe are Gmail-only: on an IMAP box solomail only reads.
+reply lands in the thread of what it answers (the root of References).
+
+`archive`, `trash`, `undo`, `apply` and `unsubscribe` work on it as on Gmail, behind `--yes`:
+archive moves to the Archive folder, trash to the server's trash (iCloud keeps it 30 days),
+undo moves back to INBOX. A move is UID COPY, `\Deleted` and UID EXPUNGE of those UIDs only
+(iCloud has no MOVE), and the new UIDs from UIDPLUS keep each message's id, so the next sync
+fetches nothing again. Unsubscribe reads List-Unsubscribe over IMAP.
 
 ## The inbox
 

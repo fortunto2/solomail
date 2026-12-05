@@ -312,10 +312,7 @@ impl Google {
     /// The account's API, from its Keychain token.
     pub fn connect(acct: &Account) -> Result<Self> {
         if let Some(host) = &acct.imap {
-            anyhow::bail!(
-                "{} is an IMAP box ({host}): solomail only reads it, it cannot label, archive or trash there",
-                acct.name
-            );
+            anyhow::bail!("{} is an IMAP box ({host}), not Gmail", acct.name);
         }
         let client = Client::load(acct)?;
         let refresh = keychain_get(&acct.name)?.with_context(|| {

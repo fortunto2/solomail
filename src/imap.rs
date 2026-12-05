@@ -1,12 +1,15 @@
 //! A mailbox reached over IMAP (iCloud, Fastmail, any server with an app
-//! password), synced into the same index as the Gmail boxes. Read-only: folders
-//! are opened with EXAMINE and bodies fetched with BODY.PEEK, so nothing is
-//! marked read on the server.
+//! password), synced into the same index as the Gmail boxes. Sync never changes
+//! the server: folders are opened with EXAMINE and bodies fetched with BODY.PEEK.
+//! The writes are the same commands as Gmail's, behind `--yes`: archive moves to
+//! the Archive folder, trash to the server's trash, undo back to INBOX, and
+//! unsubscribe reads List-Unsubscribe over IMAP.
 //!
 //! IMAP has no Gmail ids or labels, so they are made up the same way every time:
-//! a message's id is a hash of account, folder, UIDVALIDITY and UID; its thread
-//! is the first Message-ID it refers to; its folder and flags become the labels
-//! the search operators already know (INBOX, SENT, DRAFT, UNREAD, STARRED).
+//! a message's id is a hash of account, folder, UIDVALIDITY and UID, kept in
+//! `imap_uids` so a move solomail makes does not change it; its thread is the
+//! first Message-ID it refers to; its folder and flags become the labels the
+//! search operators already know (INBOX, SENT, DRAFT, UNREAD, STARRED).
 
 use std::collections::{HashMap, HashSet};
 
@@ -163,6 +166,69 @@ pub fn message(account: &str, id: String, raw: &[u8], internal_ms: i64) -> Messa
     }
 }
 
+/// Where each message of a folder sits: UID -> id, for this UIDVALIDITY.
+fn located(
+    db: &rusqlite::Connection,
+    account: &str,
+    folder: &str,
+    validity: u32,
+) -> Result<HashMap<u32, String>> {
+    let mut st = db.prepare(
+        "SELECT uid, id FROM imap_uids WHERE account = ? AND folder = ? AND validity = ?",
+    )?;
+    let rows = st.query_map(params![account, folder, validity], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Record (or move) a message: the id keeps its meaning when solomail moves it,
+/// so an archive, a trash and their undo all name the same message.
+pub fn locate(
+    db: &rusqlite::Connection,
+    account: &str,
+    id: &str,
+    folder: &str,
+    validity: u32,
+    uid: u32,
+) -> Result<()> {
+    db.execute(
+        "DELETE FROM imap_uids WHERE account = ?1 AND folder = ?2 AND validity = ?3 AND uid = ?4 AND id != ?5",
+        params![account, folder, validity, uid, id],
+    )?;
+    db.execute(
+        "INSERT INTO imap_uids(account, id, folder, validity, uid) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(account, id) DO UPDATE SET folder = ?3, validity = ?4, uid = ?5",
+        params![account, id, folder, validity, uid],
+    )?;
+    Ok(())
+}
+
+/// Where a message is now: folder, UIDVALIDITY, UID.
+pub fn location(
+    db: &rusqlite::Connection,
+    account: &str,
+    id: &str,
+) -> Result<Option<(String, u32, u32)>> {
+    use rusqlite::OptionalExtension;
+    Ok(db
+        .query_row(
+            "SELECT folder, validity, uid FROM imap_uids WHERE account = ? AND id = ?",
+            params![account, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
+/// The stored label field holds the same labels, in any order.
+fn same_labels(stored: &str, labels: &[String]) -> bool {
+    let mut a: Vec<&str> = stored.split_whitespace().collect();
+    let mut b: Vec<&str> = labels.iter().map(String::as_str).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}
+
 /// The index's ids and labels for one account.
 fn indexed(store: &Store, account: &str) -> Result<HashMap<String, String>> {
     let mut st = store
@@ -207,13 +273,35 @@ pub fn sync(
         let tx = store
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Where solomail itself moved a message, the id it had stays (see `locate`).
+        let known = located(&tx, account, &folder.name, validity)?;
+        let listed: HashSet<u32> = uids.iter().map(|(u, _)| *u).collect();
+        for (_, gone) in known.iter().filter(|(u, _)| !listed.contains(u)) {
+            tx.execute(
+                "DELETE FROM imap_uids WHERE account = ? AND id = ?",
+                params![account, gone],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM imap_uids WHERE account = ? AND folder = ? AND validity != ?",
+            params![account, folder.name, validity],
+        )?;
+        let mut ids: HashMap<u32, String> = HashMap::new();
         for (uid, flags) in &uids {
-            let id = message_id(account, &folder.name, validity, *uid);
+            let id = match known.get(uid) {
+                Some(id) => id.clone(),
+                None => {
+                    let id = message_id(account, &folder.name, validity, *uid);
+                    locate(&tx, account, &id, &folder.name, validity, *uid)?;
+                    id
+                }
+            };
+            ids.insert(*uid, id.clone());
             let mut labels = base.clone();
             labels.extend(flag_labels(flags));
             match before.get(&id) {
                 None => new.push((*uid, labels)),
-                Some(old) if *old != store::label_field(&labels) => {
+                Some(old) if !same_labels(old, &labels) => {
                     store::set_labels(&tx, account, &id, &labels)?;
                     report.relabeled += 1;
                 }
@@ -238,7 +326,10 @@ pub fn sync(
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             for (uid, raw, internal) in got {
-                let id = message_id(account, &folder.name, validity, uid);
+                let id = ids
+                    .get(&uid)
+                    .cloned()
+                    .unwrap_or_else(|| message_id(account, &folder.name, validity, uid));
                 let mut m = message(account, id, &raw, internal);
                 m.labels = labels.get(&uid).map(|l| (*l).clone()).unwrap_or_default();
                 store::upsert(&tx, account, &m)?;
@@ -250,6 +341,8 @@ pub fn sync(
     let tx = store
         .db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // Gmail's fetch queue means nothing here; undo of a trash leaves an entry in it.
+    tx.execute("DELETE FROM pending WHERE account = ?", [account])?;
     for id in before.keys().filter(|id| !seen.contains(*id)) {
         if store::delete(&tx, account, id)? {
             report.deleted += 1;
@@ -382,6 +475,234 @@ impl Mailbox for Server {
                 ))
             })
             .collect())
+    }
+}
+
+// ---- Writes: archive, trash, undo, unsubscribe headers -------------------------
+
+/// `UID COPY`'s answer under UIDPLUS: `[COPYUID <validity> <from-set> <to-set>]`,
+/// the source and destination UIDs pair up in order.
+pub fn copyuid(response: &str) -> Option<(u32, Vec<(u32, u32)>)> {
+    let i = response.find("[COPYUID ")?;
+    let rest = &response[i + 9..];
+    let rest = &rest[..rest.find(']')?];
+    let mut parts = rest.split_whitespace();
+    let validity = parts.next()?.parse().ok()?;
+    let from = uid_set(parts.next()?)?;
+    let to = uid_set(parts.next()?)?;
+    (from.len() == to.len()).then(|| (validity, from.into_iter().zip(to).collect()))
+}
+
+/// `3,5:7` as [3, 5, 6, 7].
+pub fn uid_set(s: &str) -> Option<Vec<u32>> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        match part.split_once(':') {
+            Some((a, b)) => {
+                let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+                out.extend(a.min(b)..=a.max(b));
+            }
+            None => out.push(part.parse().ok()?),
+        }
+    }
+    Some(out)
+}
+
+/// The named header fields of a raw header block, unfolded, in order.
+pub fn header_fields(raw: &[u8], names: &[&str]) -> Vec<(String, String)> {
+    let text = String::from_utf8_lossy(raw);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut current: Option<(String, String)> = None;
+    for line in text.split("\r\n").flat_map(|l| l.split('\n')) {
+        if line.starts_with([' ', '\t']) {
+            if let Some((_, v)) = current.as_mut() {
+                v.push(' ');
+                v.push_str(line.trim());
+            }
+            continue;
+        }
+        if let Some(c) = current.take() {
+            out.push(c);
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            current = Some((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+    out.extend(current);
+    out.retain(|(k, _)| names.iter().any(|n| n.eq_ignore_ascii_case(k)));
+    out
+}
+
+fn quoted(folder: &str) -> String {
+    format!("\"{}\"", folder.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The write side for an IMAP box, behind the same trait as Gmail's: archive is a
+/// move to the Archive folder, trash a move to the trash folder (the server's own
+/// 30 days apply), undo a move back to INBOX. A move is UID COPY, \Deleted and UID
+/// EXPUNGE of those UIDs only (iCloud has no MOVE); UIDPLUS gives the new UIDs.
+pub struct Writer {
+    account: String,
+    inner: std::sync::Mutex<(Server, Store)>,
+    archive: String,
+    trash: String,
+}
+
+impl Writer {
+    pub fn connect(acct: &crate::Account) -> Result<Self> {
+        let host = acct.imap.as_deref().context("not an IMAP account")?;
+        let user = acct.email.clone().unwrap_or_default();
+        let mut server = Server::connect(host, &user, &acct.name, None)?;
+        let folders = server.folders()?;
+        let find = |special: &str, names: &[&str]| -> Option<String> {
+            folders
+                .iter()
+                .find(|f| f.special.as_deref() == Some(special))
+                .or_else(|| {
+                    folders
+                        .iter()
+                        .find(|f| names.iter().any(|n| f.name.eq_ignore_ascii_case(n)))
+                })
+                .map(|f| f.name.clone())
+        };
+        let archive =
+            find("\\Archive", &["Archive"]).context("the server has no Archive folder")?;
+        let trash = find("\\Trash", &["Deleted Messages", "Trash"])
+            .context("the server has no trash folder")?;
+        let store = Store::open(&crate::db_path())?;
+        Ok(Self {
+            account: acct.name.clone(),
+            inner: std::sync::Mutex::new((server, store)),
+            archive,
+            trash,
+        })
+    }
+
+    /// Move these messages to `dest`, wherever each is now. Unknown ids are skipped;
+    /// returns the ids moved.
+    fn move_to(&self, ids: &[String], dest: &str) -> Result<Vec<String>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (server, store) = &mut *guard;
+        let mut by_folder: HashMap<String, Vec<(u32, String)>> = HashMap::new();
+        for id in ids {
+            if let Some((folder, _, uid)) = location(&store.db, &self.account, id)?
+                && folder != dest
+            {
+                by_folder.entry(folder).or_default().push((uid, id.clone()));
+            }
+        }
+        let mut moved = Vec::new();
+        for (folder, items) in by_folder {
+            let s = &mut server.session;
+            s.select(&folder)?;
+            let set: Vec<String> = items.iter().map(|(u, _)| u.to_string()).collect();
+            let set = set.join(",");
+            let (data, _) = s.run(format!("UID COPY {set} {}", quoted(dest)))?;
+            let pairs = copyuid(&String::from_utf8_lossy(&data));
+            s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)")?;
+            s.uid_expunge(&set)?;
+            let by_uid: HashMap<u32, &String> = items.iter().map(|(u, id)| (*u, id)).collect();
+            match pairs {
+                Some((validity, pairs)) => {
+                    for (from, to) in pairs {
+                        if let Some(id) = by_uid.get(&from) {
+                            locate(&store.db, &self.account, id, dest, validity, to)?;
+                        }
+                    }
+                    // The folder's label follows at once, as the next sync would set it.
+                    let label = |name: &str| {
+                        folder_labels(&Folder {
+                            name: name.into(),
+                            special: None,
+                        })
+                    };
+                    let (old, new) = (label(&folder), label(dest));
+                    for (_, id) in &items {
+                        let remove: Vec<&str> = old.iter().map(String::as_str).collect();
+                        let add: Vec<&str> = new.iter().map(String::as_str).collect();
+                        crate::act::relabel_local(&store.db, &self.account, id, &add, &remove)?;
+                    }
+                }
+                // No COPYUID: the next sync finds them under new ids.
+                None => {
+                    for (_, id) in &items {
+                        store.db.execute(
+                            "DELETE FROM imap_uids WHERE account = ? AND id = ?",
+                            params![self.account, id],
+                        )?;
+                    }
+                }
+            }
+            moved.extend(items.into_iter().map(|(_, id)| id));
+        }
+        Ok(moved)
+    }
+
+    fn flag(&self, ids: &[String], op: &str) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (server, store) = &mut *guard;
+        let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
+        for id in ids {
+            if let Some((folder, _, uid)) = location(&store.db, &self.account, id)? {
+                by_folder.entry(folder).or_default().push(uid.to_string());
+            }
+        }
+        for (folder, uids) in by_folder {
+            server.session.select(&folder)?;
+            server
+                .session
+                .uid_store(uids.join(","), format!("{op}FLAGS.SILENT (\\Seen)"))?;
+        }
+        Ok(())
+    }
+}
+
+impl crate::act::GmailWrite for Writer {
+    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()> {
+        for l in add.iter().chain(remove) {
+            if !["INBOX", "UNREAD"].contains(l) {
+                bail!("{}: an IMAP box has folders, not label {l}", self.account);
+            }
+        }
+        if remove.contains(&"INBOX") {
+            self.move_to(ids, &self.archive)?;
+        } else if add.contains(&"INBOX") {
+            self.move_to(ids, "INBOX")?;
+        }
+        if remove.contains(&"UNREAD") {
+            self.flag(ids, "+")?;
+        } else if add.contains(&"UNREAD") {
+            self.flag(ids, "-")?;
+        }
+        Ok(())
+    }
+
+    fn trash(&self, id: &str) -> Result<bool> {
+        Ok(!self.move_to(&[id.to_string()], &self.trash)?.is_empty())
+    }
+
+    fn untrash(&self, id: &str) -> Result<bool> {
+        Ok(!self.move_to(&[id.to_string()], "INBOX")?.is_empty())
+    }
+
+    fn headers(&self, id: &str, names: &[&str]) -> Result<Vec<(String, String)>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (server, store) = &mut *guard;
+        let Some((folder, _, uid)) = location(&store.db, &self.account, id)? else {
+            bail!(
+                "{}: {id} is not where the index last saw it; sync first",
+                self.account
+            );
+        };
+        server.session.examine(&folder)?;
+        let f = server
+            .session
+            .uid_fetch(uid.to_string(), "BODY.PEEK[HEADER]")?;
+        let raw = f
+            .iter()
+            .find_map(|f| f.header().map(<[u8]>::to_vec))
+            .unwrap_or_default();
+        Ok(header_fields(&raw, names))
     }
 }
 
@@ -569,5 +890,64 @@ Message-ID: <a@x>\r\nDate: Mon, 30 Nov 2026 09:00:00 +0000\r\n\r\nPlease sign.\r
                 .is_err()
         );
         assert!(crate::parse_accounts("[accounts.i]\nemail = \"a@b\"\n").is_err());
+    }
+
+    #[test]
+    fn copyuid_pairs_the_old_uids_with_the_new() {
+        let r = "* OK [COPYUID 1653292441 142,399:400 41:43] Completed\r\nA1 OK done\r\n";
+        assert_eq!(
+            copyuid(r),
+            Some((1_653_292_441, vec![(142, 41), (399, 42), (400, 43)]))
+        );
+        assert_eq!(copyuid("A1 OK [COPYUID 7 1,2 5] x"), None, "counts differ");
+        assert_eq!(copyuid("A1 OK done"), None);
+        assert_eq!(uid_set("5:3,9"), Some(vec![3, 4, 5, 9]));
+    }
+
+    #[test]
+    fn header_fields_unfolds_and_picks() {
+        let raw = b"From: a@b\r\nList-Unsubscribe: <https://x/u?id=1>,\r\n <mailto:u@x>\r\nlist-unsubscribe-post: List-Unsubscribe=One-Click\r\n\r\n";
+        assert_eq!(
+            header_fields(raw, &["List-Unsubscribe", "List-Unsubscribe-Post"]),
+            [
+                (
+                    "List-Unsubscribe".to_string(),
+                    "<https://x/u?id=1>, <mailto:u@x>".to_string()
+                ),
+                (
+                    "list-unsubscribe-post".to_string(),
+                    "List-Unsubscribe=One-Click".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_message_solomail_moved_keeps_its_id_and_is_not_fetched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("m.db")).unwrap();
+        let mut api = Fake {
+            fetched: 0,
+            boxes: vec![
+                (folder("INBOX", None), 1, vec![(5, vec![], REPLY.to_vec())]),
+                (folder("Archive", Some("\\Archive")), 9, vec![]),
+            ],
+        };
+        sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
+        let id = message_id("icloud", "INBOX", 1, 5);
+        assert_eq!(
+            location(&store.db, "icloud", &id).unwrap(),
+            Some(("INBOX".into(), 1, 5))
+        );
+
+        // Archived: the server now has it in Archive as UID 77, COPYUID said so.
+        let raw = api.boxes[0].2.remove(0);
+        api.boxes[1].2.push((77, raw.1, raw.2));
+        locate(&store.db, "icloud", &id, "Archive", 9, 77).unwrap();
+        let r = sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
+        assert_eq!((r.fetched, r.relabeled, r.deleted), (0, 1, 0), "{r:?}");
+        let hit = crate::search_at(&dir.path().join("m.db"), "договор", None, 5).unwrap();
+        assert_eq!(hit[0]["id"], id.as_str());
+        assert!(!hit[0]["labels"].to_string().contains("INBOX"), "{hit:?}");
     }
 }
