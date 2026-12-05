@@ -172,7 +172,7 @@ fn one_address(raw: &str) -> Option<Addr> {
 }
 
 /// Lines a reply quotes (`> …`) are already indexed under the message they quote.
-fn strip_quoted(body: &str) -> String {
+pub(crate) fn strip_quoted(body: &str) -> String {
     let lines: Vec<&str> = body
         .lines()
         .filter(|l| !l.trim_start().starts_with('>'))
@@ -180,7 +180,7 @@ fn strip_quoted(body: &str) -> String {
     lines.join("\n").trim().to_string()
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }

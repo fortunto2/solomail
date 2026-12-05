@@ -9,6 +9,7 @@ pub mod auth;
 pub mod cli;
 pub mod google;
 pub mod graph;
+pub mod imap;
 pub mod inbox;
 pub mod judge;
 pub mod keystore;
@@ -44,6 +45,9 @@ pub struct Account {
     /// Message gets per second at most (`rate = 2.5`): leaves room in a small
     /// per-user quota for gws, which shares the OAuth client's project.
     pub rate: Option<f64>,
+    /// An IMAP server instead of Gmail (`imap = "imap.mail.me.com"`): signs in as
+    /// `email` with an app password from the keystore; `gws_dir` is empty.
+    pub imap: Option<String>,
 }
 
 pub fn db_path() -> PathBuf {
@@ -63,6 +67,10 @@ fn config_path() -> PathBuf {
 /// email = "me@example.com"       # optional: the login must be this address
 /// query = "newer_than:3y"        # optional: what the full import lists
 /// rate = 2.5                     # optional: message gets per second at most
+///
+/// [accounts.icloud]               # an IMAP box instead (iCloud, Fastmail...)
+/// imap = "imap.mail.me.com"       # the server, TLS on port 993
+/// email = "me@icloud.com"         # the address it signs in as
 /// ```
 ///
 /// Without the file: every `~/.config/gws-<name>/` holding a client_secret.json.
@@ -88,6 +96,7 @@ pub fn accounts() -> Result<Vec<Account>> {
                 email: None,
                 query: None,
                 rate: None,
+                imap: None,
             });
         }
     }
@@ -102,13 +111,23 @@ pub fn parse_accounts(raw: &str) -> Result<Vec<Account>> {
     };
     let mut out = Vec::new();
     for (name, a) in table {
-        let gws = a
-            .get("gws")
+        let imap = a
+            .get("imap")
             .and_then(toml::Value::as_str)
-            .with_context(|| format!("account {name} has no `gws` dir"))?;
+            .map(String::from);
+        let gws = a.get("gws").and_then(toml::Value::as_str);
+        let gws_dir = match (gws, &imap) {
+            (Some(g), None) => expand(g),
+            (None, Some(_)) => PathBuf::new(),
+            (Some(_), Some(_)) => bail!("account {name} has both `gws` and `imap`: pick one"),
+            (None, None) => bail!("account {name} has neither a `gws` dir nor an `imap` server"),
+        };
+        if imap.is_some() && a.get("email").is_none() {
+            bail!("IMAP account {name} needs `email`, the address it signs in as");
+        }
         out.push(Account {
             name: name.clone(),
-            gws_dir: expand(gws),
+            gws_dir,
             email: a
                 .get("email")
                 .and_then(toml::Value::as_str)
@@ -120,6 +139,7 @@ pub fn parse_accounts(raw: &str) -> Result<Vec<Account>> {
             rate: a
                 .get("rate")
                 .and_then(|r| r.as_float().or(r.as_integer().map(|i| i as f64))),
+            imap,
         });
     }
     Ok(out)

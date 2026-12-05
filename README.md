@@ -86,6 +86,29 @@ into the keystore; nothing is printed. gws usually holds a wide grant (Drive, Ca
 narrows only to scopes granted verbatim), and a token that comes back wider is refused. solomail
 itself only issues GETs. For a token that is read-only at Google's end, use the browser login.
 
+### An IMAP box (iCloud, Fastmail, ...)
+
+A box that is not Gmail goes into the same index over IMAP, read-only: folders are opened with
+EXAMINE and bodies fetched with `BODY.PEEK[]`, so nothing is marked read on the server. It needs
+an app password (iCloud: account.apple.com, Sign-In and Security, App-Specific Passwords), kept
+in the keystore like the Gmail tokens.
+
+```toml
+[accounts.icloud]
+imap = "imap.mail.me.com"      # TLS on port 993
+email = "me@icloud.com"        # the address it signs in as
+```
+
+```bash
+pbpaste | solomail login --account icloud   # checked against the server, then stored
+solomail sync --account icloud
+```
+
+Folders become the labels search knows (INBOX, SENT, DRAFT, `Archive`), unseen messages get
+UNREAD, flagged ones STARRED; Junk and Deleted stay out, as spam and trash do for Gmail. A
+reply lands in the thread of what it answers (the root of References). Archive, trash and
+unsubscribe are Gmail-only: on an IMAP box solomail only reads.
+
 ## The inbox
 
 ```

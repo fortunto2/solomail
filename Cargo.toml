@@ -1,6 +1,6 @@
 [package]
 name = "solomail"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 description = "A local, read-only index of Gmail boxes: SQLite FTS5, offline search in milliseconds, CLI and MCP"
 license = "MIT"
@@ -16,6 +16,9 @@ path = "src/main.rs"
 anyhow = "1"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
+imap-proto = "0.16"
+mail-parser = "1"
 regex = "1"
 rmcp = { version = "3.8", features = ["server", "macros", "transport-io"] }
 rusqlite = { version = "0.37", features = ["bundled"] }

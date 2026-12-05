@@ -57,6 +57,9 @@ Accounts: ~/.solo/mail/accounts.toml (SOLOMAIL_ACCOUNTS), one table per box:
   [inbox]                      # optional: labels (by name, prefix = subtree) that
   important = [\"Finance\"]      # make mail matter, or not
   noise = [\"Noise\"]
+  [accounts.icloud]            # an IMAP box instead, read-only (iCloud, Fastmail...):
+  imap = \"imap.mail.me.com\"    # TLS on 993; `pbpaste | solomail login --account icloud`
+  email = \"me@icloud.com\"      # keeps its app password in the keystore
 Without it, every ~/.config/gws-<name>/ with a client_secret.json is account <name>.
 Index: ~/.solo/mail/mail.db (SOLOMAIL_DB).";
 
@@ -108,6 +111,10 @@ fn login(a: &Args) -> Result<()> {
         bail!("login needs --account NAME (one browser consent per account)");
     };
     for acct in super::pick((name != "all").then_some(name))? {
+        if let Some(host) = &acct.imap {
+            imap_login(&acct, host)?;
+            continue;
+        }
         let email = if a.on("from-gws") {
             google::login_from_gws(&acct)?
         } else {
@@ -119,6 +126,32 @@ fn login(a: &Args) -> Result<()> {
             crate::keystore::backend()?.name()
         );
     }
+    Ok(())
+}
+
+/// An IMAP box signs in with an app password (iCloud: account.apple.com, Sign-In and
+/// Security, App-Specific Passwords). It is read from stdin, so it never sits in argv
+/// or shell history: `pbpaste | solomail login --account icloud`.
+fn imap_login(acct: &super::Account, host: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    let user = acct.email.as_deref().unwrap_or_default();
+    if std::io::stdin().is_terminal() {
+        eprint!("{} app password for {user} (not shown): ", acct.name);
+        let _ = std::process::Command::new("stty").arg("-echo").status();
+    }
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    if std::io::stdin().is_terminal() {
+        let _ = std::process::Command::new("stty").arg("echo").status();
+        eprintln!();
+    }
+    read?;
+    crate::imap::login(host, user, &acct.name, &line)?;
+    println!(
+        "{}: {user} on {host}, app password in the {}",
+        acct.name,
+        crate::keystore::backend()?.name()
+    );
     Ok(())
 }
 
@@ -142,6 +175,42 @@ fn sync_cmd(a: &Args) -> Result<()> {
                 busy.push(acct.name.clone());
                 continue;
             }
+        }
+        if let Some(host) = &acct.imap {
+            let t = std::time::Instant::now();
+            let user = acct.email.clone().unwrap_or_default();
+            let r =
+                crate::imap::Server::connect(host, &user, &acct.name, None).and_then(|mut api| {
+                    let r = crate::imap::sync(&mut store, &acct.name, &user, &mut api);
+                    api.logout();
+                    r
+                });
+            match r {
+                Ok(r) => {
+                    if !a.on("json") {
+                        println!(
+                            "{}: imap {} — {} fetched, {} relabeled, {} deleted, {} failed ({:.1}s)",
+                            acct.name,
+                            r.mode,
+                            r.fetched,
+                            r.relabeled,
+                            r.deleted,
+                            r.failed,
+                            t.elapsed().as_secs_f64()
+                        );
+                    }
+                    reports.push(
+                        json!({"account": acct.name, "mode": r.mode, "fetched": r.fetched,
+                        "relabeled": r.relabeled, "deleted": r.deleted, "failed": r.failed,
+                        "pending": 0, "imap": host}),
+                    );
+                }
+                Err(e) => {
+                    eprintln!("{}: sync failed: {e:#}", acct.name);
+                    failed.push(acct.name.clone());
+                }
+            }
+            continue;
         }
         let api = match Google::connect(&acct) {
             Ok(api) => api,
@@ -410,13 +479,16 @@ fn status(a: &Args) -> Result<()> {
     let indexed = store.stats()?;
     let mut rows = Vec::new();
     for acct in super::accounts()? {
-        let token = google::keychain_get(&acct.name)?.is_some();
+        let token = match &acct.imap {
+            Some(_) => crate::imap::password(&acct.name)?.is_some(),
+            None => google::keychain_get(&acct.name)?.is_some(),
+        };
         let idx = indexed
             .iter()
             .find(|r| r["account"] == acct.name.as_str())
             .cloned()
             .unwrap_or(json!({}));
-        rows.push(json!({"account": acct.name, "gws": acct.gws_dir, "token": token, "index": idx}));
+        rows.push(json!({"account": acct.name, "gws": acct.gws_dir, "imap": acct.imap, "token": token, "index": idx}));
     }
     if a.on("json") {
         println!("{}", pretty(&Value::Array(rows)));

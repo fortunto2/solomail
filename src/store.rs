@@ -236,7 +236,7 @@ fn joined(addrs: &[Addr]) -> String {
 }
 
 /// " INBOX UNREAD " — padded, so `LIKE '% X %'` matches one whole label.
-fn label_field(labels: &[String]) -> String {
+pub(crate) fn label_field(labels: &[String]) -> String {
     format!(" {} ", labels.join(" "))
 }
 
