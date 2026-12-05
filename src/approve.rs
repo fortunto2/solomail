@@ -56,16 +56,19 @@ pub fn confirm(action: &str, title: &str, body: &str) -> Result<bool> {
     if !wanted(action) {
         return Ok(true);
     }
+    let kind = if action == "trash" { "delete" } else { action };
     match tool() {
-        Some(tool) => ask(&tool, title, body),
+        Some(tool) => ask(&tool, title, body, kind),
         None => Ok(true),
     }
 }
 
 /// Run the window tool; approved only on exit 0 with `"approved": true`.
-pub fn ask(tool: &std::path::Path, title: &str, body: &str) -> Result<bool> {
+pub fn ask(tool: &std::path::Path, title: &str, body: &str, kind: &str) -> Result<bool> {
     let mut child = Command::new(tool)
-        .args(["--title", title, "--action", "Yes"])
+        .args([
+            "--title", title, "--action", "Yes", "--cancel", "No", "--kind", kind,
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

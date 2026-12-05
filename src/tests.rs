@@ -795,14 +795,14 @@ fn approve_window_answer_is_read_from_its_exit_and_json() {
         "echo '{\"approved\": false, \"how\": \"refused\"}'; exit 1",
     );
     let liar = tool("liar", "echo 'ok'");
-    assert!(crate::approve::ask(&yes, "Trash 3 message(s)?", "a\nb").unwrap());
+    assert!(crate::approve::ask(&yes, "Trash 3 message(s)?", "a\nb", "delete").unwrap());
     assert_eq!(
         std::fs::read_to_string(d.path().join("seen")).unwrap(),
         "a\nb"
     );
-    assert!(!crate::approve::ask(&no, "t", "b").unwrap());
+    assert!(!crate::approve::ask(&no, "t", "b", "delete").unwrap());
     assert!(
-        !crate::approve::ask(&liar, "t", "b").unwrap(),
+        !crate::approve::ask(&liar, "t", "b", "delete").unwrap(),
         "exit 0 without the JSON is not a yes"
     );
 }
