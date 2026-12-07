@@ -44,6 +44,12 @@ the macOS Keychain (`security`), libsecret on Linux (`secret-tool`), or, where n
 use `cargo install`.
 
 ```bash
+brew install fortunto2/tap/solomail        # macOS, Apple silicon
+```
+
+Or the binary directly:
+
+```bash
 curl -fL -o ~/.solo/bin/solomail --create-dirs \
   https://github.com/fortunto2/solomail/releases/latest/download/solomail-macos-arm64
 chmod +x ~/.solo/bin/solomail
