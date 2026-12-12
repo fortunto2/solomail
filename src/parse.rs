@@ -69,11 +69,11 @@ pub fn message(v: &Value) -> Message {
     };
     let (mut plain, mut html, mut attachments) = (String::new(), String::new(), Vec::new());
     walk(payload, &mut plain, &mut html, &mut attachments);
-    let body = if plain.trim().is_empty() {
-        html_to_text(&html)
+    let body = readable(if plain.trim().is_empty() {
+        &html
     } else {
-        plain
-    };
+        &plain
+    });
     Message {
         id: v["id"].as_str().unwrap_or("").to_string(),
         thread_id: v["threadId"].as_str().unwrap_or("").to_string(),
@@ -202,6 +202,47 @@ static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").expect("st
 static SPACES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[ \t\u{a0}]+").expect("static regex"));
 static BLANKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n+").expect("static regex"));
+
+static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(html|body|table|td|tr|div|p|br|span|a|img)\b").expect("static regex")
+});
+/// A style sheet left bare in a plain part: `@media … { a {…} }` or `sel { prop: v; }`.
+static CSS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?s)@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}|[^\n{}]{1,200}\{[^{}]*:[^{}]*;[^{}]*\}",
+    )
+    .expect("static regex")
+});
+static LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<a\b[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a\s*>"#)
+        .expect("static regex")
+});
+
+/// The text a person reads: markup turned into text (links kept as `text (url)`), stray
+/// style sheets dropped, blank runs folded. Plain parts of HTML mail often carry both.
+/// Used when a message is indexed and again when a thread is read, so older rows read clean.
+pub fn readable(body: &str) -> String {
+    let t = if MARKUP.is_match(body) {
+        let linked = LINK.replace_all(body, |c: &regex::Captures| {
+            let text = TAG.replace_all(&c[2], " ").trim().to_string();
+            let url = &c[1];
+            if text.is_empty() || text == url || url.starts_with("mailto:") {
+                format!(" {text} ")
+            } else {
+                format!(" {text} ({url}) ")
+            }
+        });
+        html_to_text(&linked)
+    } else {
+        body.to_string()
+    };
+    let t = CSS.replace_all(&t, "");
+    let lines: Vec<&str> = t.lines().map(str::trim).collect();
+    BLANKS
+        .replace_all(&lines.join("\n"), "\n\n")
+        .trim()
+        .to_string()
+}
 
 /// An HTML-only message as text: enough for a search to match its words.
 pub fn html_to_text(html: &str) -> String {

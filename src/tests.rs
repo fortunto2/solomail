@@ -533,6 +533,13 @@ fn parse_handles_real_world_headers_and_bodies() {
     assert_eq!(m.subject, "S", "header names in any case");
     assert_eq!(m.body, "Hello & welcome\n\nBye");
 
+    // A plain part that is really HTML with a bare style sheet: text and links survive, the rest goes.
+    let messy = "Welcome.\n@media only screen {\n a {color: #0088cc;}\n}\ntable.section {\n width: 100% !important;\n}\n<table role=\"presentation\" style=\"width:600px;\"><tr><td style=\"color:#666\">Read the <a href=\"https://ex.com/terms\">terms</a>.</td></tr></table>";
+    assert_eq!(
+        parse::readable(messy),
+        "Welcome.\n\nRead the terms (https://ex.com/terms) ."
+    );
+
     let with_file = json!({"id": "f", "threadId": "f", "payload": {"mimeType": "multipart/mixed", "parts": [
         {"mimeType": "text/plain", "body": {"data": b64("see file")}},
         {"mimeType": "application/pdf", "filename": "contract.pdf", "body": {"attachmentId": "A1"}}]}});

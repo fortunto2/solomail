@@ -398,7 +398,10 @@ impl Store {
             .query_map(params![account, thread], |r| {
                 let mut o = row_json(r)?;
                 o.remove("snippet");
-                o.insert("body".into(), json!(r.get::<_, String>("body")?));
+                o.insert(
+                    "body".into(),
+                    json!(crate::parse::readable(&r.get::<_, String>("body")?)),
+                );
                 Ok(Value::Object(o))
             })?
             .collect::<rusqlite::Result<_>>()?;
