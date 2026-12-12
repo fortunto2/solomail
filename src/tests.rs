@@ -813,3 +813,73 @@ fn approve_window_answer_is_read_from_its_exit_and_json() {
         "exit 0 without the JSON is not a yes"
     );
 }
+
+// ---- Mailroom: received mail over its REST API -----------------------------------------
+
+struct FakeMailroom {
+    rows: Vec<Value>,
+    reads: usize,
+}
+
+impl super::mailroom::Inbound for FakeMailroom {
+    fn page(&mut self, after: Option<&str>) -> Result<(Vec<Value>, bool)> {
+        let start = after.map_or(0, |a| {
+            self.rows.iter().position(|r| r["id"] == a).unwrap() + 1
+        });
+        let page: Vec<Value> = self.rows.iter().skip(start).take(2).cloned().collect();
+        Ok((page, start + 2 < self.rows.len()))
+    }
+    fn one(&mut self, id: &str) -> Result<Value> {
+        self.reads += 1;
+        Ok(self.rows.iter().find(|r| r["id"] == id).unwrap().clone())
+    }
+}
+
+fn received(id: &str, day: u32, spam: bool) -> Value {
+    json!({"id": id, "created_at": format!("2026-12-{day:02}T10:00:00.000Z"),
+        "from": "Ann Lee <Ann@Example.com>", "to": ["hello@reply.example.com"], "cc": [],
+        "subject": format!("question {id}"), "message_id": format!("<{id}@example.com>"),
+        "in_reply_to": null, "spam": spam, "attachments": [], "html": null,
+        "text": format!("Hi, about {id}\n\n> quoted old text")})
+}
+
+#[test]
+fn mailroom_received_mail_is_indexed_newest_first_and_only_once() {
+    let (_d, mut s) = store();
+    // Newest first, as the API lists it; r3 is spam and stays out.
+    let mut api = FakeMailroom {
+        rows: vec![
+            received("r4", 12, false),
+            received("r3", 11, true),
+            received("r2", 10, false),
+            received("r1", 9, false),
+        ],
+        reads: 0,
+    };
+    let r = super::mailroom::sync(&mut s, "mr", &mut api).unwrap();
+    assert_eq!((r.mode, r.fetched, api.reads), ("full", 3, 3));
+    assert_eq!(find(&s, "question"), find(&s, "from:ann@example.com"));
+    assert_eq!(find(&s, "question").len(), 3);
+    // A new email arrives: the next sync reads it and stops at the first one it knows.
+    api.rows.insert(0, received("r5", 13, false));
+    api.reads = 0;
+    let r = super::mailroom::sync(&mut s, "mr", &mut api).unwrap();
+    assert_eq!((r.mode, r.fetched, api.reads), ("incremental", 1, 1));
+    let m = super::mailroom::message("mr", &received("r9", 13, false));
+    assert_eq!(m.from[0].name, "Ann Lee");
+    assert_eq!(m.labels, vec!["INBOX".to_string()]);
+    assert!(m.body.contains("about r9") && !m.body.contains("quoted old text"));
+}
+
+#[test]
+fn mailroom_account_parses_and_refuses_a_second_kind() {
+    let a =
+        super::parse_accounts("[accounts.mr]\nmailroom = \"https://mail.example.com\"\n").unwrap();
+    assert_eq!(a[0].mailroom.as_deref(), Some("https://mail.example.com"));
+    assert!(
+        super::parse_accounts(
+            "[accounts.mr]\nmailroom = \"https://m\"\nimap = \"i\"\nemail = \"a@b\"\n"
+        )
+        .is_err()
+    );
+}

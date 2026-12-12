@@ -120,6 +120,26 @@ undo moves back to INBOX. A move is UID COPY, `\Deleted` and UID EXPUNGE of thos
 (iCloud has no MOVE), and the new UIDs from UIDPLUS keep each message's id, so the next sync
 fetches nothing again. Unsubscribe reads List-Unsubscribe over IMAP.
 
+### A Mailroom inbox
+
+[Mailroom](https://github.com/RVP97/mailroom) (self-hosted, Resend-compatible) receives the
+replies to a product's mail and its site forms. solomail reads that received mail into the same
+index over Mailroom's REST API, read-only: what Mailroom sends (transactional mail, newsletters)
+stays out, and so does mail its spam check flagged.
+
+```toml
+[accounts.mailroom]
+mailroom = "https://mail.example.com"
+```
+
+```bash
+pbpaste | solomail login --account mailroom   # a full-access API key, checked with one read
+solomail sync --account mailroom              # newest first, stops at the first known email
+```
+
+Its mail is labelled INBOX, so search, people and the inbox view see it beside Gmail.
+`archive`, `trash` and `unsubscribe` refuse the account: nothing is ever written to Mailroom.
+
 ## The inbox
 
 ```

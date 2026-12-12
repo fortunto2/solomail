@@ -314,6 +314,12 @@ impl Google {
         if let Some(host) = &acct.imap {
             anyhow::bail!("{} is an IMAP box ({host}), not Gmail", acct.name);
         }
+        if let Some(url) = &acct.mailroom {
+            anyhow::bail!(
+                "{} is a Mailroom inbox ({url}), read-only: nothing changes there",
+                acct.name
+            );
+        }
         let client = Client::load(acct)?;
         let refresh = keychain_get(&acct.name)?.with_context(|| {
             format!(

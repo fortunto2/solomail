@@ -14,6 +14,7 @@ pub mod imap;
 pub mod inbox;
 pub mod judge;
 pub mod keystore;
+pub mod mailroom;
 pub mod mcp;
 pub mod parse;
 mod paths;
@@ -49,6 +50,9 @@ pub struct Account {
     /// An IMAP server instead of Gmail (`imap = "imap.mail.me.com"`): signs in as
     /// `email` with an app password from the keystore; `gws_dir` is empty.
     pub imap: Option<String>,
+    /// A Mailroom instance instead (`mailroom = "https://mail.example.com"`): its received
+    /// mail, read-only, with an API key from the keystore; `gws_dir` is empty.
+    pub mailroom: Option<String>,
 }
 
 pub fn db_path() -> PathBuf {
@@ -72,6 +76,9 @@ pub(crate) fn config_path() -> PathBuf {
 /// [accounts.icloud]               # an IMAP box instead (iCloud, Fastmail...)
 /// imap = "imap.mail.me.com"       # the server, TLS on port 993
 /// email = "me@icloud.com"         # the address it signs in as
+///
+/// [accounts.mailroom]             # a Mailroom instance's received mail, read-only
+/// mailroom = "https://mail.example.com"
 /// ```
 ///
 /// Without the file: every `~/.config/gws-<name>/` holding a client_secret.json.
@@ -98,6 +105,7 @@ pub fn accounts() -> Result<Vec<Account>> {
                 query: None,
                 rate: None,
                 imap: None,
+                mailroom: None,
             });
         }
     }
@@ -116,12 +124,18 @@ pub fn parse_accounts(raw: &str) -> Result<Vec<Account>> {
             .get("imap")
             .and_then(toml::Value::as_str)
             .map(String::from);
+        let mailroom = a
+            .get("mailroom")
+            .and_then(toml::Value::as_str)
+            .map(String::from);
         let gws = a.get("gws").and_then(toml::Value::as_str);
-        let gws_dir = match (gws, &imap) {
-            (Some(g), None) => expand(g),
-            (None, Some(_)) => PathBuf::new(),
-            (Some(_), Some(_)) => bail!("account {name} has both `gws` and `imap`: pick one"),
-            (None, None) => bail!("account {name} has neither a `gws` dir nor an `imap` server"),
+        let gws_dir = match (gws, &imap, &mailroom) {
+            (Some(g), None, None) => expand(g),
+            (None, Some(_), None) | (None, None, Some(_)) => PathBuf::new(),
+            (None, None, None) => {
+                bail!("account {name} has none of a `gws` dir, an `imap` server, a `mailroom` URL")
+            }
+            _ => bail!("account {name} has more than one of `gws`, `imap`, `mailroom`: pick one"),
         };
         if imap.is_some() && a.get("email").is_none() {
             bail!("IMAP account {name} needs `email`, the address it signs in as");
@@ -141,6 +155,7 @@ pub fn parse_accounts(raw: &str) -> Result<Vec<Account>> {
                 .get("rate")
                 .and_then(|r| r.as_float().or(r.as_integer().map(|i| i as f64))),
             imap,
+            mailroom,
         });
     }
     Ok(out)

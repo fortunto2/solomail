@@ -1,7 +1,7 @@
 //! The commands: login, sync, search, thread, people, graph, status (and `mcp`, in
 //! main.rs); the inbox and the commands that change mail are in tidy.rs.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use super::google::{self, Google};
@@ -119,6 +119,10 @@ fn login(a: &Args) -> Result<()> {
             imap_login(&acct, host)?;
             continue;
         }
+        if let Some(url) = &acct.mailroom {
+            mailroom_login(&acct, url)?;
+            continue;
+        }
         let email = if a.on("from-gws") {
             google::login_from_gws(&acct)?
         } else {
@@ -130,6 +134,33 @@ fn login(a: &Args) -> Result<()> {
             crate::keystore::backend()?.name()
         );
     }
+    Ok(())
+}
+
+/// A Mailroom account stores an API key (a full-access key: reading received mail needs it),
+/// read from stdin like the IMAP password, and checks it with one page of received mail.
+fn mailroom_login(acct: &super::Account, url: &str) -> Result<()> {
+    let mut line = String::new();
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        eprint!(
+            "{} Mailroom API key (pipe it: pbpaste | solomail login --account {}): ",
+            acct.name, acct.name
+        );
+    }
+    std::io::stdin().read_line(&mut line)?;
+    let key = line.trim();
+    if key.is_empty() {
+        bail!("no key on stdin");
+    }
+    crate::mailroom::set_key(&acct.name, key)?;
+    let mut api = crate::mailroom::Api::connect(&acct.name, url)?;
+    crate::mailroom::Inbound::page(&mut api, None)
+        .context("the key was stored, but reading received mail failed")?;
+    println!(
+        "{}: {url}, API key in the {}",
+        acct.name,
+        crate::keystore::backend()?.name()
+    );
     Ok(())
 }
 
@@ -179,6 +210,32 @@ fn sync_cmd(a: &Args) -> Result<()> {
                 busy.push(acct.name.clone());
                 continue;
             }
+        }
+        if let Some(url) = &acct.mailroom {
+            let t = std::time::Instant::now();
+            let r = crate::mailroom::Api::connect(&acct.name, url)
+                .and_then(|mut api| crate::mailroom::sync(&mut store, &acct.name, &mut api));
+            match r {
+                Ok(r) => {
+                    if !a.on("json") {
+                        println!(
+                            "{}: mailroom {} — {} fetched, {} failed ({:.1}s)",
+                            acct.name,
+                            r.mode,
+                            r.fetched,
+                            r.failed,
+                            t.elapsed().as_secs_f64()
+                        );
+                    }
+                    reports.push(json!({"account": acct.name, "mode": r.mode, "fetched": r.fetched,
+                        "relabeled": 0, "deleted": 0, "failed": r.failed, "pending": 0, "mailroom": url}));
+                }
+                Err(e) => {
+                    eprintln!("{}: sync failed: {e:#}", acct.name);
+                    failed.push(acct.name.clone());
+                }
+            }
+            continue;
         }
         if let Some(host) = &acct.imap {
             let t = std::time::Instant::now();
@@ -483,16 +540,17 @@ fn status(a: &Args) -> Result<()> {
     let indexed = store.stats()?;
     let mut rows = Vec::new();
     for acct in super::accounts()? {
-        let token = match &acct.imap {
-            Some(_) => crate::imap::password(&acct.name)?.is_some(),
-            None => google::keychain_get(&acct.name)?.is_some(),
+        let token = match (&acct.imap, &acct.mailroom) {
+            (Some(_), _) => crate::imap::password(&acct.name)?.is_some(),
+            (_, Some(_)) => crate::mailroom::key(&acct.name)?.is_some(),
+            _ => google::keychain_get(&acct.name)?.is_some(),
         };
         let idx = indexed
             .iter()
             .find(|r| r["account"] == acct.name.as_str())
             .cloned()
             .unwrap_or(json!({}));
-        rows.push(json!({"account": acct.name, "gws": acct.gws_dir, "imap": acct.imap, "token": token, "index": idx}));
+        rows.push(json!({"account": acct.name, "gws": acct.gws_dir, "imap": acct.imap, "mailroom": acct.mailroom, "token": token, "index": idx}));
     }
     if a.on("json") {
         println!("{}", pretty(&Value::Array(rows)));
