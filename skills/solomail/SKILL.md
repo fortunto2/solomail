@@ -11,6 +11,10 @@ argument-hint: "[words and Gmail operators, e.g. 'invoice from:acme newer_than:3
 milliseconds, offline, with no API quota spent. Search it first; go to the Gmail API (gws)
 only to act on what you found, or when the index is behind.
 
+Before writing or drafting a reply, read the comments at the top of `~/.solo/mail/accounts.toml`:
+the user may note there which box (and which alias or domain) sends what. Reply from the box the
+thread lives in unless that note says otherwise; send through gws, never through solomail.
+
 ## Search
 
 ```bash
