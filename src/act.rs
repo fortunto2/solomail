@@ -4,8 +4,7 @@
 //! Gmail's trash (30 days to take it back), never a permanent delete. Every change
 //! is appended to `actions.jsonl` next to the index, and `undo` reverses the last
 //! one. The local index is updated at once, so the next search already agrees.
-//! Unsubscribing is the RFC 8058 one-click POST only: solomail never sends mail,
-//! so a `mailto:` unsubscribe is printed for you, not acted on.
+//! Unsubscribing uses the RFC 8058 one-click POST only. A `mailto:` link is printed.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -71,11 +70,15 @@ pub fn log_path() -> PathBuf {
     crate::db_path().with_file_name("actions.jsonl")
 }
 
-fn log(entry: &Value) -> Result<()> {
+pub(crate) fn log(entry: &Value) -> Result<()> {
+    let path = log_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(log_path())?;
+        .open(path)?;
     writeln!(f, "{entry}")?;
     Ok(())
 }

@@ -1,6 +1,6 @@
 {
   "name": "solomail",
-  "description": "Search your Gmail boxes offline from a local SQLite index: a skill and an MCP server (mail_search, mail_people). Read-only.",
+  "description": "Search your Gmail boxes offline with a read-only MCP server. The skill also supports Gmail drafts and sending with human approval.",
   "version": "0.1.2",
   "author": {
     "name": "Rustam Salavatov",

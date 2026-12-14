@@ -14,6 +14,17 @@ const VALUED: &[(&str, &[&str])] = &[
     ("selectors", &["--selectors"]),
     ("headers", &["--headers"]),
 ];
+const SEND: &[(&str, &[&str])] = &[
+    ("account", &["-a", "--account"]),
+    ("from", &["--from"]),
+    ("name", &["--name"]),
+    ("to", &["--to"]),
+    ("cc", &["--cc"]),
+    ("subject", &["--subject"]),
+    ("body-file", &["--body-file"]),
+    ("reply-to-thread", &["--reply-to-thread"]),
+];
+const SEND_SWITCHES: &[(&str, &[&str])] = &[("yes", &["--yes"]), ("json", &["--json"])];
 const SWITCHES: &[(&str, &[&str])] = &[
     ("json", &["--json"]),
     ("from-gws", &["--from-gws"]),
@@ -31,6 +42,24 @@ pub struct Args {
 
 impl Args {
     pub fn parse(raw: &[String]) -> Result<Self> {
+        Self::parse_options(raw, false)
+    }
+
+    /// Require the full --yes for delivery and reject ambiguous repeated fields.
+    pub fn parse_send(raw: &[String]) -> Result<Self> {
+        let a = Self::parse_options(raw, true)?;
+        if !a.pos.is_empty() {
+            bail!("send takes options only");
+        }
+        Ok(a)
+    }
+
+    fn parse_options(raw: &[String], send: bool) -> Result<Self> {
+        let (valued, switches) = if send {
+            (SEND, SEND_SWITCHES)
+        } else {
+            (VALUED, SWITCHES)
+        };
         let mut a = Self {
             pos: Vec::new(),
             vals: HashMap::new(),
@@ -43,10 +72,15 @@ impl Args {
                 a.pos.extend(it.by_ref().cloned());
                 break;
             }
-            if let Some((name, _)) = VALUED.iter().find(|(_, s)| s.contains(&arg.as_str())) {
+            if let Some((name, _)) = valued.iter().find(|(_, s)| s.contains(&arg.as_str())) {
                 let v = it.next().with_context(|| format!("{arg} needs a value"))?;
-                a.vals.insert(name, v.clone());
-            } else if let Some((name, _)) = SWITCHES.iter().find(|(_, s)| s.contains(&arg.as_str()))
+                if send && v.starts_with("--") {
+                    bail!("{arg} needs a value, got {v}");
+                }
+                if a.vals.insert(name, v.clone()).is_some() && send {
+                    bail!("repeated option: --{name}");
+                }
+            } else if let Some((name, _)) = switches.iter().find(|(_, s)| s.contains(&arg.as_str()))
             {
                 a.switches.insert(name);
             } else if arg.starts_with('-') && arg.len() > 1 {

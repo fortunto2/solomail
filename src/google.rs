@@ -1,8 +1,5 @@
-//! The real Gmail API, read-only: OAuth with the `gmail.readonly` scope and
-//! nothing else, the refresh token in the macOS Keychain, the access token only
-//! in memory. The OAuth client is the one gws already uses (its
-//! `client_secret.json`, read where it lies, never copied). Every write to a
-//! mailbox stays in gws.
+//! Gmail API with one OAuth scope per access token. The refresh token lives in
+//! the OS keystore, the access token only in memory. Reuse the gws OAuth client.
 
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -17,7 +14,7 @@ use super::sync::Gmail;
 pub const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
 /// The fallback for a token imported from gws, whose grant has gmail.modify
 /// but not gmail.readonly: Google narrows only to scopes granted verbatim.
-/// Still no Drive, Calendar or anything else, and this module only ever GETs.
+/// Writes always request this scope directly.
 const MODIFY: &str = "https://www.googleapis.com/auth/gmail.modify";
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const KEYCHAIN_SERVICE: &str = "solomail";
@@ -82,7 +79,7 @@ pub fn keychain_set(account: &str, token: &str) -> Result<()> {
 
 // ---- OAuth login -------------------------------------------------------------
 
-fn pct(s: &str) -> String {
+pub(crate) fn pct(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -136,8 +133,7 @@ fn random_state() -> String {
 /// The browser consent for one account: a loopback redirect on 127.0.0.1, the
 /// code exchanged for a refresh token, the token into the Keychain. Returns the
 /// mailbox address the token reads.
-/// Browser consent. `write`: gmail.modify instead of gmail.readonly, for the
-/// commands that archive, trash and relabel.
+/// `write` requests gmail.modify instead of gmail.readonly.
 pub fn login(acct: &Account, write: bool) -> Result<String> {
     let want = if write { MODIFY } else { SCOPE };
     let client = Client::load(acct)?;
@@ -213,7 +209,7 @@ pub fn login(acct: &Account, write: bool) -> Result<String> {
     let refresh = v["refresh_token"]
         .as_str()
         .context("Google sent no refresh token")?;
-    let api = Google::new(&client, refresh.to_string());
+    let api = Google::new(&client, refresh.to_string(), &acct.name);
     let email = api.profile()?["emailAddress"]
         .as_str()
         .unwrap_or("")
@@ -263,7 +259,7 @@ pub fn login_from_gws(acct: &Account) -> Result<String> {
         .as_str()
         .filter(|t| !t.is_empty())
         .context("gws holds no refresh token")?;
-    let api = Google::new(&client, refresh.to_string());
+    let api = Google::new(&client, refresh.to_string(), &acct.name);
     let email = api.profile()?["emailAddress"]
         .as_str()
         .unwrap_or("")
@@ -284,6 +280,7 @@ pub fn login_from_gws(acct: &Account) -> Result<String> {
 
 pub struct Google {
     agent: ureq::Agent,
+    account: String,
     id: String,
     secret: String,
     token_uri: String,
@@ -296,9 +293,10 @@ pub struct Google {
 }
 
 impl Google {
-    fn new(c: &Client, refresh: String) -> Self {
+    fn new(c: &Client, refresh: String, account: &str) -> Self {
         Self {
             agent: agent(),
+            account: account.to_string(),
             id: c.id.clone(),
             secret: c.secret.clone(),
             token_uri: c.token_uri.clone(),
@@ -327,17 +325,23 @@ impl Google {
                 acct.name
             )
         })?;
-        let mut api = Self::new(&client, refresh);
+        let mut api = Self::new(&client, refresh, &acct.name);
         api.query = acct.query.clone();
         Ok(api)
     }
 
-    /// The same account, with access tokens narrowed to gmail.modify: for the
-    /// commands that archive, trash or relabel, and only those.
+    /// The same account, with access tokens narrowed to gmail.modify for writes.
     pub fn connect_write(acct: &Account) -> Result<Self> {
         let api = Self::connect(acct)?;
         *api.scope.lock().unwrap_or_else(|e| e.into_inner()) = MODIFY;
         Ok(api)
+    }
+
+    fn needs_write(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "read-only token: gmail.modify required. Run `solomail login --account {} --write`",
+            self.account
+        )
     }
 
     fn token(&self, force: bool) -> Result<String> {
@@ -364,7 +368,10 @@ impl Google {
             if v["access_token"].is_string() {
                 break v;
             }
-            if v["error"] == "invalid_scope" && *scope == SCOPE {
+            if v["error"] == "invalid_scope" {
+                if *scope == MODIFY {
+                    return Err(self.needs_write());
+                }
                 *scope = MODIFY;
                 continue;
             }
@@ -375,6 +382,9 @@ impl Google {
         };
         let t = v["access_token"].as_str().unwrap_or_default();
         let granted = v["scope"].as_str().unwrap_or(*scope);
+        if *scope == MODIFY && granted.trim() == SCOPE {
+            return Err(self.needs_write());
+        }
         if granted.split_whitespace().any(|s| s != *scope) {
             bail!(
                 "Google issued an access token beyond {} ({granted}); refusing it",
@@ -403,6 +413,9 @@ impl Google {
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<Option<Value>> {
+        // A timeout or 5xx can follow a successful submission. Replaying it
+        // could deliver the same mail twice or create a second draft.
+        let replayable = !matches!(path, "messages/send" | "drafts");
         let mut force = false;
         for attempt in 0..6u32 {
             let token = self.token(force)?;
@@ -433,7 +446,7 @@ impl Google {
             let mut resp = match sent {
                 Ok(r) => r,
                 // A dropped connection or a timeout: the same backoff as a 5xx.
-                Err(_) if attempt < 5 => {
+                Err(_) if replayable && attempt < 5 => {
                     std::thread::sleep(Duration::from_millis(500 << attempt));
                     continue;
                 }
@@ -461,16 +474,13 @@ impl Google {
                 _ => {}
             }
             let text = resp.body_mut().read_to_string().unwrap_or_default();
-            if status == 403 && text.contains("insufficient") {
-                bail!(
-                    "this token cannot change mail (read-only): `solomail login --account A --write` \
-                     or `--from-gws` gives one that can"
-                );
+            if status == 403 && text.to_ascii_lowercase().contains("insufficient") {
+                return Err(self.needs_write());
             }
             let retry = status == 429
                 || status >= 500
                 || (status == 403 && text.to_lowercase().contains("ratelimit"));
-            if retry && attempt < 5 {
+            if replayable && retry && attempt < 5 {
                 std::thread::sleep(Duration::from_millis(1000 << attempt));
                 continue;
             }
@@ -483,6 +493,37 @@ impl Google {
     fn must(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         self.get_json(path, query)?
             .with_context(|| format!("Gmail API {path}: 404"))
+    }
+
+    pub(crate) fn send_as(&self) -> Result<Value> {
+        self.must("settings/sendAs", &[])
+    }
+
+    pub(crate) fn thread_headers(&self, id: &str) -> Result<Value> {
+        self.must(
+            &format!("threads/{}", pct(id)),
+            &[
+                ("format", "metadata"),
+                ("metadataHeaders", "Subject"),
+                ("metadataHeaders", "Message-ID"),
+                ("metadataHeaders", "References"),
+                ("metadataHeaders", "In-Reply-To"),
+            ],
+        )
+    }
+
+    pub(crate) fn submit(&self, message: Value, send: bool) -> Result<Value> {
+        let (path, body) = submission(message, send);
+        self.post_json(path, &body)?
+            .with_context(|| format!("Gmail API {path}: 404"))
+    }
+}
+
+fn submission(message: Value, send: bool) -> (&'static str, Value) {
+    if send {
+        ("messages/send", message)
+    } else {
+        ("drafts", serde_json::json!({"message": message}))
     }
 }
 
@@ -568,6 +609,23 @@ impl crate::act::GmailWrite for Google {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_yes_delivers_the_message() {
+        use crate::args::Args;
+        let message = serde_json::json!({"threadId":"123","raw":"abc"});
+        let args = Args::parse_send(&[]).unwrap();
+        let (path, draft) = submission(message.clone(), args.on("yes"));
+        assert_eq!(path, "drafts");
+        assert_eq!(draft["message"], message);
+        let args = Args::parse_send(&["--yes".into()]).unwrap();
+        assert_eq!(
+            submission(message.clone(), args.on("yes")),
+            ("messages/send", message)
+        );
+        assert!(Args::parse_send(&["-y".into()]).is_err());
+        assert!(Args::parse_send(&["--subject".into(), "--yes".into()]).is_err());
+    }
 
     #[test]
     fn percent_round_trip_and_redirect_params() {

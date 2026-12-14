@@ -1,7 +1,5 @@
-//! solomail: a local, read-only index of Gmail boxes, searched offline in
-//! milliseconds, kept current by `solomail sync`. Nothing here sends, labels, archives or
-//! deletes mail; the ids it prints are for a tool that does (`gws gmail
-//! users messages batchModify`).
+//! solomail: a local mail index, searched offline and kept current by
+//! `solomail sync`. The CLI can also manage mail and draft or send through Gmail.
 
 pub mod act;
 pub mod approve;
@@ -20,6 +18,7 @@ pub mod parse;
 mod paths;
 pub mod search;
 mod secrets;
+pub mod send;
 pub mod store;
 pub mod sync;
 #[cfg(test)]

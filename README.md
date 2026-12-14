@@ -9,9 +9,9 @@ On top of the index: `solomail` alone shows what matters in the inbox and a plan
 introduced whom and the chain of people between two; `solomail auth` checks that mail from
 your domains is hard to forge.
 
-**Nothing changes a mailbox without `--yes`.** Without it, every command prints what it would
-do. Trash is Gmail's trash (30 days), never a permanent delete; every change is logged and
-`solomail undo` reverses the last one. solomail never sends mail. The MCP tools only read.
+**Sending requires `--yes`.** Without it, `solomail send` saves a Gmail draft and inbox
+actions show a preview. Changes are logged. Trash keeps mail for 30 days, and
+`solomail undo` reverses the last archive or trash. The MCP tools only read.
 
 ```
 $ solomail search "invoice from:stripe newer_than:60d" -n 1
@@ -87,10 +87,10 @@ solomail sync                          # first time: everything; later: what cha
 
 `--from-gws` reads gws's refresh token with `gws auth export --unmasked` and pipes it straight
 into the keystore; nothing is printed. gws usually holds a wide grant (Drive, Calendar,
-`gmail.modify`). Every access token solomail makes from it is narrowed at refresh to
-`gmail.readonly`, or to `gmail.modify` alone when the grant has no `gmail.readonly` (Google
-narrows only to scopes granted verbatim), and a token that comes back wider is refused. solomail
-itself only issues GETs. For a token that is read-only at Google's end, use the browser login.
+`gmail.modify`). Each access token is narrowed to one Gmail scope. Reads request
+`gmail.readonly` and fall back to `gmail.modify` if the grant lacks the read scope.
+Writes request `gmail.modify` directly. For a read-only grant, use the browser login
+without `--write`.
 
 ### An IMAP box (iCloud, Fastmail, ...)
 
@@ -139,6 +139,32 @@ solomail sync --account mailroom              # newest first, stops at the first
 
 Its mail is labelled INBOX, so search, people and the inbox view see it beside Gmail.
 `archive`, `trash` and `unsubscribe` refuse the account: nothing is ever written to Mailroom.
+
+## Sending
+
+List the box's Gmail “Send mail as” identities, then save a draft for review.
+
+```bash
+solomail identities --account work
+solomail send --account work --from team@example.com --to jane@example.org \
+  --cc sam@example.org --subject "Friday's schedule" --body-file reply.txt
+```
+
+`identities` is read-only. Omit `--account` to list all configured Gmail boxes. Use the
+primary address or an alias with verification status `accepted`. An unknown or unverified
+`--from` exits with status 2. The display name comes from Gmail unless you supply `--name`.
+Both commands accept `--json`.
+
+`send` reads a UTF-8 plain-text file. Use comma-separated email addresses for `--to` and
+optional `--cc`. For a reply, add `--reply-to-thread ID` and match the thread's subject.
+Solomail gets the reply headers from the last message in Gmail.
+
+The command prints the draft ID and a Gmail link. **Only after the human approves the
+text and From**, run the same command with `--yes` to send. This sends a fresh message
+from the file and leaves the review draft in Gmail. Edits made in Gmail stay in the draft.
+
+Drafts and delivery both require `gmail.modify`. Upgrade a read-only token with
+`solomail login --account work --write`, or use `--from-gws` if gws has that grant.
 
 ## The inbox
 

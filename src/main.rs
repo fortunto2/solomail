@@ -11,6 +11,12 @@ fn main() -> Result<()> {
             .enable_all()
             .build()?
             .block_on(solomail::mcp::serve()),
-        _ => solomail::cli::run(&raw),
+        _ => match solomail::cli::run(&raw) {
+            Err(e) if e.is::<solomail::send::InvalidFrom>() => {
+                eprintln!("Error: {e:#}");
+                std::process::exit(2);
+            }
+            result => result,
+        },
     }
 }

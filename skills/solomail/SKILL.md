@@ -1,6 +1,6 @@
 ---
 name: solomail
-description: "Search the user's Gmail boxes offline in a local index (solomail): find a message, a thread, a date or an amount, who wrote what, the people one corresponds with. Use when the user says 'find the email', 'what did X write', 'when did they reply', 'посмотри в почте', 'найди письмо', or a task needs facts that live in mail. Also: what matters in the inbox now and what to clear ('разбери почту', 'что важного', 'отпишись'), who introduced whom, and whether a domain's SPF/DMARC/DKIM is sound. Writes only with --yes after the user agrees. Do NOT use to send mail."
+description: "Search the user's Gmail boxes offline in a local index (solomail): find a message, a thread, a date or an amount, who wrote what, the people one corresponds with. Use when the user says 'find the email', 'what did X write', 'when did they reply', 'посмотри в почте', 'найди письмо', or a task needs facts that live in mail. Also: what matters in the inbox now and what to clear ('разбери почту', 'что важного', 'отпишись'), who introduced whom, and whether a domain's SPF/DMARC/DKIM is sound. Draft Gmail messages and send with --yes only after human approval."
 allowed-tools: Bash, Read
 argument-hint: "[words and Gmail operators, e.g. 'invoice from:acme newer_than:30d']"
 ---
@@ -13,7 +13,12 @@ only to act on what you found, or when the index is behind.
 
 Before writing or drafting a reply, read the comments at the top of `~/.solo/mail/accounts.toml`:
 the user may note there which box (and which alias or domain) sends what. Reply from the box the
-thread lives in unless that note says otherwise; send through gws, never through solomail.
+thread lives in unless that note says otherwise.
+
+**Sending** — List identities with `solomail identities --account A`. Draft first with
+`solomail send --account A --from EMAIL --to EMAIL --subject S --body-file F` (add
+`--reply-to-thread ID` for replies). Show the draft and From to the human. Add `--yes`
+only after they approve both the exact text and the From identity, re-running the identical command and an unchanged body file (`--yes` sends a fresh message, not the reviewed draft).
 
 ## Search
 

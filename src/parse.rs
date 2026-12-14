@@ -51,22 +51,22 @@ pub fn label_ids(v: &Value) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn header<'a>(message: &'a Value, name: &str) -> &'a str {
+    message["payload"]["headers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|h| {
+            h["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .and_then(|h| h["value"].as_str())
+        .unwrap_or("")
+}
+
 pub fn message(v: &Value) -> Message {
     let payload = &v["payload"];
-    let header = |name: &str| -> String {
-        payload["headers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|h| {
-                h["name"]
-                    .as_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(name))
-            })
-            .and_then(|h| h["value"].as_str())
-            .unwrap_or("")
-            .to_string()
-    };
     let (mut plain, mut html, mut attachments) = (String::new(), String::new(), Vec::new());
     walk(payload, &mut plain, &mut html, &mut attachments);
     let body = readable(if plain.trim().is_empty() {
@@ -80,10 +80,10 @@ pub fn message(v: &Value) -> Message {
         history_id: num(&v["historyId"]),
         date_ms: num(&v["internalDate"]) as i64,
         labels: label_ids(&v["labelIds"]),
-        from: addresses(&header("From")),
-        to: addresses(&header("To")),
-        cc: addresses(&header("Cc")),
-        subject: header("Subject"),
+        from: addresses(header(v, "From")),
+        to: addresses(header(v, "To")),
+        cc: addresses(header(v, "Cc")),
+        subject: header(v, "Subject").to_string(),
         snippet: html_entities(v["snippet"].as_str().unwrap_or("")),
         body: clip(&strip_quoted(&body), BODY_CAP),
         attachments,

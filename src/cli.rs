@@ -1,5 +1,5 @@
 //! The commands: login, sync, search, thread, people, graph, status (and `mcp`, in
-//! main.rs); the inbox and the commands that change mail are in tidy.rs.
+//! main.rs). See tidy.rs for inbox actions and send.rs for Gmail drafts and sending.
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -22,13 +22,17 @@ pub const USAGE: &str =
   solomail unsubscribe [SENDER] [--yes]   senders to unsubscribe from; with SENDER, the
                                           RFC 8058 one-click POST (never sends mail)
   solomail judge [-n N]                   the decision model labels your N top people
+  solomail identities [--account A]       list Gmail send-as addresses and verification
+  solomail send --account A --from EMAIL --to EMAIL[,..] [--cc EMAIL[,..]]
+      --subject S --body-file F [--name NAME] [--reply-to-thread ID] [--yes]
+                                          create a Gmail draft, or send with --yes
   solomail auth [DOMAIN..] [--contacts N] SPF, DMARC and DKIM key sizes of your domains
       [--selectors a,b] [--headers FILE]  also try these DKIM selectors / the s= a raw mail signed with
                                           (or of your N top correspondents' domains)
 
   solomail login --account A|all          browser consent, refresh token into the OS
            [--from-gws] [--write]         keystore; --from-gws takes gws's token; --write
-                                          asks for gmail.modify (needed by --yes commands)
+                                          asks for gmail.modify (including drafts)
   solomail sync [--account A]             full import the first time (resumable), then
            [-n N] [--workers N] [--rate R]  incremental from Gmail's history
   solomail search QUERY [--account A] [-n N]
@@ -46,8 +50,8 @@ pub const USAGE: &str =
   solomail mcp                            MCP server on stdio (read-only): mail_search,
                                           mail_people, mail_graph, mail_inbox
 
-Every command takes --json. Nothing changes a mailbox without --yes: without it a
-command prints what it would do. Every change is logged (~/.solo/mail/actions.jsonl).
+Every command takes --json. Without --yes, send saves a draft and inbox actions
+print a preview. Every change is logged (~/.solo/mail/actions.jsonl).
 Trash and unsubscribe with --yes also open an approval window when ~/.solo/bin/approve
 is installed (Touch ID or the password; SOLOMAIL_APPROVE=off or [approve] window = []
 turns it off; add \"archive\" to that list to ask for archiving too).
@@ -83,6 +87,9 @@ pub fn run(raw: &[String]) -> Result<()> {
     else {
         return crate::tidy::inbox(&Args::parse(raw)?);
     };
+    if sub == "send" {
+        return crate::send::send(&Args::parse_send(&raw[1..])?);
+    }
     let a = Args::parse(&raw[1..])?;
     match sub.as_str() {
         "inbox" => crate::tidy::inbox(&a),
@@ -93,6 +100,7 @@ pub fn run(raw: &[String]) -> Result<()> {
         "unsubscribe" => crate::tidy::unsubscribe(&a),
         "judge" => crate::tidy::judge(&a),
         "auth" => crate::tidy::auth(&a),
+        "identities" => crate::send::identities(&a),
         "login" => login(&a),
         "sync" => sync_cmd(&a),
         "search" => search(&a),
