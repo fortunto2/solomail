@@ -13,6 +13,10 @@ your domains is hard to forge.
 actions show a preview. Changes are logged. Trash keeps mail for 30 days, and
 `solomail undo` reverses the last archive or trash. The MCP tools only read.
 
+If `~/.solo/bin/approve` is installed, `send`, `trash` and `unsubscribe` with `--yes`
+open an approval window by default. An explicit `window` list under `[approve]` in
+`accounts.toml` replaces these defaults. Drafts never open the window.
+
 ```
 $ solomail search "invoice from:stripe newer_than:60d" -n 1
 2026-11-18 23:09  work 1a1f047acb5186fc  1a1f047acb5186fc
@@ -146,14 +150,15 @@ List the box's Gmail “Send mail as” identities, then save a draft for review
 
 ```bash
 solomail identities --account work
-solomail send --account work --from team@example.com --to jane@example.org \
+solomail send --account work --from team@example.org --to jane@example.org \
   --cc sam@example.org --subject "Friday's schedule" --body-file reply.txt
 ```
 
 `identities` is read-only. Omit `--account` to list all configured Gmail boxes. Use the
 primary address or an alias with verification status `accepted`. An unknown or unverified
 `--from` exits with status 2. The display name comes from Gmail unless you supply `--name`.
-Both commands accept `--json`.
+Both commands accept `--json` and stop if the configured account email differs from
+Gmail's primary address.
 
 `send` reads a UTF-8 plain-text file. Use comma-separated email addresses for `--to` and
 optional `--cc`. For a reply, add `--reply-to-thread ID` and match the thread's subject.

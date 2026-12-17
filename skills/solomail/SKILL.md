@@ -20,6 +20,9 @@ thread lives in unless that note says otherwise.
 `--reply-to-thread ID` for replies). Show the draft and From to the human. Add `--yes`
 only after they approve both the exact text and the From identity, re-running the identical command and an unchanged body file (`--yes` sends a fresh message, not the reviewed draft).
 
+When installed, the approval window opens by default for `send`, `trash` and
+`unsubscribe` with `--yes`. Drafts never ask. If the owner declines, stop.
+
 ## Search
 
 ```bash

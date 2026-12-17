@@ -1,6 +1,7 @@
 //! Gmail send-as identities, plain-text drafts and explicitly confirmed delivery.
 
 use std::fmt;
+use std::io::{self, Write};
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result, ensure};
@@ -16,11 +17,29 @@ use crate::cli::{pretty, s};
 use crate::google::{Google, pct};
 use crate::parse::header;
 
-fn aliases(list: &Value) -> Result<&[Value]> {
-    list["sendAs"]
+// A verified alias can belong to more than one mailbox. Check the token's
+// primary identity before listing aliases or choosing a sender.
+fn checked_aliases<'a>(
+    list: &'a Value,
+    acct: &crate::Account,
+) -> Result<(&'a [Value], Option<&'a str>)> {
+    let aliases = list["sendAs"]
         .as_array()
-        .map(Vec::as_slice)
-        .context("Gmail returned no sendAs list")
+        .context("Gmail returned no sendAs list")?;
+    let primary = aliases
+        .iter()
+        .find(|a| a["isPrimary"] == true)
+        .and_then(|a| a["sendAsEmail"].as_str())
+        .filter(|email| !email.is_empty());
+    if let Some(expected) = &acct.email {
+        let actual = primary.context("Gmail returned no primary sendAs address")?;
+        ensure!(
+            actual.eq_ignore_ascii_case(expected),
+            "account {} expects {expected}, but Gmail is signed in as {actual}",
+            acct.name
+        );
+    }
+    Ok((aliases, primary))
 }
 
 pub(crate) fn identities(a: &Args) -> Result<()> {
@@ -30,7 +49,8 @@ pub(crate) fn identities(a: &Args) -> Result<()> {
             continue;
         }
         let list = Google::connect(&acct)?.send_as()?;
-        for alias in aliases(&list)? {
+        let (aliases, _) = checked_aliases(&list, &acct)?;
+        for alias in aliases {
             rows.push(json!({
                 "account": acct.name, "email": s(alias, "sendAsEmail"),
                 "display_name": s(alias, "displayName"), "default": alias["isDefault"] == true,
@@ -71,8 +91,7 @@ impl fmt::Display for InvalidFrom {
     }
 }
 
-fn sender<'a>(list: &'a Value, from: &str) -> Result<&'a Value> {
-    let aliases = aliases(list)?;
+fn sender<'a>(aliases: &'a [Value], from: &str) -> Result<&'a Value> {
     let alias = aliases
         .iter()
         .find(|a| s(a, "sendAsEmail").eq_ignore_ascii_case(from))
@@ -105,7 +124,8 @@ pub(crate) fn send(a: &Args) -> Result<()> {
     let acct = accts.remove(0);
     let api = Google::connect_write(&acct)?;
     let list = api.send_as()?;
-    let alias = sender(&list, from)?;
+    let (aliases, primary) = checked_aliases(&list, &acct)?;
+    let alias = sender(aliases, from)?;
     let message = Mail {
         from: s(alias, "sendAsEmail"),
         name: a.val("name").unwrap_or_else(|| s(alias, "displayName")),
@@ -135,12 +155,7 @@ pub(crate) fn send(a: &Args) -> Result<()> {
     }
     let request = message.request(thread.as_ref())?;
     let send = a.on("yes");
-    let primary = aliases(&list)?
-        .iter()
-        .find(|a| a["isPrimary"] == true)
-        .map(|a| s(a, "sendAsEmail"))
-        .or(acct.email.as_deref())
-        .unwrap_or("0");
+    message.confirm_send(send, crate::approve::confirm)?;
     let response = api
         .submit(request, send)
         .context("Check Gmail before retrying this submission")?;
@@ -148,21 +163,30 @@ pub(crate) fn send(a: &Args) -> Result<()> {
         .as_str()
         .context("Gmail returned no id. Check Gmail before retrying")?;
     let action = if send { "send" } else { "draft" };
-    let url = gmail_url(primary, &response, send);
+    let url = gmail_url(primary.unwrap_or("0"), &response, send);
     if let Err(e) = crate::act::log(
         &json!({"at":chrono::Utc::now().to_rfc3339(), "action":action,
         "account":account,"ids":[id]}),
     ) {
-        eprintln!("Gmail succeeded, but logging failed: {e:#}");
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Gmail succeeded, but logging failed: {e:#}"
+        );
     }
-    if a.on("json") {
+    let output = if a.on("json") {
         let result =
             json!({"action":action, "account":account, "from":message.from, "id":id, "url":url});
-        println!("{}", pretty(&result));
+        pretty(&result)
     } else {
-        println!("{} {id}\n{url}", if send { "sent" } else { "draft" });
-    }
+        format!("{} {id}\n{url}", if send { "sent" } else { "draft" })
+    };
+    report_success(io::stdout().lock(), &output);
     Ok(())
+}
+
+// Gmail has accepted the submission. A failed write must never trigger a retry.
+fn report_success(mut out: impl Write, output: &str) {
+    let _ = writeln!(out, "{output}");
 }
 
 // The web UI takes the message id, not the draft container id.
@@ -193,6 +217,33 @@ struct Mail<'a> {
 }
 
 impl Mail<'_> {
+    fn confirm_send(
+        &self,
+        send: bool,
+        confirm: impl FnOnce(&str, &str, &str) -> Result<bool>,
+    ) -> Result<()> {
+        if !send {
+            return Ok(());
+        }
+        let from = if self.name.is_empty() {
+            self.from.to_owned()
+        } else {
+            format!("{} <{}>", self.name, self.from)
+        };
+        let preview = format!(
+            "From: {from}\nTo: {}\nCc: {}\nSubject: {}\n\n{}",
+            self.to,
+            self.cc.unwrap_or_default(),
+            self.subject,
+            self.body
+        );
+        ensure!(
+            confirm("send", "Send this email?", &preview)?,
+            "Delivery was declined. Nothing sent."
+        );
+        Ok(())
+    }
+
     fn request(&self, thread: Option<&Value>) -> Result<Value> {
         let raw = self.mime(thread)?;
         let mut message = json!({"raw": URL_SAFE_NO_PAD.encode(raw)});
@@ -346,7 +397,8 @@ fn reply_headers(thread: &Value) -> Result<String> {
     let unfold = |v: &str| v.replace("\r\n ", " ").replace("\r\n\t", " ");
     let parent = unfold(header(last, "Message-ID"));
     let mut refs = unfold(header(last, "References"));
-    if refs.trim().is_empty() {
+    let fallback = refs.trim().is_empty();
+    if fallback {
         refs = unfold(header(last, "In-Reply-To"));
     }
     check(&parent)?;
@@ -365,11 +417,17 @@ fn reply_headers(thread: &Value) -> Result<String> {
                 })
     };
     ensure!(well_formed(&parent), "invalid message id in thread");
-    // Old threads may carry malformed References entries: keep the valid ones.
-    let mut ids = refs
-        .split_ascii_whitespace()
+    // Message IDs may be adjacent. Keep valid entries even in old, malformed lists.
+    static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^<>]*>").unwrap());
+    let mut ids = ID
+        .find_iter(&refs)
+        .map(|m| m.as_str())
         .filter(well_formed)
         .collect::<Vec<_>>();
+    // RFC 5322 §3.6.4 permits the fallback only for a single parent.
+    if fallback && ids.len() != 1 {
+        ids.clear();
+    }
     ids.push(parent);
     Ok(format!(
         "In-Reply-To: {parent}\r\nReferences: {}\r\n",
@@ -394,6 +452,57 @@ mod tests {
     }
 
     #[test]
+    fn configured_email_must_match_the_primary_even_with_a_verified_alias() {
+        let mut acct =
+            crate::parse_accounts("[accounts.work]\ngws = 'work'\nemail = 'team@example.org'")
+                .unwrap()
+                .remove(0);
+        let list = json!({"sendAs":[
+            {"sendAsEmail":"other@example.org","isPrimary":true},
+            {"sendAsEmail":"team@example.org","verificationStatus":"accepted"}
+        ]});
+        assert!(checked_aliases(&list, &acct).is_err());
+        assert!(checked_aliases(&json!({"sendAs":[list["sendAs"][1]]}), &acct).is_err());
+        acct.email = Some("OTHER@example.org".into());
+        let (aliases, primary) = checked_aliases(&list, &acct).unwrap();
+        assert_eq!(primary, Some("other@example.org"));
+        assert!(sender(aliases, "team@example.org").is_ok());
+        acct.email = None;
+        assert!(checked_aliases(&list, &acct).is_ok());
+    }
+
+    #[test]
+    fn only_delivery_requires_approval_of_the_full_message() {
+        let m = mail();
+        m.confirm_send(false, |_, _, _| panic!("draft asked for approval"))
+            .unwrap();
+        let declined = m.confirm_send(true, |action, _, preview| {
+            assert_eq!(action, "send");
+            assert_eq!(
+                preview,
+                format!(
+                    "From: {} <team@example.org>\nTo: a@example.org, b+work@example.org\nCc: copy@example.org\nSubject: {}\n\n{}",
+                    m.name, m.subject, m.body
+                )
+            );
+            Ok(false)
+        });
+        assert!(declined.is_err());
+        m.confirm_send(true, |_, _, _| Ok(true)).unwrap();
+    }
+
+    #[test]
+    fn closed_output_does_not_fail_an_accepted_submission() {
+        let mut output = Vec::new();
+        report_success(&mut output, "sent abc");
+        assert_eq!(output, b"sent abc\n");
+
+        let (reader, writer) = io::pipe().unwrap();
+        drop(reader);
+        report_success(writer, "sent abc");
+    }
+
+    #[test]
     fn sender_must_be_primary_or_accepted_even_if_default() {
         let list = json!({"sendAs":[
             {"sendAsEmail":"primary@example.org","isPrimary":true},
@@ -402,9 +511,10 @@ mod tests {
             {"sendAsEmail":"missing@example.org"},
             {"sendAsEmail":"loud@example.org","verificationStatus":"ACCEPTED"}
         ]});
-        assert!(sender(&list, "loud@example.org").is_ok());
-        assert!(sender(&list, "primary@example.org").is_ok());
-        let team = sender(&list, "TEAM@example.org").unwrap();
+        let aliases = list["sendAs"].as_array().unwrap();
+        assert!(sender(aliases, "loud@example.org").is_ok());
+        assert!(sender(aliases, "primary@example.org").is_ok());
+        let team = sender(aliases, "TEAM@example.org").unwrap();
         assert_eq!(team["displayName"], "Team");
         assert_eq!(team["sendAsEmail"], "team@example.org");
         for from in [
@@ -413,7 +523,7 @@ mod tests {
             "unknown@example.org",
             "team@example.org\n",
         ] {
-            assert!(sender(&list, from).unwrap_err().is::<InvalidFrom>());
+            assert!(sender(aliases, from).unwrap_err().is::<InvalidFrom>());
         }
     }
 
@@ -529,6 +639,30 @@ mod tests {
     }
 
     #[test]
+    fn references_allow_adjacent_ids_but_fallback_requires_a_single_id() {
+        let headers = |field: &str, value: &str| {
+            reply_headers(&json!({"messages":[{"payload":{"headers":[
+                {"name":"Message-ID","value":"<parent@example.org>"},
+                {"name":field,"value":value}
+            ]}}]}))
+            .unwrap()
+        };
+        let pair = "<a@example.org><b@example.org>";
+        assert!(headers("References", pair).contains(
+            "References: <a@example.org>\r\n <b@example.org>\r\n <parent@example.org>\r\n"
+        ));
+        assert!(
+            headers("In-Reply-To", "<a@example.org>")
+                .contains("References: <a@example.org>\r\n <parent@example.org>\r\n")
+        );
+        for multiple in [pair, "<a@example.org> <b@example.org>"] {
+            assert!(
+                headers("In-Reply-To", multiple).contains("References: <parent@example.org>\r\n")
+            );
+        }
+    }
+
+    #[test]
     fn replies_reference_the_last_message_and_its_ancestors() {
         let thread = json!({"id":"abc", "messages":[
             {"payload":{"headers":[{"name":"Message-ID","value":"<first@example.org>"}]}},
@@ -561,7 +695,7 @@ mod tests {
         assert!(raw.contains("<a@example.org>\r\n <b@example.org>\r\n <real@example.org>"));
         let odd = json!({"id":"abc","messages":[{"payload":{"headers":[
             {"name":"Message-ID","value":"<last@example.org>"},
-            {"name":"References","value":"foo@bar <ok@example.org>"}]}}]});
+                {"name":"References","value":"bare@example.org <ok@example.org>"}]}}]});
         let raw = mail().mime(Some(&odd)).unwrap();
         assert!(raw.contains("References: <ok@example.org>\r\n <last@example.org>"));
         assert!(

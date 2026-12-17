@@ -767,15 +767,18 @@ fn a_minus_negates_operators_and_words() {
 }
 
 #[test]
-fn approve_window_asks_for_trash_and_unsubscribe_by_default_and_obeys_the_config() {
+fn approve_window_defaults_to_trash_unsubscribe_and_send_and_obeys_the_config() {
     use crate::approve::wanted_in;
     assert!(wanted_in(None, "trash") && wanted_in(None, "unsubscribe"));
+    assert!(wanted_in(None, "send"));
     assert!(
         !wanted_in(None, "archive"),
         "archive is undone by `solomail undo`"
     );
     let cfg = "[approve]\nwindow = [\"archive\"]\n";
     assert!(wanted_in(Some(cfg), "archive") && !wanted_in(Some(cfg), "trash"));
+    assert!(!wanted_in(Some(cfg), "send"));
+    assert!(wanted_in(Some("[approve]\nwindow = [\"send\"]\n"), "send"));
     assert!(!wanted_in(Some("[approve]\nwindow = []\n"), "unsubscribe"));
 }
 

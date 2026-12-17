@@ -1,15 +1,13 @@
-//! The human says yes, not the agent: a window on the Mac (Touch ID or the password)
-//! before a change that reaches someone else or is hard to take back.
+//! Ask the owner to confirm sensitive changes on the Mac with Touch ID or a password.
 //!
-//! `--yes` alone was enough when a person typed it. An agent types it too, so for the
-//! actions listed in `[approve] window` (default: trash and unsubscribe; archive is
-//! undone by `solomail undo`) solomail opens the approval window first, if one is
-//! installed: `SOLOMAIL_APPROVE` (a path; `off` disables), else `~/.solo/bin/approve`
-//! (solo-factory `tools/approve`). Without a window tool, `--yes` works as before.
+//! By default, `send`, `trash` and `unsubscribe` with `--yes` open the approval
+//! window if installed. Drafts never ask. Set `SOLOMAIL_APPROVE` to a tool path
+//! or `off` to disable it. The default tool is `~/.solo/bin/approve` (solo-factory
+//! `tools/approve`). Without a window tool, `--yes` works as before.
 //!
 //! ```toml
 //! [approve]
-//! window = ["trash", "unsubscribe"]   # [] = never ask; add "archive" to ask for it too
+//! window = ["trash", "unsubscribe", "send"]   # [] disables the window
 //! ```
 
 use std::io::Write;
@@ -29,7 +27,7 @@ pub fn tool() -> Option<PathBuf> {
     }
 }
 
-/// Whether `action` (trash, unsubscribe, archive) asks in the window.
+/// Whether `action` (trash, unsubscribe, send, archive) asks in the window.
 pub fn wanted(action: &str) -> bool {
     wanted_in(
         std::fs::read_to_string(crate::config_path())
@@ -46,7 +44,7 @@ pub fn wanted_in(config: Option<&str>, action: &str) -> bool {
         .and_then(|v| v.get("approve")?.get("window")?.as_array().cloned());
     match listed {
         Some(a) => a.iter().any(|x| x.as_str() == Some(action)),
-        None => matches!(action, "trash" | "unsubscribe"),
+        None => matches!(action, "trash" | "unsubscribe" | "send"),
     }
 }
 

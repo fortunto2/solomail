@@ -52,9 +52,9 @@ pub const USAGE: &str =
 
 Every command takes --json. Without --yes, send saves a draft and inbox actions
 print a preview. Every change is logged (~/.solo/mail/actions.jsonl).
-Trash and unsubscribe with --yes also open an approval window when ~/.solo/bin/approve
-is installed (Touch ID or the password; SOLOMAIL_APPROVE=off or [approve] window = []
-turns it off; add \"archive\" to that list to ask for archiving too).
+By default, send, trash and unsubscribe with --yes open an approval window when
+~/.solo/bin/approve is installed (Touch ID or password). SOLOMAIL_APPROVE=off or
+[approve] window = [] disables it. Add \"archive\" to the defaults to ask for it too.
 
 Accounts: ~/.solo/mail/accounts.toml (SOLOMAIL_ACCOUNTS), one table per box:
   [accounts.work]
