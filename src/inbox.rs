@@ -106,10 +106,11 @@ pub struct Item {
 }
 
 impl Item {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({"account": self.account, "id": self.id, "date": iso(self.date_ms), "from": self.from,
                "subject": self.subject, "score": self.score, "why": self.why,
                "kind": self.kind, "addressed": self.addressed, "tier": self.tier, "via": self.via,
+               "alert": is_alert(&self.email, &self.subject),
                "verdict": self.verdict.as_ref().map(|(a, p)| json!({"action": a, "p": p}))})
     }
 }

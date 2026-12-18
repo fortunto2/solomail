@@ -756,6 +756,9 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
                 list,
             });
             card["kind"] = json!(r.kind);
+            if crate::inbox::is_alert(&email, &subject) {
+                row["alert"] = json!(true);
+            }
             card["addressed"] = json!(r.addressed);
             if let Some((service, person)) = r.via {
                 card["via"] = json!(format!("{person} via {service}"));

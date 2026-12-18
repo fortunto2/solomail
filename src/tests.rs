@@ -1560,3 +1560,44 @@ fn a_waits_rule_makes_machine_mail_wait_until_answered() {
     let mine2: Vec<_> = r2.matching("sd", email, "x").collect();
     assert!(!crate::rules::waits(&mine2, base, None, date));
 }
+
+#[test]
+fn an_alert_hit_says_so() {
+    let (_d, mut s) = store();
+    let msgs = [
+        Msg {
+            id: "a1",
+            thread: "ta",
+            from: "AWS Notifications <no-reply@sns.amazonaws.com>",
+            to: "me@example.com",
+            subject: "ALARM: \"api-5xx\" in EU (Ireland)",
+            body: "Threshold crossed.",
+            labels: &["INBOX"],
+            day: 0,
+        },
+        Msg {
+            id: "p1",
+            thread: "tp",
+            from: "Jane <jane@acme.com>",
+            to: "me@example.com",
+            subject: "Lunch on Friday",
+            body: "Are you free?",
+            labels: &["INBOX"],
+            day: 1,
+        },
+    ];
+    sync(&mut s, "rs", &Fake::new(&msgs), &opt()).unwrap();
+    let hits = Query::parse(
+        "newer_than:3650d",
+        None,
+        1_767_225_600_000 + 10 * 86_400_000,
+    )
+    .unwrap()
+    .run(&s.db, 20)
+    .unwrap();
+    let alert = |id: &str| hits.iter().find(|h| h["id"] == id).unwrap()["alert"] == true;
+    assert!(alert("a1") && !alert("p1"));
+    let items = crate::inbox::items(&s.db, 0, i64::MAX).unwrap();
+    let j = items.iter().find(|i| i.id == "a1").unwrap().json();
+    assert_eq!(j["alert"], true);
+}
