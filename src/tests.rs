@@ -1808,3 +1808,23 @@ fn every_hit_carries_its_moment_with_an_offset_and_in_epoch_ms() {
     assert_eq!(j["date_ms"], ms);
     assert!(chrono::DateTime::parse_from_rfc3339(j["date_iso"].as_str().unwrap()).is_ok());
 }
+
+#[test]
+fn site_errors_unrecognised_devices_and_health_alerts_are_alerts() {
+    use crate::inbox::is_alert;
+    for subject in [
+        "Error on example.com (Live)",
+        "Unrecognised device signed in to your Example account",
+        "Unrecognized device signed in to your Example account",
+        "Health alert: Increase in failed API requests",
+    ] {
+        assert!(is_alert("noreply@service.example", subject), "{subject}");
+    }
+    for subject in [
+        "Re: the error on page 3 of the draft",
+        "Health insurance renewal",
+        "An increase in sign-ups this week",
+    ] {
+        assert!(!is_alert("anna@example.com", subject), "{subject}");
+    }
+}
