@@ -1662,3 +1662,22 @@ fn list_headers_are_kept_and_shown_on_a_hit() {
         .unwrap();
     assert_eq!(n, 5);
 }
+
+#[test]
+fn in_drafts_finds_drafts_as_gmail_spells_it() {
+    let (_d, mut s) = store();
+    let msgs = [Msg {
+        id: "d1",
+        thread: "td",
+        from: "Me <me@example.com>",
+        to: "Jane <jane@acme.com>",
+        subject: "Proposal draft",
+        body: "Unfinished",
+        labels: &["DRAFT"],
+        day: 0,
+    }];
+    sync(&mut s, "rs", &Fake::new(&msgs), &opt()).unwrap();
+    assert_eq!(find(&s, "in:drafts"), ["d1"]);
+    assert_eq!(find(&s, "in:draft proposal"), ["d1"]);
+    assert!(find(&s, "in:inbox").is_empty());
+}

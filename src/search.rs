@@ -143,9 +143,17 @@ impl Query {
     /// `label:Clients`, `in:inbox`, `is:unread`: a system label by id, a user label
     /// by name or id, any case. `in:anywhere` is no filter.
     fn label(&mut self, v: &str) {
-        let up = v.to_uppercase();
+        let mut up = v.to_uppercase();
         if up == "ANYWHERE" || up == "ALL" {
             return;
+        }
+        // Gmail's operator names where they differ from its label ids
+        if let Some(id) = match up.as_str() {
+            "DRAFTS" => Some("DRAFT"),
+            "CHATS" => Some("CHAT"),
+            _ => None,
+        } {
+            up = id.to_string();
         }
         self.filter(
             " AND (m.labels LIKE ? OR EXISTS (SELECT 1 FROM labels l WHERE l.account = m.account \
