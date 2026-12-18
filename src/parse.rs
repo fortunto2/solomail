@@ -173,11 +173,105 @@ fn one_address(raw: &str) -> Option<Addr> {
 
 /// Lines a reply quotes (`> …`) are already indexed under the message they quote.
 pub(crate) fn strip_quoted(body: &str) -> String {
+    let body = cut_reply(body);
     let lines: Vec<&str> = body
         .lines()
         .filter(|l| !l.trim_start().starts_with('>'))
         .collect();
     lines.join("\n").trim().to_string()
+}
+
+/// "On <date>, <name> wrote:" in the languages of the owner's mail; Gmail may break it over
+/// two lines, so a line is also tried joined with the next.
+static REPLY_ON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^(on|el|le|am|em|в|il|op|\d{1,2}[./]\d{1,2}[./]\d{2,4}|\d{4}-\d{2}-\d{2}|\w{3}, \d).{4,250}(wrote|escribió|a écrit|schrieb|escreveu|scritto|schreef|написал\(а\)|написала|написал|пишет|yazdı)\s*:?\s*$",
+    )
+    .expect("static regex")
+});
+static ORIGINAL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^-{2,}\s*(original message|исходное сообщение|mensagem original|mensaje original|ursprüngliche nachricht)\s*-{2,}\s*$")
+        .expect("static regex")
+});
+static HDR_FROM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\*?(from|de|от|von|kimden|da)\s*:\*?\s").expect("static regex")
+});
+static HDR_DATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\*?(sent|date|enviada|enviado|отправлено|дата|gesendet|datum|tarih|inviato|fecha)\s*:")
+        .expect("static regex")
+});
+static FORWARDED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)forwarded|пересылаемое|переслан|weitergeleitet|encaminhad|reenviad|iletilen|transféré")
+        .expect("static regex")
+});
+
+/// The new text of a reply: everything from the first quoted-reply header down is the earlier
+/// mail, already in the thread as its own message. Headers: "On … wrote:", "-----Original
+/// Message-----", or an Outlook block (From: then Sent:/Date: within five lines). A forwarded
+/// message is kept: its header follows a "Forwarded message" line. Nothing is cut when no new
+/// text stands above the header.
+pub(crate) fn cut_reply(body: &str) -> String {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut seen_text = false;
+    for i in 0..lines.len() {
+        let l = lines[i].trim();
+        let joined = format!("{} {}", l, lines.get(i + 1).map_or("", |n| n.trim()));
+        let header = ORIGINAL.is_match(l)
+            || (l.len() < 300 && (REPLY_ON.is_match(l) || REPLY_ON.is_match(&joined)))
+            || (HDR_FROM.is_match(l)
+                && lines[i + 1..lines.len().min(i + 6)]
+                    .iter()
+                    .any(|n| HDR_DATE.is_match(n.trim())));
+        if header {
+            let before = &lines[i.saturating_sub(3)..i];
+            if before.iter().any(|b| FORWARDED.is_match(b)) {
+                return body.to_string();
+            }
+            if seen_text {
+                // a rule of underscores or dashes just above the header belongs to it
+                let mut end = i;
+                while end > 0 && {
+                    let p = lines[end - 1].trim();
+                    p.is_empty() || p.chars().all(|c| c == '_' || c == '-')
+                } {
+                    end -= 1;
+                }
+                return lines[..end].join("\n");
+            }
+            return body.to_string();
+        }
+        if !l.is_empty() && !l.starts_with('>') {
+            seen_text = true;
+        }
+    }
+    body.to_string()
+}
+
+/// A thread read in order: a paragraph of 40+ characters already shown in an earlier message
+/// (a signature, a legal footer, a notification sent again) is left out and counted, so a
+/// ten-message thread carries its disclaimer once. 28% of the text of 40 sampled threads
+/// (2026-12-18) was such repeats.
+pub(crate) fn drop_seen(body: &str, seen: &mut std::collections::HashSet<String>) -> String {
+    let mut kept = Vec::new();
+    let mut dropped = 0;
+    for p in BLANKS.split(body) {
+        let key: String = p.split_whitespace().collect::<Vec<_>>().join(" ");
+        if key.chars().count() >= 40 && !seen.insert(key) {
+            dropped += 1;
+        } else {
+            kept.push(p.trim());
+        }
+    }
+    let mut out = kept.join("\n\n").trim().to_string();
+    if dropped > 0 {
+        let note = format!("[{dropped} paragraph(s) as in an earlier message of this thread]");
+        out = if out.is_empty() {
+            note
+        } else {
+            format!("{out}\n\n{note}")
+        };
+    }
+    out
 }
 
 pub(crate) fn clip(text: &str, max: usize) -> String {
@@ -204,7 +298,10 @@ static SPACES: LazyLock<Regex> =
 static BLANKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n+").expect("static regex"));
 
 static MARKUP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<(html|body|table|td|tr|div|p|br|span|a|img)\b").expect("static regex")
+    Regex::new(
+        r"(?i)<(html|body|table|td|tr|th|div|p|br|span|a|img|h[1-6]|ul|ol|li|b|i|u|strong|em|font|center|style|meta|sub|sup|hr|blockquote)\b|<!--",
+    )
+    .expect("static regex")
 });
 /// A style sheet left bare in a plain part: `@media … { a {…} }` or `sel { prop: v; }`.
 static CSS: LazyLock<Regex> = LazyLock::new(|| {
@@ -238,6 +335,9 @@ pub fn readable(body: &str) -> String {
         html_entities(body)
     };
     let t = CSS.replace_all(&t, "");
+    let t: String = t.chars().filter(|c| !INVISIBLE.contains(c)).collect();
+    let t = CID.replace_all(&t, "");
+    let t = ANGLE_URL.replace_all(&t, " ($1)");
     let t = short_links(&t);
     let lines: Vec<&str> = t.lines().map(str::trim).collect();
     BLANKS
@@ -250,6 +350,13 @@ pub fn readable(body: &str) -> String {
 /// 200-400 characters, repeated per button); it is cut to its host so a newsletter reads as
 /// text. The whole link is still in the message (`gws` / Gmail) when one is needed.
 pub const LINK_MAX: usize = 120;
+
+/// `[cid:image002.png@01DC…]`: an inline image's placeholder in a plain part.
+static CID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[cid:[^\]\s]{1,200}\]").expect("static regex"));
+/// Outlook's plain part writes a link as `text<https://…>`.
+static ANGLE_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<(https?://[^>\s]+)>").expect("static regex"));
 
 static URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://([^/\s)"'<>]+)[^\s)"'<>]*"#).expect("static regex"));
@@ -265,12 +372,23 @@ pub fn short_links(text: &str) -> String {
     .into_owned()
 }
 
-/// An HTML-only message as text: enough for a search to match its words.
+/// An HTML message as text, laid out by a real HTML parser (html2text on html5ever): layout
+/// tables read one cell per line, entities decoded, scripts and styles dropped. A document it
+/// cannot render falls back to the tag-stripping regexes.
 pub fn html_to_text(html: &str) -> String {
-    let t = DROP.replace_all(html, " ");
-    let t = BREAK.replace_all(&t, "\n");
-    let t = TAG.replace_all(&t, " ");
-    let t = html_entities(&t);
+    let rendered = html2text::config::plain_no_decorate()
+        .raw_mode(true)
+        .no_link_wrapping()
+        .allow_width_overflow()
+        .string_from_read(html.as_bytes(), 100_000);
+    let t = match rendered {
+        Ok(t) => t,
+        Err(_) => {
+            let t = DROP.replace_all(html, " ");
+            let t = BREAK.replace_all(&t, "\n");
+            html_entities(&TAG.replace_all(&t, " "))
+        }
+    };
     let t = SPACES.replace_all(&t, " ");
     let lines: Vec<&str> = t.lines().map(str::trim).collect();
     BLANKS
@@ -279,43 +397,16 @@ pub fn html_to_text(html: &str) -> String {
         .to_string()
 }
 
-static ENTITY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);").expect("static regex"));
-
+/// Every named and numeric HTML entity (htmlize's full table), then the invisible characters
+/// newsletters pad their preview with (`&zwnj;` x 240) removed.
 pub fn html_entities(text: &str) -> String {
-    ENTITY
-        .replace_all(text, |c: &regex::Captures| {
-            let e = &c[1];
-            let ch = if let Some(h) = e.strip_prefix("#x").or_else(|| e.strip_prefix("#X")) {
-                u32::from_str_radix(h, 16).ok().and_then(char::from_u32)
-            } else if let Some(d) = e.strip_prefix('#') {
-                d.parse().ok().and_then(char::from_u32)
-            } else {
-                match e {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "nbsp" => Some(' '),
-                    "mdash" => Some('—'),
-                    "ndash" => Some('–'),
-                    "laquo" => Some('«'),
-                    "raquo" => Some('»'),
-                    "bull" => Some('•'),
-                    "middot" => Some('·'),
-                    "hellip" => Some('…'),
-                    "rsquo" => Some('’'),
-                    "lsquo" => Some('‘'),
-                    "rdquo" => Some('”'),
-                    "ldquo" => Some('“'),
-                    "copy" => Some('©'),
-                    "reg" => Some('®'),
-                    "trade" => Some('™'),
-                    _ => None,
-                }
-            };
-            ch.map_or_else(|| c[0].to_string(), String::from)
-        })
-        .into_owned()
+    let t = htmlize::unescape(text);
+    t.chars()
+        .filter(|c| !INVISIBLE.contains(c))
+        .map(|c| if c == '\u{a0}' { ' ' } else { c })
+        .collect()
 }
+
+const INVISIBLE: [char; 8] = [
+    '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{00ad}', '\u{034f}', '\u{180e}',
+];

@@ -400,11 +400,18 @@ impl Store {
                 o.remove("snippet");
                 o.insert(
                     "body".into(),
-                    json!(crate::parse::readable(&r.get::<_, String>("body")?)),
+                    json!(crate::parse::strip_quoted(&crate::parse::readable(
+                        &r.get::<_, String>("body")?
+                    ))),
                 );
                 Ok(Value::Object(o))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        let mut seen = std::collections::HashSet::new();
+        for m in &mut messages {
+            let body = m["body"].as_str().unwrap_or("").to_string();
+            m["body"] = json!(crate::parse::drop_seen(&body, &mut seen));
+        }
         name_labels(&self.db, &mut messages)?;
         Ok(json!({"account": account, "thread_id": thread, "messages": messages}))
     }

@@ -899,3 +899,52 @@ fn a_newsletter_reads_as_text_long_tracking_links_cut_to_their_host() {
         "{out}"
     );
 }
+
+#[test]
+fn a_reply_keeps_its_new_text_and_drops_the_quoted_mail_below() {
+    let gmail = "Will 11am work?\n\nOn Mon, Dec 1, 2026 at 10:00 AM Ann Lee <\nann@x.com> wrote:\n> old text";
+    assert_eq!(crate::parse::strip_quoted(gmail), "Will 11am work?");
+    let outlook = "Obrigada.\n\n________________________________\nDe: Rust Starman <r@x.com>\nEnviada: 1 de dezembro\nPara: C <c@x.pt>\nAssunto: Re: contrato\n\nolder";
+    assert_eq!(crate::parse::strip_quoted(outlook), "Obrigada.");
+    let ru = "Да, подходит.\n\nвт, 2 дек. 2026 г. в 10:00, Иван <i@x.ru>:\n> раньше";
+    // the Russian Gmail header has no verb; its '>' lines still go
+    assert_eq!(
+        crate::parse::strip_quoted(ru),
+        "Да, подходит.\n\nвт, 2 дек. 2026 г. в 10:00, Иван <i@x.ru>:"
+    );
+}
+
+#[test]
+fn a_forward_and_a_header_with_nothing_above_it_are_kept_whole() {
+    let fwd = "FYI\n\n---------- Forwarded message ---------\nFrom: A <a@x.com>\nDate: Mon\nTo: B\n\nthe content";
+    assert!(crate::parse::strip_quoted(fwd).ends_with("the content"));
+    let bare = "From: A <a@x.com>\nSent: Monday\nTo: B\n\nbody";
+    assert!(crate::parse::strip_quoted(bare).ends_with("body"));
+}
+
+#[test]
+fn newsletter_debris_is_gone_entities_tables_and_placeholders() {
+    let plain =
+        "Hi&nbsp;there &zwnj;&zwnj;&zwnj; &hearts;\n[cid:image002.png@01DC] site<https://x.com/a>";
+    let out = crate::parse::readable(plain);
+    assert_eq!(out, "Hi there  ♥\nsite (https://x.com/a)");
+    let html = "<table><tr><td>Price</td><td>&euro;5</td></tr></table><style>p{color:red}</style>";
+    let out = crate::parse::readable(html);
+    assert!(
+        out.contains("Price") && out.contains("€5") && !out.contains("color"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_thread_shows_a_repeated_signature_once() {
+    let sig = "Cláudia Feliciano | Advogada | CRS Advogados, Rua X 10, Lisboa";
+    let mut seen = std::collections::HashSet::new();
+    let a = crate::parse::drop_seen(&format!("Olá.\n\n{sig}"), &mut seen);
+    let b = crate::parse::drop_seen(&format!("Ok, obrigado.\n\n{sig}"), &mut seen);
+    assert_eq!(a, format!("Olá.\n\n{sig}"));
+    assert_eq!(
+        b,
+        "Ok, obrigado.\n\n[1 paragraph(s) as in an earlier message of this thread]"
+    );
+}
