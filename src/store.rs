@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use serde_json::{Value, json};
 
 use super::parse::{Addr, Message};
-use crate::secrets::redact;
+use crate::secrets::{SHORT_LIVED, mask, redact, redact_except};
 use crate::text::fold;
 
 /// Bump when the layout changes: an older file is dropped and synced again.
@@ -269,8 +269,8 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
             joined(&m.from),
             joined(&m.to),
             joined(&m.cc),
-            redact(&m.subject),
-            redact(&m.snippet),
+            redact_except(&m.subject, SHORT_LIVED),
+            redact_except(&m.snippet, SHORT_LIVED),
             label_field(&m.labels),
             m.attachments.join(", "),
         ],
@@ -303,9 +303,9 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
         "INSERT INTO fts(rowid, subject, people, body) VALUES (?, ?, ?, ?)",
         params![
             rowid,
-            fold(&redact(&m.subject)),
+            fold(&redact_except(&m.subject, SHORT_LIVED)),
             fold(&people.join(" ")),
-            fold(&redact(&text)),
+            fold(&redact_except(&text, SHORT_LIVED)),
         ],
     )?;
     Ok(())
@@ -348,6 +348,16 @@ pub fn excluded(labels: &[String]) -> bool {
 }
 
 /// One result row as JSON, without the body.
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// `[secrets] reveal_codes_minutes`, read once per process.
+fn reveal() -> i64 {
+    static R: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *R.get_or_init(crate::secrets::reveal_minutes)
+}
+
 fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value>> {
     let date_ms: i64 = r.get("date_ms")?;
     let labels: String = r.get("labels")?;
@@ -365,7 +375,12 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value
     // masked again on the way out: rows indexed before a rule was added get it too
     o.insert(
         "subject".into(),
-        json!(redact(&r.get::<_, String>("subject")?)),
+        json!(mask(
+            &r.get::<_, String>("subject")?,
+            date_ms,
+            now_ms(),
+            reveal()
+        )),
     );
     o.insert(
         "labels".into(),
@@ -377,7 +392,12 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value
     }
     o.insert(
         "snippet".into(),
-        json!(redact(&r.get::<_, String>("snippet")?)),
+        json!(mask(
+            &r.get::<_, String>("snippet")?,
+            date_ms,
+            now_ms(),
+            reveal()
+        )),
     );
     Ok(o)
 }
@@ -440,7 +460,19 @@ impl Store {
         };
         let mut seen = std::collections::HashSet::new();
         for m in &mut messages {
-            let body = redact(m["body"].as_str().unwrap_or("")).into_owned();
+            let date_ms: i64 = self
+                .db
+                .query_row(
+                    "SELECT date_ms FROM messages WHERE account = ?1 AND id = ?2",
+                    [
+                        m["account"].as_str().unwrap_or(""),
+                        m["id"].as_str().unwrap_or(""),
+                    ],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let raw = m["body"].as_str().unwrap_or("").to_string();
+            let body = mask(&raw, date_ms, now_ms(), reveal()).into_owned();
             m["body"] = json!(crate::parse::drop_seen(&body, &mut seen));
             let subject = m["subject"].as_str().unwrap_or("").to_string();
             let text = format!("{subject}\n{body}");
@@ -450,7 +482,8 @@ impl Store {
                 .as_ref()
                 .filter(|_| stranger && crate::guard::only_low(&flags))
             {
-                let cut: String = text.chars().take(4000).collect();
+                // a model server never gets a code, fresh or not
+                let cut: String = redact(&text).chars().take(4000).collect();
                 if let Ok(p) = j.injection(&cut)
                     && p > 0.5
                 {
@@ -583,7 +616,11 @@ pub(super) fn search_rows(
                 let mut o = row_json(r)?;
                 let hit: String = r.get("hit")?;
                 if hit.contains('[') {
-                    o.insert("snippet".into(), json!(redact(&hit)));
+                    let date_ms: i64 = r.get("date_ms")?;
+                    o.insert(
+                        "snippet".into(),
+                        json!(mask(&hit, date_ms, now_ms(), reveal())),
+                    );
                 }
                 Ok(o)
             })

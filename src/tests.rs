@@ -1350,3 +1350,23 @@ fn ignored_senders_match_by_address_or_domain() {
     );
     assert!(!c.ignored("anna@x.org") && !c.ignored("me@notzorro-apps.com"));
 }
+
+#[test]
+fn a_fresh_login_code_reaches_the_agent_only_when_allowed() {
+    use crate::secrets::mask;
+    let t = "Your verification code is 482915. Password: Zq81mnop";
+    let now = 1_000_000_000_000;
+    assert!(
+        !mask(t, now - 60_000, now, 0).contains("482915"),
+        "off by default"
+    );
+    let fresh = mask(t, now - 60_000, now, 15);
+    assert!(
+        fresh.contains("482915") && !fresh.contains("Zq81mnop"),
+        "{fresh}"
+    );
+    assert!(
+        !mask(t, now - 20 * 60_000, now, 15).contains("482915"),
+        "expired"
+    );
+}

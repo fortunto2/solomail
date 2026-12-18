@@ -192,10 +192,42 @@ fn find(text: &str) -> Vec<(&'static str, String)> {
     out
 }
 
+/// Rules for secrets that expire within minutes (a login code, a magic link): the index keeps
+/// them, and reading masks them unless the mail is fresh and the owner allowed it (`mask`).
+pub const SHORT_LIVED: &[&str] = &["login-code", "login-link"];
+
 /// The text with every secret replaced by `[redacted:<rule>]`. Borrowed when
 /// nothing matched, which is nearly always.
 pub fn redact(text: &str) -> Cow<'_, str> {
-    let mut hits = find(text);
+    redact_except(text, &[])
+}
+
+/// `[secrets] reveal_codes_minutes` in the accounts file: a login code or link in mail younger
+/// than this reaches the agent, so it can finish a sign-in without the owner. 0 (the default):
+/// never.
+pub fn reveal_minutes() -> i64 {
+    std::fs::read_to_string(crate::config_path())
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|v| v.get("secrets")?.get("reveal_codes_minutes")?.as_integer())
+        .unwrap_or(0)
+}
+
+/// `redact` for mail received at `date_ms`, read at `now_ms`, with `reveal` minutes allowed.
+pub fn mask(text: &str, date_ms: i64, now_ms: i64, reveal: i64) -> Cow<'_, str> {
+    if reveal > 0 && now_ms - date_ms < reveal * 60_000 {
+        redact_except(text, SHORT_LIVED)
+    } else {
+        redact(text)
+    }
+}
+
+/// `redact`, leaving the rules in `keep` alone.
+pub fn redact_except<'a>(text: &'a str, keep: &[&str]) -> Cow<'a, str> {
+    let mut hits: Vec<(&'static str, String)> = find(text)
+        .into_iter()
+        .filter(|(r, _)| !keep.contains(r))
+        .collect();
     if hits.is_empty() {
         return Cow::Borrowed(text);
     }
