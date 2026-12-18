@@ -1527,3 +1527,36 @@ fn a_broken_rules_file_is_an_error_not_defaults() {
         "not once answered"
     );
 }
+
+#[test]
+fn a_waits_rule_makes_machine_mail_wait_until_answered() {
+    // a sender every machine test catches: a notifier address under Gmail's updates tab
+    let email = "notifications@github.com";
+    let labels = vec!["INBOX".to_string(), "CATEGORY_UPDATES".to_string()];
+    let machine = crate::inbox::machine(email, &labels, true);
+    assert!(machine);
+    let (date, before, after) = (100, Some(50), Some(150));
+    let base = crate::inbox::waits(machine, false, None, before, date);
+    assert!(!base, "machine mail does not wait by itself");
+    let r = crate::rules::parse(
+        "[[rule]]\nfrom = \"github.com\"\nwaits = true\nwhy = \"keep as a person\"\n",
+    )
+    .unwrap();
+    let mine: Vec<_> = r.matching("sd", email, "Re: fix").collect();
+    assert!(
+        crate::rules::waits(&mine, base, before, date),
+        "the rule makes it wait"
+    );
+    assert!(crate::rules::waits(&mine, base, None, date));
+    assert!(
+        !crate::rules::waits(&mine, base, after, date),
+        "an answer since ends the wait"
+    );
+    // the last matching rule with `waits` decides
+    let r2 = crate::rules::parse(
+        "[[rule]]\nfrom = \"github.com\"\nwaits = true\n\n[[rule]]\nfrom = \"notifications@github.com\"\nwaits = false\n",
+    )
+    .unwrap();
+    let mine2: Vec<_> = r2.matching("sd", email, "x").collect();
+    assert!(!crate::rules::waits(&mine2, base, None, date));
+}

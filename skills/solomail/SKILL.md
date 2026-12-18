@@ -99,6 +99,11 @@ waits = false        # never waits for a reply; true makes even machine mail wai
 tier = 5             # 1 colleague .. 5 machine mail
 ```
 
+`waits = true` keeps a sender as a person: its mail counts as `awaiting_reply` even when it
+looks like machine mail (a robot or notifier address, a Gmail category, a bulk sender), while
+it is in the inbox and until the owner writes in that thread. With several matching rules, the
+last one with `waits` decides.
+
 Run `solomail rules` after an edit: a typo or bad regex is an error naming the file, never a
 silent fall back to defaults (the inbox then fails until it is fixed).
 
