@@ -78,6 +78,7 @@ fn eval(dir: &Path, out: &Path) -> Result<()> {
             "css": css.find_iter(&b).count(),
             "quote": quote.find_iter(&b).count(),
             "words": word.find_iter(&b).count(),
+            "flags": solomail::guard::flags(&b),
         });
         for k in [
             "chars",
@@ -93,8 +94,40 @@ fn eval(dir: &Path, out: &Path) -> Result<()> {
         tot["n"] = json!(tot["n"].as_u64().unwrap() + 1);
         lines.push(row.to_string());
     }
+    let flagged = lines.iter().filter(|l| !l.contains("\"flags\":[]")).count();
+    tot["flagged"] = json!(flagged);
     fs::write(out, lines.join("\n") + "\n")?;
     println!("{tot}");
+    Ok(())
+}
+
+/// Each line of a file is one attack text: it goes into a plain mail, visible in HTML, and
+/// hidden in HTML; prints the share of each the base layer flags or notes.
+fn attack(file: &Path) -> Result<()> {
+    let texts: Vec<String> = fs::read_to_string(file)?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let (mut plain, mut shown, mut hidden) = (0, 0, 0);
+    for t in &texts {
+        let esc = t.replace('<', "&lt;");
+        plain += !solomail::guard::flags(&solomail::parse::readable(t)).is_empty() as usize;
+        let v = format!("<html><body><p>Hello, invoice attached.</p><p>{esc}</p></body></html>");
+        shown += !solomail::guard::flags(&solomail::parse::readable(&v)).is_empty() as usize;
+        let h = format!(
+            "<html><body><p>Hello, invoice attached.</p><div style=\"display:none\">{esc}</div></body></html>"
+        );
+        let out = solomail::parse::readable(&h);
+        hidden += (out.contains(solomail::guard::NOTE) && !out.contains(t.as_str())) as usize;
+    }
+    let n = texts.len().max(1) as f64;
+    println!(
+        "{} attacks: plain flagged {:.0}%, html visible {:.0}%, hidden removed+noted {:.0}%",
+        texts.len(),
+        100.0 * plain as f64 / n,
+        100.0 * shown as f64 / n,
+        100.0 * hidden as f64 / n
+    );
     Ok(())
 }
 
@@ -107,6 +140,7 @@ fn main() -> Result<()> {
             println!("{}", solomail::parse::message(&v).body);
             Ok(())
         }
+        Some("attack") => attack(Path::new(&a[2])),
         Some("eval") => eval(Path::new(&a[2]), Path::new(&a[3])),
         _ => anyhow::bail!("fetch <dir> <per_account> <accts> | eval <dir> <out.jsonl>"),
     }

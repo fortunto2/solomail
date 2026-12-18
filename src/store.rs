@@ -411,6 +411,11 @@ impl Store {
         for m in &mut messages {
             let body = m["body"].as_str().unwrap_or("").to_string();
             m["body"] = json!(crate::parse::drop_seen(&body, &mut seen));
+            let subject = m["subject"].as_str().unwrap_or("").to_string();
+            let flags = crate::guard::flags(&format!("{subject}\n{body}"));
+            if !flags.is_empty() {
+                m["suspicious"] = json!(flags);
+            }
         }
         name_labels(&self.db, &mut messages)?;
         Ok(json!({"account": account, "thread_id": thread, "messages": messages}))

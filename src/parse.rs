@@ -319,6 +319,7 @@ static LINK: LazyLock<Regex> = LazyLock::new(|| {
 /// style sheets dropped, blank runs folded. Plain parts of HTML mail often carry both.
 /// Used when a message is indexed and again when a thread is read, so older rows read clean.
 pub fn readable(body: &str) -> String {
+    let (_, smuggled) = crate::guard::strip_invisible(body);
     let t = if MARKUP.is_match(body) {
         let linked = LINK.replace_all(body, |c: &regex::Captures| {
             let text = TAG.replace_all(&c[2], " ").trim().to_string();
@@ -335,15 +336,19 @@ pub fn readable(body: &str) -> String {
         html_entities(body)
     };
     let t = CSS.replace_all(&t, "");
-    let t: String = t.chars().filter(|c| !INVISIBLE.contains(c)).collect();
+    let (t, _) = crate::guard::strip_invisible(&t);
     let t = CID.replace_all(&t, "");
     let t = ANGLE_URL.replace_all(&t, " ($1)");
     let t = short_links(&t);
     let lines: Vec<&str> = t.lines().map(str::trim).collect();
-    BLANKS
+    let out = BLANKS
         .replace_all(&lines.join("\n"), "\n\n")
         .trim()
-        .to_string()
+        .to_string();
+    match crate::guard::hidden_note(&[], smuggled) {
+        Some(n) => format!("{out}\n\n{n}"),
+        None => out,
+    }
 }
 
 /// A link longer than this is a tracking redirect in practice (a click.<sender> URL of
@@ -376,11 +381,30 @@ pub fn short_links(text: &str) -> String {
 /// tables read one cell per line, entities decoded, scripts and styles dropped. A document it
 /// cannot render falls back to the tag-stripping regexes.
 pub fn html_to_text(html: &str) -> String {
-    let rendered = html2text::config::plain_no_decorate()
-        .raw_mode(true)
-        .no_link_wrapping()
-        .allow_width_overflow()
-        .string_from_read(html.as_bytes(), 100_000);
+    let (marked, _) = crate::guard::mark_hidden(html);
+    let render = |doc: &str, css: bool| {
+        let c = html2text::config::plain_no_decorate()
+            .raw_mode(true)
+            .no_link_wrapping()
+            .allow_width_overflow();
+        let c = if css { c.use_doc_css() } else { c };
+        c.string_from_read(doc.as_bytes(), 100_000)
+    };
+    let rendered = render(&marked, true);
+    // what the hiding removed, read as instructions: only worth a second render when the
+    // document hides anything at all
+    let mut hidden_note = None;
+    if let Ok(visible) = &rendered
+        && marked.to_ascii_lowercase().contains("display")
+        && let Ok(all) = render(html, false)
+    {
+        let shown = crate::guard::scan(visible);
+        let hidden: Vec<&str> = crate::guard::scan(&all)
+            .into_iter()
+            .filter(|f| !shown.contains(f))
+            .collect();
+        hidden_note = crate::guard::hidden_note(&hidden, 0);
+    }
     let t = match rendered {
         Ok(t) => t,
         Err(_) => {
@@ -391,10 +415,14 @@ pub fn html_to_text(html: &str) -> String {
     };
     let t = SPACES.replace_all(&t, " ");
     let lines: Vec<&str> = t.lines().map(str::trim).collect();
-    BLANKS
+    let mut out = BLANKS
         .replace_all(&lines.join("\n"), "\n\n")
         .trim()
-        .to_string()
+        .to_string();
+    if let Some(n) = hidden_note {
+        out = format!("{out}\n\n{n}");
+    }
+    out
 }
 
 /// Every named and numeric HTML entity (htmlize's full table), then the invisible characters
@@ -402,11 +430,7 @@ pub fn html_to_text(html: &str) -> String {
 pub fn html_entities(text: &str) -> String {
     let t = htmlize::unescape(text);
     t.chars()
-        .filter(|c| !INVISIBLE.contains(c))
+        .filter(|c| !crate::guard::invisible(*c))
         .map(|c| if c == '\u{a0}' { ' ' } else { c })
         .collect()
 }
-
-const INVISIBLE: [char; 8] = [
-    '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}', '\u{00ad}', '\u{034f}', '\u{180e}',
-];

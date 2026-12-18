@@ -237,7 +237,16 @@ fn sibling(orig: &Path, suffix: &str) -> PathBuf {
 /// stays JPEG (q80); anything else, screenshots above all, becomes PNG so text stays sharp.
 /// Returns the file and its size in pixels, or None when the format cannot be decoded.
 fn preview_image(bytes: &[u8], jpeg: bool, out_base: &Path) -> Option<(PathBuf, u32, u32)> {
-    let img = image::load_from_memory(bytes).ok()?;
+    // a small file can declare a huge canvas (a decompression bomb): cap what decoding allocates
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let img = if img.width().max(img.height()) > PREVIEW_PX {
         img.resize(
             PREVIEW_PX,
@@ -261,6 +270,64 @@ fn preview_image(bytes: &[u8], jpeg: bool, out_base: &Path) -> Option<(PathBuf, 
     Some((path, img.width(), img.height()))
 }
 
+/// Decoding caps for an attachment image: 16k pixels a side, 512 MB of pixels.
+const MAX_SIDE: u32 = 16_384;
+const MAX_DECODE_BYTES: u64 = 512 << 20;
+/// A PDF tool gets this long before it is killed.
+const TOOL_SECS: u64 = 30;
+
+/// Run a file-parsing tool (poppler, mutool: C/C++ with a history of parser bugs) on an
+/// attachment from a stranger: on macOS inside sandbox-exec with no network and writes only
+/// under `out_dir` and the temp folders, everywhere with a timeout. Its stdout, or None.
+fn run_tool(tool: &str, args: &[&std::ffi::OsStr], out_dir: &Path) -> Option<Vec<u8>> {
+    let mut cmd = if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() {
+        let dir = out_dir
+            .canonicalize()
+            .unwrap_or_else(|_| out_dir.to_path_buf());
+        let profile = format!(
+            "(version 1)(allow default)(deny network*)(deny file-write*)\
+             (allow file-write* (subpath \"{}\") (subpath \"/private/var/folders\") \
+             (subpath \"/private/tmp\") (literal \"/dev/null\"))",
+            dir.display()
+        );
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.arg("-p").arg(profile).arg(tool);
+        c
+    } else {
+        Command::new(tool)
+    };
+    let mut child = cmd
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut stdout, &mut buf).ok();
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(TOOL_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let out = reader.join().ok()?;
+                return status.success().then_some(out);
+            }
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 fn on_path(tool: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
@@ -272,17 +339,18 @@ fn pdf_pages(pdf: &Path) -> Option<Vec<String>> {
     if !on_path("pdftotext") {
         return None;
     }
-    let out = Command::new("pdftotext")
-        .arg("-enc")
-        .arg("UTF-8")
-        .arg(pdf)
-        .arg("-")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let dir = pdf.parent().unwrap_or(Path::new("."));
+    let out = run_tool(
+        "pdftotext",
+        &[
+            "-enc".as_ref(),
+            "UTF-8".as_ref(),
+            pdf.as_os_str(),
+            "-".as_ref(),
+        ],
+        dir,
+    )?;
+    let text = String::from_utf8_lossy(&out).into_owned();
     let mut pages: Vec<String> = text.split('\x0c').map(str::to_string).collect();
     if pages.len() > 1 && pages.last().is_some_and(|p| p.trim().is_empty()) {
         pages.pop();
@@ -293,25 +361,42 @@ fn pdf_pages(pdf: &Path) -> Option<Vec<String>> {
 /// Render one page (from 1) to a PNG whose long side is at most PREVIEW_PX.
 fn render_page(pdf: &Path, page: usize) -> Option<PathBuf> {
     let target = sibling(pdf, &format!(".page{page}.preview.png"));
+    let dir = pdf.parent().unwrap_or(Path::new("."));
+    let (px, pg) = (PREVIEW_PX.to_string(), page.to_string());
     let done = if on_path("pdftoppm") {
         let prefix = target.with_extension("");
-        Command::new("pdftoppm")
-            .args(["-png", "-singlefile", "-scale-to", &PREVIEW_PX.to_string()])
-            .args(["-f", &page.to_string(), "-l", &page.to_string()])
-            .arg(pdf)
-            .arg(&prefix)
-            .status()
-            .is_ok_and(|s| s.success())
+        run_tool(
+            "pdftoppm",
+            &[
+                "-png".as_ref(),
+                "-singlefile".as_ref(),
+                "-scale-to".as_ref(),
+                px.as_ref(),
+                "-f".as_ref(),
+                pg.as_ref(),
+                "-l".as_ref(),
+                pg.as_ref(),
+                pdf.as_os_str(),
+                prefix.as_os_str(),
+            ],
+            dir,
+        )
+        .is_some()
     } else if on_path("mutool") {
-        Command::new("mutool")
-            .arg("draw")
-            .arg("-o")
-            .arg(&target)
-            .args(["-w", &PREVIEW_PX.to_string()])
-            .arg(pdf)
-            .arg(page.to_string())
-            .status()
-            .is_ok_and(|s| s.success())
+        run_tool(
+            "mutool",
+            &[
+                "draw".as_ref(),
+                "-o".as_ref(),
+                target.as_os_str(),
+                "-w".as_ref(),
+                px.as_ref(),
+                pdf.as_os_str(),
+                pg.as_ref(),
+            ],
+            dir,
+        )
+        .is_some()
     } else {
         false
     };
@@ -375,6 +460,11 @@ pub fn process(att: &Att, bytes: &[u8], dir: &Path, full: bool) -> Result<Outcom
         "filename": att.filename, "mime": mime, "size": bytes.len(), "path": path,
     });
     let mut image = None;
+    if crate::guard::dangerous_file(&att.filename, &mime) {
+        info["warning"] =
+            json!("this file type runs code or active content; saved, not opened or previewed");
+        return Ok(Outcome { info, image });
+    }
     if mime.starts_with("image/") {
         let preview = preview_image(bytes, mime == "image/jpeg", &path);
         match &preview {
@@ -411,6 +501,18 @@ pub fn process(att: &Att, bytes: &[u8], dir: &Path, full: bool) -> Result<Outcom
                 info["text"] = json!(text);
                 info["text_chars"] = json!(all.chars().count());
                 info["text_truncated"] = json!(truncated);
+                let mut flags: Vec<String> = crate::guard::scan(&all)
+                    .into_iter()
+                    .map(String::from)
+                    .collect();
+                flags.extend(
+                    crate::guard::pdf_active(bytes)
+                        .into_iter()
+                        .map(|w| format!("PDF has {w}")),
+                );
+                if !flags.is_empty() {
+                    info["suspicious"] = json!(flags);
+                }
                 let scans: Vec<usize> = pages
                     .iter()
                     .enumerate()

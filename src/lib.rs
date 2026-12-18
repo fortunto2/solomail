@@ -9,6 +9,7 @@ pub mod auth;
 pub mod cli;
 pub mod google;
 pub mod graph;
+pub mod guard;
 pub mod imap;
 pub mod inbox;
 pub mod judge;
