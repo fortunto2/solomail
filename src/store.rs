@@ -68,6 +68,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, people, body,
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS auth(account TEXT NOT NULL, id TEXT NOT NULL, result TEXT NOT NULL,
     PRIMARY KEY(account, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS dkim_keys(domain TEXT NOT NULL, selector TEXT NOT NULL, key TEXT NOT NULL,
+    at INTEGER NOT NULL, PRIMARY KEY(domain, selector)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS imap_uids(
     account TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -628,6 +630,7 @@ fn senders(db: &Connection, rows: &mut [Value]) -> Result<()> {
 fn awaiting(db: &Connection, rows: &mut [Value]) -> Result<()> {
     let sent = crate::inbox::last_sent(db)?;
     let bulk = crate::inbox::bulk_senders(db)?;
+    let cfg = crate::inbox_config();
     let now = chrono::Utc::now().timestamp_millis();
     for row in rows.iter_mut() {
         if row["sender"]["you"] == true {
@@ -659,6 +662,7 @@ fn awaiting(db: &Connection, rows: &mut [Value]) -> Result<()> {
         let Some(date) = date else { continue };
         // only mail still in the inbox waits: an archived one was dealt with
         if !labels.iter().any(|l| l == "INBOX")
+            || cfg.ignored(&email)
             || crate::inbox::machine(&email, &labels, &bulk)
             || sent.get(&key).is_some_and(|t| *t >= date)
         {
@@ -682,7 +686,8 @@ pub fn backfill_auth(
         .prepare(&format!(
             "SELECT m.id FROM messages m WHERE m.account = ?1 AND m.labels LIKE '% INBOX %' \
              AND m.labels NOT LIKE '% SENT %' \
-             AND NOT EXISTS (SELECT 1 FROM auth a WHERE a.account = m.account AND a.id = m.id) \
+             AND NOT EXISTS (SELECT 1 FROM auth a WHERE a.account = m.account AND a.id = m.id \
+                             AND (a.result NOT LIKE '%dkim=pass%' OR a.result LIKE '%dkim.d=%')) \
              ORDER BY m.date_ms DESC LIMIT {n}"
         ))?
         .query_map([account], |r| r.get(0))?
@@ -703,19 +708,86 @@ pub fn backfill_auth(
     Ok(done)
 }
 
+/// The signer (domain, selector) of a verdict that has one.
+fn signer(result: &str) -> Option<(String, String)> {
+    let get = |k: &str| {
+        result
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix(k))
+            .map(String::from)
+    };
+    Some((get("dkim.d=")?, get("dkim.s=")?))
+}
+
+/// Look up the size of every signing key seen in verdicts and not checked in 30 days, up to
+/// `n` per run, over public DNS. Returns how many were looked up.
+pub fn check_keys(db: &Connection, n: usize) -> Result<usize> {
+    let cut = chrono::Utc::now().timestamp() - 30 * 86_400;
+    let results: Vec<String> = db
+        .prepare("SELECT DISTINCT result FROM auth WHERE result LIKE '%dkim.s=%'")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut pairs: Vec<(String, String)> = results.iter().filter_map(|r| signer(r)).collect();
+    pairs.sort();
+    pairs.dedup();
+    let mut done = 0;
+    for (d, s) in pairs {
+        if done >= n {
+            break;
+        }
+        let fresh: bool = db
+            .query_row(
+                "SELECT count(*) FROM dkim_keys WHERE domain = ?1 AND selector = ?2 AND at > ?3",
+                params![d, s, cut],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|c| c > 0)?;
+        if fresh {
+            continue;
+        }
+        if let Some(key) = crate::auth::key_at(&d, &s) {
+            db.execute(
+                "INSERT OR REPLACE INTO dkim_keys(domain, selector, key, at) VALUES (?, ?, ?, ?)",
+                params![d, s, key.to_string(), chrono::Utc::now().timestamp()],
+            )?;
+            done += 1;
+        }
+    }
+    Ok(done)
+}
+
 /// A message whose sender failed authentication carries it in `suspicious`.
 fn auth_flags(db: &Connection, rows: &mut [Value]) -> Result<()> {
     let mut st = db.prepare_cached("SELECT result FROM auth WHERE account = ?1 AND id = ?2")?;
+    let mut keys =
+        db.prepare_cached("SELECT key FROM dkim_keys WHERE domain = ?1 AND selector = ?2")?;
+    let (min, shared) = (crate::auth::min_bits(), crate::auth::shared_keys());
     for row in rows.iter_mut() {
         let (account, id) = (
             row["account"].as_str().unwrap_or("").to_string(),
             row["id"].as_str().unwrap_or("").to_string(),
         );
         let auth: Option<String> = st.query_row([&account, &id], |r| r.get(0)).optional()?;
-        if let Some(why) = auth.as_deref().and_then(crate::parse::auth_failure) {
+        let mut why: Vec<String> = auth
+            .as_deref()
+            .and_then(crate::parse::auth_failure)
+            .into_iter()
+            .collect();
+        if let Some((d, sel)) = auth.as_deref().and_then(signer) {
+            let key: Option<String> = keys.query_row([&d, &sel], |r| r.get(0)).optional()?;
+            if let Some(w) = key
+                .and_then(|k| serde_json::from_str::<Value>(&k).ok())
+                .and_then(|k| {
+                    crate::auth::weak_key(&k, &format!("{sel}._domainkey.{d}"), min, &shared)
+                })
+            {
+                why.push(w);
+            }
+        }
+        for w in why {
             match row["suspicious"].as_array_mut() {
-                Some(list) => list.push(json!(why)),
-                None => row["suspicious"] = json!([why]),
+                Some(list) => list.push(json!(w)),
+                None => row["suspicious"] = json!([w]),
             }
         }
     }

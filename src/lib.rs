@@ -168,6 +168,20 @@ pub fn parse_accounts(raw: &str) -> Result<Vec<Account>> {
 pub struct InboxConfig {
     pub important: Vec<String>,
     pub noise: Vec<String>,
+    /// Addresses or domains (`[inbox] ignore`) whose mail never counts as important or as
+    /// waiting for a reply, even in a thread the owner answered: cold sequences, pitches.
+    pub ignore: Vec<String>,
+}
+
+impl InboxConfig {
+    /// Whether `email` is on the ignore list, as an address or under a listed domain.
+    pub fn ignored(&self, email: &str) -> bool {
+        let email = email.to_ascii_lowercase();
+        self.ignore.iter().any(|i| {
+            let i = i.to_ascii_lowercase();
+            email == i || email.ends_with(&format!("@{i}")) || email.ends_with(&format!(".{i}"))
+        })
+    }
 }
 
 pub fn inbox_config() -> InboxConfig {
@@ -189,6 +203,7 @@ pub fn inbox_config() -> InboxConfig {
     InboxConfig {
         important: list("important"),
         noise: list("noise"),
+        ignore: list("ignore"),
     }
 }
 

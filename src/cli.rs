@@ -309,6 +309,9 @@ fn sync_cmd(a: &Args) -> Result<()> {
                 if let Err(e) = crate::store::backfill_auth(&store.db, &acct.name, &api, 200) {
                     eprintln!("{}: auth backfill: {e:#}", acct.name);
                 }
+                if let Err(e) = crate::store::check_keys(&store.db, 50) {
+                    eprintln!("{}: DKIM key check: {e:#}", acct.name);
+                }
                 if !a.on("json") {
                     println!(
                         "{}: {} — {} fetched, {} relabeled, {} deleted, {} failed, {} queued ({:.1}s)",

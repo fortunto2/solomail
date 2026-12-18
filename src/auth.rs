@@ -306,6 +306,44 @@ pub fn shared_keys() -> HashMap<String, String> {
 /// fails for every mail). include/redirect are followed; a macro include counts once; terms after
 /// `all` are never evaluated (4.6.2) and redirect= is ignored when `all` is present (6.1).
 /// None when a nested record cannot be read, so a guess is never reported as a count.
+/// The key behind `selector._domainkey.domain`: {"alg","bits","fingerprint"}, {"revoked"}, or
+/// {"err"}; None when DNS could not be asked.
+pub fn key_at(domain: &str, selector: &str) -> Option<Value> {
+    let recs = dns(&agent(), &format!("{selector}._domainkey.{domain}"), 16)?;
+    Some(match recs.first() {
+        Some(r) => dkim_key(r),
+        None => json!({"err": "no record"}),
+    })
+}
+
+/// The smallest RSA key a signature may use before it is called forgeable: `[auth] min_bits`
+/// in the accounts file, 1024 by default (RFC 8301's floor; raise it to 2048 when ready).
+pub fn min_bits() -> usize {
+    std::fs::read_to_string(crate::config_path())
+        .ok()
+        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+        .and_then(|v| v.get("auth")?.get("min_bits")?.as_integer())
+        .map_or(1024, |n| n as usize)
+}
+
+/// Why a DKIM key does not protect the mail it signed, or None when it does.
+pub fn weak_key(
+    key: &Value,
+    at: &str,
+    min: usize,
+    shared: &HashMap<String, String>,
+) -> Option<String> {
+    if let Some(note) = key["fingerprint"].as_str().and_then(|f| shared.get(f)) {
+        return Some(format!(
+            "signed with a DKIM key shared across domains ({at}): {note}"
+        ));
+    }
+    let bits = key["bits"].as_u64()? as usize;
+    (key["alg"] == "rsa" && bits < min).then(|| {
+        format!("signed with a {bits}-bit DKIM key ({at}): a signature this weak can be forged")
+    })
+}
+
 pub fn spf_lookups(
     record: &str,
     txt: &dyn Fn(&str) -> Option<Vec<String>>,

@@ -112,12 +112,26 @@ pub fn auth_results(v: &Value) -> String {
     else {
         return String::new();
     };
+    static SIGNER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\bdkim=pass\b[^;]*?header\.[id]=@?([a-z0-9.-]+)[^;]*?header\.s=([a-z0-9._-]+)",
+        )
+        .expect("static regex")
+    });
     let mut out: Vec<String> = Vec::new();
     for c in RESULT.captures_iter(value) {
         let k = c[1].to_ascii_lowercase();
         if !out.iter().any(|o| o.starts_with(&format!("{k}="))) {
             out.push(format!("{k}={}", c[2].to_ascii_lowercase()));
         }
+    }
+    // the key that made dkim=pass, so its size can be checked (auth::key_size)
+    if let Some(c) = SIGNER.captures(value) {
+        out.push(format!(
+            "dkim.d={} dkim.s={}",
+            c[1].to_ascii_lowercase(),
+            c[2].to_ascii_lowercase()
+        ));
     }
     out.join(" ")
 }

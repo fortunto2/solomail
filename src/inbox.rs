@@ -179,12 +179,17 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             score += 3;
             why.push("you write to them");
         }
+        if cfg.ignored(&email) {
+            score -= 10;
+            why.push("ignored sender");
+        }
         let replied = sent.get(&format!("{account} {thread}")).copied();
         if replied.is_some() {
             score += 2;
             why.push("a thread you answered");
         }
-        let waiting = !machine(&email, &labels, &bulk)
+        let waiting = !cfg.ignored(&email)
+            && !machine(&email, &labels, &bulk)
             && replied.is_none_or(|t| t < date_ms)
             && !matches!(action.as_deref(), Some("unsubscribe" | "trash"));
         if waiting {

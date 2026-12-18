@@ -1296,3 +1296,57 @@ fn paying_attention_to_ai_is_not_an_appeal_to_it() {
     let t = "Founders should pay attention to AI, and to pricing.";
     assert!(crate::guard::flags(t).is_empty());
 }
+
+#[test]
+fn the_signing_key_is_named_and_a_short_one_is_called_forgeable() {
+    let v = serde_json::json!({"payload": {"headers": [
+        {"name": "Authentication-Results", "value": "mx.google.com; dkim=pass header.i=@mail.x.com header.s=s768 header.b=abc; spf=pass smtp.mailfrom=a@x.com; dmarc=pass header.from=x.com"},
+    ]}});
+    let r = crate::parse::auth_results(&v);
+    assert_eq!(
+        r,
+        "dkim=pass spf=pass dmarc=pass dkim.d=mail.x.com dkim.s=s768"
+    );
+    let none = Default::default();
+    let weak = serde_json::json!({"alg": "rsa", "bits": 768, "fingerprint": "f"});
+    assert!(
+        crate::auth::weak_key(&weak, "s768._domainkey.mail.x.com", 1024, &none)
+            .unwrap()
+            .contains("768-bit")
+    );
+    let ok = serde_json::json!({"alg": "rsa", "bits": 2048, "fingerprint": "f"});
+    assert!(crate::auth::weak_key(&ok, "a", 1024, &none).is_none());
+    assert!(
+        crate::auth::weak_key(
+            &serde_json::json!({"alg": "rsa", "bits": 1024}),
+            "a",
+            2048,
+            &none
+        )
+        .is_some(),
+        "2048 floor"
+    );
+    assert!(
+        crate::auth::weak_key(
+            &serde_json::json!({"alg": "ed25519", "bits": 256}),
+            "a",
+            2048,
+            &none
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn ignored_senders_match_by_address_or_domain() {
+    let c = crate::InboxConfig {
+        ignore: vec!["zorro-apps.com".into(), "pitch@x.org".into()],
+        ..Default::default()
+    };
+    assert!(
+        c.ignored("ad@zorro-apps.com")
+            && c.ignored("Do@Mail.Zorro-Apps.com")
+            && c.ignored("pitch@x.org")
+    );
+    assert!(!c.ignored("anna@x.org") && !c.ignored("me@notzorro-apps.com"));
+}
