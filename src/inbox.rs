@@ -38,6 +38,7 @@ const ROBOT: &[&str] = &[
 pub struct Item {
     pub account: String,
     pub id: String,
+    pub thread: String,
     pub date_ms: i64,
     pub email: String,
     pub from: String,
@@ -196,6 +197,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
         out.push(Item {
             account,
             id,
+            thread: thread.clone(),
             date_ms,
             email,
             from,
@@ -238,6 +240,65 @@ fn group_of(it: &Item, unsub: &HashSet<String>) -> (&'static str, &'static str) 
     } else {
         ("other", "read when you have time; nothing suggested")
     }
+}
+
+/// The owner's rule (2026-12-04): at most `max` messages wait in each inbox, and only ones
+/// that need them. What stays, per account: messages under an `[inbox] important` label
+/// count like important ones, then the most important by score and date, people's mail before
+/// machines', up to `max` conversations. Everything else is archived, never trashed: it stays in All Mail and in search.
+/// Returns (kept, archived with the group it came from).
+/// What stays in the inbox, and what goes with the group it came from.
+pub type KeepPlan = (Vec<Item>, Vec<(Item, &'static str)>);
+
+pub fn keep_plan(db: &Connection, max: usize) -> Result<KeepPlan> {
+    let all = items(db, 0, i64::MAX)?;
+    let unsub: HashSet<String> = crate::act::unsubscribe_candidates(db, 90, 200)?
+        .iter()
+        .filter_map(|c| c["email"].as_str().map(String::from))
+        .collect();
+    let mut by_account: BTreeMap<String, Vec<(Item, &'static str)>> = BTreeMap::new();
+    for it in all {
+        let g = if it.protected || it.score >= IMPORTANT {
+            "important"
+        } else {
+            group_of(&it, &unsub).0
+        };
+        by_account
+            .entry(it.account.clone())
+            .or_default()
+            .push((it, g));
+    }
+    let (mut kept, mut gone) = (Vec::new(), Vec::new());
+    for (_, mut list) in by_account {
+        // important (or under a protected label), then other people's mail; newest first.
+        // A protected label only keeps a message out of the trash: it counts against `max` too.
+        let rank = |(it, g): &(Item, &str)| match (it.protected, *g) {
+            (_, "important") | (true, "other") => 1,
+            (_, "other") => 2,
+            _ => 3,
+        };
+        list.sort_by(|a, b| {
+            rank(a)
+                .cmp(&rank(b))
+                .then(b.0.score.cmp(&a.0.score))
+                .then(b.0.date_ms.cmp(&a.0.date_ms))
+        });
+        // the cap counts conversations: a thread's messages stay or go together
+        let mut threads: Vec<String> = Vec::new();
+        for (it, g) in &list {
+            if rank(&(it.clone(), g)) <= 2 && !threads.contains(&it.thread) && threads.len() < max {
+                threads.push(it.thread.clone());
+            }
+        }
+        for (it, g) in list {
+            if rank(&(it.clone(), g)) <= 2 && threads.contains(&it.thread) {
+                kept.push(it);
+            } else {
+                gone.push((it, g));
+            }
+        }
+    }
+    Ok((kept, gone))
 }
 
 pub fn plan_path() -> PathBuf {

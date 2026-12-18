@@ -1038,3 +1038,24 @@ fn a_display_name_showing_another_address_is_flagged() {
         "{flags}"
     );
 }
+
+#[test]
+fn keep_holds_each_inbox_to_max_conversations_people_first() {
+    let (_d, mut s) = store();
+    sync(&mut s, "rs", &mailbox(), &opt()).unwrap();
+    let (kept, gone) = crate::inbox::keep_plan(&s.db, 1).unwrap();
+    let threads: std::collections::HashSet<_> = kept.iter().map(|i| &i.thread).collect();
+    assert!(threads.len() <= 1, "{threads:?}");
+    assert!(
+        gone.iter().all(|(i, _)| !threads.contains(&i.thread)),
+        "a thread stays or goes whole"
+    );
+    let (kept_all, gone_all) = crate::inbox::keep_plan(&s.db, 100).unwrap();
+    assert!(
+        gone_all
+            .iter()
+            .all(|(_, g)| !matches!(*g, "important" | "other")),
+        "room for all people's mail"
+    );
+    assert_eq!(kept.len() + gone.len(), kept_all.len() + gone_all.len());
+}

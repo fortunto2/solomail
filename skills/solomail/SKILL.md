@@ -62,6 +62,9 @@ solomail --json                     # MCP: mail_inbox. What matters (last 3 days
 solomail apply notifications        # what it would do; add --yes to do it
 solomail archive "in:inbox from:shop.example"   # likewise, --yes to do it
 solomail undo                       # the last archive or trash; --yes to do it
+solomail keep                       # hold each inbox to 10 conversations that need you (-n N);
+                                    # --yes archives the rest and saves keep-last.json, whose
+                                    # important_archived lists important mail past the cap
 solomail unsubscribe [sender]       # candidates, or one sender's one-click unsubscribe
 solomail --judge                    # first ask the decision model (sends mail text to it)
 ```

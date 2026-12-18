@@ -16,6 +16,9 @@ pub const USAGE: &str =
                                           then the rest in groups, each with an action;
                                           --judge asks the decision model (Jev) first
   solomail apply GROUP|all [--yes]        do what the last inbox view suggested for a group
+  solomail keep [-n MAX] [--yes]          hold each inbox to MAX (10) messages that need you:
+                                          protected labels, then important, then people;
+                                          the rest archived (never trashed), logged
   solomail archive QUERY [--yes]          take matching mail out of the inbox
   solomail trash QUERY [--yes]            move matching mail to Gmail's trash (30 days)
   solomail undo [--yes]                   reverse the last archive or trash
@@ -98,6 +101,7 @@ pub fn run(raw: &[String]) -> Result<()> {
     match sub.as_str() {
         "inbox" => crate::tidy::inbox(&a),
         "apply" => crate::tidy::apply(&a),
+        "keep" => crate::tidy::keep(&a),
         "archive" => crate::tidy::by_query(&a, crate::act::Action::Archive),
         "trash" => crate::tidy::by_query(&a, crate::act::Action::Trash),
         "undo" => crate::tidy::undo(&a),
