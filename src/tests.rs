@@ -1789,3 +1789,22 @@ fn more_alert_shapes_from_hosting_payments_automation_devices_and_billing() {
         assert!(!is_alert("anna@example.com", subject), "{subject}");
     }
 }
+
+#[test]
+fn every_hit_carries_its_moment_with_an_offset_and_in_epoch_ms() {
+    let (_d, mut s) = store();
+    sync(&mut s, "rs", &mailbox(), &opt()).unwrap();
+    let hits = Query::parse("invoice", None, 1_767_225_600_000 + 10 * 86_400_000)
+        .unwrap()
+        .run(&s.db, 20)
+        .unwrap();
+    let h = hits.iter().find(|h| h["id"] == "m1").unwrap();
+    let ms = h["date_ms"].as_i64().unwrap();
+    let t = chrono::DateTime::parse_from_rfc3339(h["date_iso"].as_str().unwrap()).unwrap();
+    assert_eq!(t.timestamp_millis() / 1000, ms / 1000, "{h}");
+    assert_eq!(h["date"], crate::store::iso(ms), "the human field stays");
+    let items = crate::inbox::items(&s.db, 0, i64::MAX).unwrap();
+    let j = items.iter().find(|i| i.id == "m1").unwrap().json();
+    assert_eq!(j["date_ms"], ms);
+    assert!(chrono::DateTime::parse_from_rfc3339(j["date_iso"].as_str().unwrap()).is_ok());
+}

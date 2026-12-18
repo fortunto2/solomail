@@ -455,7 +455,8 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value
     o.insert("id".into(), json!(r.get::<_, String>("id")?));
     o.insert("thread_id".into(), json!(r.get::<_, String>("thread_id")?));
     o.insert("date".into(), json!(iso(date_ms)));
-    o.insert("_ms".into(), json!(date_ms));
+    o.insert("date_iso".into(), json!(rfc3339(date_ms)));
+    o.insert("date_ms".into(), json!(date_ms));
     o.insert("from".into(), json!(r.get::<_, String>("from_addr")?));
     o.insert("to".into(), json!(r.get::<_, String>("to_addr")?));
     let cc: String = r.get("cc_addr")?;
@@ -475,6 +476,18 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value
     Ok(o)
 }
 
+/// The same moment as RFC 3339 with the local offset ("2026-12-18T07:22:30+03:00"): what a
+/// program reads; `iso` is what a person reads (local time, no zone).
+pub fn rfc3339(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|d| {
+            d.with_timezone(&chrono::Local)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
+        })
+        .unwrap_or_default()
+}
+
+/// A moment as a person reads it: local time to the minute, no zone.
 pub fn iso(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|d| {
@@ -714,7 +727,7 @@ pub(super) fn search_rows(
 /// Everything a row carries besides its columns, in one pass, for search hits and thread
 /// messages alike: label names; `sender` (who it is to the owner); text masked by mail age
 /// (secrets::mask); `awaiting_reply` (inbox::waits); `suspicious` from the sender's
-/// authentication and signing key. Removes the private `_ms`.
+/// authentication and signing key.
 fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
@@ -741,9 +754,8 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
         db.prepare_cached("SELECT key FROM dkim_keys WHERE domain = ?1 AND selector = ?2")?;
     let who = crate::rank::Who::load(db)?;
     for row in rows.iter_mut() {
-        let date = row["_ms"].as_i64().unwrap_or(0);
+        let date = row["date_ms"].as_i64().unwrap_or(0);
         if let Some(o) = row.as_object_mut() {
-            o.remove("_ms");
             for k in ["subject", "snippet", "body"] {
                 if let Some(t) = o.get(k).and_then(Value::as_str) {
                     let masked = crate::secrets::mask(t, date, now, reveal).into_owned();

@@ -109,7 +109,8 @@ pub struct Item {
 
 impl Item {
     pub(crate) fn json(&self) -> Value {
-        json!({"account": self.account, "id": self.id, "date": iso(self.date_ms), "from": self.from,
+        json!({"account": self.account, "id": self.id, "date": iso(self.date_ms),
+               "date_iso": crate::store::rfc3339(self.date_ms), "date_ms": self.date_ms, "from": self.from,
                "subject": self.subject, "score": self.score, "why": self.why,
                "kind": self.kind, "addressed": self.addressed, "tier": self.tier, "via": self.via,
                "alert": is_alert(&self.email, &self.subject),
