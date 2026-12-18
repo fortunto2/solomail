@@ -407,17 +407,38 @@ impl Store {
                 Ok(Value::Object(o))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        name_labels(&self.db, &mut messages)?;
+        senders(&self.db, &mut messages)?;
+        // the optional model layer: only for senders the owner never wrote to, and only when
+        // a key or local server is there; any failure leaves the base flags alone
+        let judge = match std::env::var("SOLOMAIL_GUARD_MODEL").as_deref() {
+            Ok("off") => None,
+            _ if cfg!(test) => None,
+            _ => crate::judge::Judge::from_env().ok().flatten(),
+        };
         let mut seen = std::collections::HashSet::new();
         for m in &mut messages {
             let body = m["body"].as_str().unwrap_or("").to_string();
             m["body"] = json!(crate::parse::drop_seen(&body, &mut seen));
             let subject = m["subject"].as_str().unwrap_or("").to_string();
-            let flags = crate::guard::flags(&format!("{subject}\n{body}"));
+            let text = format!("{subject}\n{body}");
+            let mut flags = crate::guard::flags(&text);
+            let stranger = m["sender"]["you_wrote"].as_i64() == Some(0);
+            if let Some(j) = judge.as_ref().filter(|_| stranger && flags.is_empty()) {
+                let cut: String = text.chars().take(4000).collect();
+                if let Ok(p) = j.injection(&cut)
+                    && p > 0.5
+                {
+                    flags.push(format!(
+                        "{} reads it as instructions to an agent ({p:.2})",
+                        j.model()
+                    ));
+                }
+            }
             if !flags.is_empty() {
                 m["suspicious"] = json!(flags);
             }
         }
-        name_labels(&self.db, &mut messages)?;
         Ok(json!({"account": account, "thread_id": thread, "messages": messages}))
     }
 
@@ -509,6 +530,7 @@ pub(super) fn search_rows(
             .query_map(params_from_iter(args), |r| row_json(r).map(Value::Object))?
             .collect::<rusqlite::Result<_>>()?;
         name_labels(db, &mut out)?;
+        senders(db, &mut out)?;
         return Ok(out);
     };
     let sql = format!(
@@ -544,7 +566,96 @@ pub(super) fn search_rows(
         }
     }
     name_labels(db, &mut out)?;
+    senders(db, &mut out)?;
     Ok(out)
+}
+
+/// Who sent each message, in a few fields an agent can act on: the sender's history with the
+/// owner (messages from them, messages the owner sent them, since when), the kind a decision
+/// model gave them, and flags worth a second look (a first message from this address, a display
+/// name that shows another address). Details by id: mail_search from:<email>, mail_graph.
+fn senders(db: &Connection, rows: &mut [Value]) -> Result<()> {
+    let own: std::collections::HashSet<String> = db
+        .prepare("SELECT email FROM own")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut cache: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+    for row in rows.iter_mut() {
+        let from = row["from"].as_str().unwrap_or("").to_string();
+        let Some(addr) = crate::parse::addresses(&from).into_iter().next() else {
+            continue;
+        };
+        let email = addr.email.to_lowercase();
+        if !cache.contains_key(&email) {
+            let card = sender_card(db, &own, &email, &addr.name)?;
+            cache.insert(email.clone(), card);
+        }
+        row["sender"] = cache[&email].clone();
+    }
+    Ok(())
+}
+
+fn sender_card(
+    db: &Connection,
+    own: &std::collections::HashSet<String>,
+    email: &str,
+    name: &str,
+) -> Result<Value> {
+    if own.contains(email) {
+        return Ok(json!({"email": email, "you": true}));
+    }
+    let (from_them, first): (i64, Option<i64>) = db.query_row(
+        "SELECT count(*), min(m.date_ms) FROM addrs a JOIN messages m ON m.rowid = a.msg \
+         WHERE a.email = ?1 AND a.role = 'from'",
+        [email],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let you_wrote: i64 = db.query_row(
+        "SELECT count(DISTINCT a.msg) FROM addrs a JOIN addrs f ON f.msg = a.msg AND f.role = 'from' \
+         WHERE a.email = ?1 AND a.role IN ('to', 'cc') AND f.email IN (SELECT email FROM own)",
+        [email],
+        |r| r.get(0),
+    )?;
+    let kind: Option<String> = db
+        .query_row("SELECT kind FROM kinds WHERE email = ?1", [email], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let mut card = json!({"email": email, "from_them": from_them, "you_wrote": you_wrote});
+    if let Some(t) = first {
+        card["since"] = json!(iso(t).get(..10).unwrap_or(""));
+    }
+    if let Some(k) = kind {
+        card["kind"] = json!(k);
+    }
+    let mut flags = Vec::new();
+    if from_them <= 1 && you_wrote == 0 {
+        flags.push("first message from this address".to_string());
+    }
+    let shown = name.to_lowercase();
+    if let Some(at) = shown.find('@') {
+        let other: String = shown[..at]
+            .rsplit(|c: char| !(c.is_alphanumeric() || ".-_+".contains(c)))
+            .next()
+            .unwrap_or("")
+            .to_string()
+            + shown[at..]
+                .split(|c: char| !(c.is_alphanumeric() || ".-_@".contains(c)))
+                .next()
+                .unwrap_or("");
+        if other.contains('.') && other != email {
+            flags.push(format!("display name shows {other}, sent from {email}"));
+        }
+    }
+    if !flags.is_empty() {
+        card["flags"] = json!(flags);
+    }
+    Ok(card)
+}
+
+#[cfg(test)]
+pub fn senders_for_test(db: &Connection, rows: &mut [Value]) -> Result<()> {
+    senders(db, rows)
 }
 
 /// User labels by name (`Label_14` → `Clients/Acme`); system ids stay as they are.

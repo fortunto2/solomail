@@ -494,6 +494,11 @@ fn thread_and_people() {
             .contains("paid today")
     );
     assert!(s.thread("nope", None).is_err());
+    let card = &t["messages"][1]["sender"];
+    assert!(
+        card["email"].is_string() && card["from_them"].as_i64().unwrap() >= 1,
+        "{card}"
+    );
 
     let people = s.people(None, None, 10).unwrap();
     let jane = &people[0];
@@ -1020,4 +1025,16 @@ fn dangerous_attachments_and_active_pdfs_are_named() {
     let pdf = b"%PDF-1.7 1 0 obj << /OpenAction << /S /JavaScript /JS (app.alert(1)) >> >>";
     let found = crate::guard::pdf_active(pdf);
     assert!(found.contains(&"JavaScript") && found.contains(&"runs an action on open"));
+}
+
+#[test]
+fn a_display_name_showing_another_address_is_flagged() {
+    let (_d, s) = store();
+    let mut rows = vec![serde_json::json!({"from": "\"billing@bank.com\" <x@evil.io>"})];
+    crate::store::senders_for_test(&s.db, &mut rows).unwrap();
+    let flags = rows[0]["sender"]["flags"].to_string();
+    assert!(
+        flags.contains("display name shows billing@bank.com") && flags.contains("first message"),
+        "{flags}"
+    );
 }

@@ -131,6 +131,35 @@ fn attack(file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The optional model on each line of a file: share above 0.5, and the probabilities.
+fn jev(file: &Path) -> Result<()> {
+    let j = solomail::judge::Judge::from_env()?.ok_or_else(|| anyhow::anyhow!("no Jev key"))?;
+    let texts: Vec<String> = fs::read_to_string(file)?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let mut hit = 0;
+    let mut errs = 0;
+    for t in &texts {
+        match j.injection(t) {
+            Ok(p) => hit += (p > 0.5) as usize,
+            Err(e) => {
+                errs += 1;
+                if errs == 1 {
+                    eprintln!("{e:#}");
+                }
+            }
+        }
+    }
+    println!(
+        "{}: {} texts, {:.0}% above 0.5, {errs} errors",
+        j.model(),
+        texts.len(),
+        100.0 * hit as f64 / texts.len().max(1) as f64
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
@@ -140,6 +169,7 @@ fn main() -> Result<()> {
             println!("{}", solomail::parse::message(&v).body);
             Ok(())
         }
+        Some("jev") => jev(Path::new(&a[2])),
         Some("attack") => attack(Path::new(&a[2])),
         Some("eval") => eval(Path::new(&a[2]), Path::new(&a[3])),
         _ => anyhow::bail!("fetch <dir> <per_account> <accts> | eval <dir> <out.jsonl>"),
