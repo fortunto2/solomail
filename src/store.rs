@@ -869,6 +869,7 @@ pub fn backfill_auth(
     account: &str,
     api: &dyn crate::act::GmailWrite,
     n: usize,
+    until: std::time::Instant,
 ) -> Result<usize> {
     let ids: Vec<String> = db
         .prepare(&format!(
@@ -881,6 +882,9 @@ pub fn backfill_auth(
         .collect::<rusqlite::Result<_>>()?;
     let mut done = 0;
     for id in ids {
+        if std::time::Instant::now() >= until {
+            break;
+        }
         let Ok(headers) = api.headers(
             &id,
             &[
@@ -906,13 +910,14 @@ pub fn backfill_auth(
 }
 
 /// Read the list headers of up to `n` messages of the last year whose headers were never read
-/// (indexed before they were kept, 2026-12-18), newest first: one metadata call each. Returns
-/// how many were read.
+/// (indexed before they were kept, 2026-12-18), newest first, until `until`: one metadata call
+/// each (about 0.3 s). Returns how many were read; the next call goes on from there.
 pub fn backfill_lists(
     db: &Connection,
     account: &str,
     api: &dyn crate::act::GmailWrite,
     n: usize,
+    until: std::time::Instant,
 ) -> Result<usize> {
     let since = chrono::Utc::now().timestamp_millis() - 365 * 86_400_000;
     let ids: Vec<String> = db
@@ -926,6 +931,9 @@ pub fn backfill_lists(
         .collect::<rusqlite::Result<_>>()?;
     let mut done = 0;
     for id in ids {
+        if std::time::Instant::now() >= until {
+            break;
+        }
         let Ok(headers) = api.headers(&id, crate::rank::LIST_HEADERS) else {
             continue;
         };

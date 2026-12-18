@@ -16,6 +16,7 @@ const VALUED: &[(&str, &[&str])] = &[
     ("index", &["--index"]),
     ("name", &["--name"]),
     ("out", &["--out"]),
+    ("backfill", &["--backfill"]),
 ];
 const SEND: &[(&str, &[&str])] = &[
     ("account", &["-a", "--account"]),

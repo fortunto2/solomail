@@ -37,7 +37,9 @@ pub const USAGE: &str =
            [--from-gws] [--write]         keystore; --from-gws takes gws's token; --write
                                           asks for gmail.modify (including drafts)
   solomail sync [--account A]             full import the first time (resumable), then
-           [-n N] [--workers N] [--rate R]  incremental from Gmail's history
+           [-n N] [--workers N] [--rate R]  incremental from Gmail's history; then up to
+           [--backfill SECONDS]           SECONDS in all (10; 0: none) reading the
+                                          headers of older mail (auth verdicts, lists)
   solomail search QUERY [--account A] [-n N]
                                           words plus Gmail operators: from: to: label: in:
                                           is: has:attachment after: before: newer_than:
@@ -222,6 +224,8 @@ fn sync_cmd(a: &Args) -> Result<()> {
     let mut store = Store::open(&super::db_path())?;
     let (mut reports, mut failed) = (Vec::new(), Vec::new());
     let (mut busy, mut _locks) = (Vec::new(), Vec::new());
+    // reading older mail's headers shares one budget across every account of the run
+    let mut budget = std::time::Duration::from_secs(a.num("backfill", 10)? as u64);
     for acct in super::pick(a.val("account"))? {
         // One sync per account at a time: a scheduled run that finds the first
         // import still going skips that account instead of fetching the same queue.
@@ -310,14 +314,21 @@ fn sync_cmd(a: &Args) -> Result<()> {
         let t = std::time::Instant::now();
         match sync::sync(&mut store, &acct.name, &api, &opt) {
             Ok(r) => {
-                // older inbox mail gets its authentication verdict a batch per run
-                if let Err(e) = crate::store::backfill_auth(&store.db, &acct.name, &api, 200) {
+                // older mail gets its headers read within the run's time budget, so an
+                // incremental sync stays seconds long; the next run goes on where this stopped
+                let began = std::time::Instant::now();
+                let until = began + budget;
+                if let Err(e) = crate::store::backfill_auth(&store.db, &acct.name, &api, 200, until)
+                {
                     eprintln!("{}: auth backfill: {e:#}", acct.name);
                 }
                 // and its list headers, newest first, for mail indexed before they were kept
-                if let Err(e) = crate::store::backfill_lists(&store.db, &acct.name, &api, 500) {
+                if let Err(e) =
+                    crate::store::backfill_lists(&store.db, &acct.name, &api, 500, until)
+                {
                     eprintln!("{}: list backfill: {e:#}", acct.name);
                 }
+                budget = budget.saturating_sub(began.elapsed());
                 if let Err(e) = crate::store::check_keys(&store.db, 50) {
                     eprintln!("{}: DKIM key check: {e:#}", acct.name);
                 }

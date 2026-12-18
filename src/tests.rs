@@ -1740,12 +1740,19 @@ fn old_mail_gets_its_list_headers_read_once() {
         )
         .unwrap();
     }
+    let later = || std::time::Instant::now() + std::time::Duration::from_secs(60);
+    // out of time: nothing read, nothing lost; the next run reads them
     assert_eq!(
-        crate::store::backfill_lists(&s.db, "rs", &ListHeaders, 500).unwrap(),
+        crate::store::backfill_lists(&s.db, "rs", &ListHeaders, 500, std::time::Instant::now())
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        crate::store::backfill_lists(&s.db, "rs", &ListHeaders, 500, later()).unwrap(),
         2
     );
     assert_eq!(
-        crate::store::backfill_lists(&s.db, "rs", &ListHeaders, 500).unwrap(),
+        crate::store::backfill_lists(&s.db, "rs", &ListHeaders, 500, later()).unwrap(),
         0,
         "a message is asked about once"
     );
