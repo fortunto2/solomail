@@ -131,7 +131,9 @@ pub fn person_via(email: &str, name: &str) -> Option<(&'static str, String)> {
         || low
             .split(|c: char| !c.is_alphanumeric())
             .any(|w| machine_word.contains(&w))
-        || machine_word.iter().any(|w| low == *w);
+        || machine_word.iter().any(|w| low == *w)
+        // a review service's own agent ("Code Reviewer via Bitbucket"), not a person
+        || low.contains("code review");
     (n.chars().any(char::is_alphabetic) && !bot && !n.contains('@')).then_some((service, n))
 }
 
@@ -485,6 +487,10 @@ mod tests {
             ("notifications@github.com", "dependabot[bot]"),
             ("noreply@github.com", "GitHub"),
             ("support+notifications@figma.com", "Figma"),
+            (
+                "pullrequests-reply@bitbucket.org",
+                "Code Reviewer via Bitbucket",
+            ),
         ] {
             assert_eq!(via(email, name), (5, "bulk", None), "{name}");
         }
