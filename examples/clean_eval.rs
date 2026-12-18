@@ -7,6 +7,9 @@
 //!       cleans every saved message with the current code, prints totals, writes one line
 //!       per message (chars, junk counts, content words) to compare two versions
 //!   cargo run --release --example clean_eval -- show <file.json>   the cleaned body of one
+//!   cargo run --release --example clean_eval -- corpus [db] [examples]
+//!       every indexed message (subject and cleaned body, read-only) through guard::scan:
+//!       how many each check flags, and the first few matches, to measure false positives
 use anyhow::Result;
 use regex::Regex;
 use serde_json::{Value, json};
@@ -162,6 +165,35 @@ fn jev(file: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Each guard check over every message in the index: count, and up to `show` matches.
+fn corpus(db: &Path, show: usize) -> Result<()> {
+    let uri = format!("file:{}?immutable=1", db.display());
+    let db = rusqlite::Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let mut st =
+        db.prepare("SELECT coalesce(c0,'') || char(10) || coalesce(c2,'') FROM fts_content")?;
+    let mut hits: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    let mut n = 0usize;
+    for text in st.query_map([], |r| r.get::<_, String>(0))? {
+        n += 1;
+        for (name, m) in solomail::guard::found(&text?) {
+            hits.entry(name)
+                .or_default()
+                .push(m.chars().take(120).collect());
+        }
+    }
+    println!("{n} messages");
+    for (name, ms) in &hits {
+        println!("{:>6}  {name}", ms.len());
+        for m in ms.iter().take(show) {
+            println!("          {m:?}");
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
@@ -173,6 +205,12 @@ fn main() -> Result<()> {
         }
         Some("jev") => jev(Path::new(&a[2])),
         Some("attack") => attack(Path::new(&a[2])),
+        Some("corpus") => corpus(
+            &a.get(2)
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(solomail::db_path),
+            a.get(3).map_or(Ok(5), |s| s.parse())?,
+        ),
         Some("eval") => eval(Path::new(&a[2]), Path::new(&a[3])),
         _ => anyhow::bail!("fetch <dir> <per_account> <accts> | eval <dir> <out.jsonl>"),
     }

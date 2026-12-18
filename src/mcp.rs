@@ -308,7 +308,7 @@ impl Server {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "What matters in the user's inbox now, and a plan for the rest: important messages (from people the user writes to, threads they answered, important labels), then groups (promotions, social, notifications, old, senders to unsubscribe from) with a suggested action each. Read-only: to act, the user runs `solomail apply <group> --yes`; ask them first."
+        description = "What matters in the user's inbox now, and a plan for the rest: important messages (from people the user writes to, threads they answered, important labels), then groups (promotions, social, notifications, production alerts: archive when resolved and never unsubscribe, old, senders to unsubscribe from) with a suggested action each. Read-only: to act, the user runs `solomail apply <group> --yes`; ask them first."
     )]
     async fn mail_inbox(
         &self,

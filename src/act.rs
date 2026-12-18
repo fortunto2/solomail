@@ -226,37 +226,49 @@ pub fn undo(store: &mut Store, entry: &Value, api: &dyn GmailWrite) -> Result<us
 // ---- Unsubscribe -------------------------------------------------------------------
 
 /// Senders worth unsubscribing from: bulk senders you never wrote to, ranked by
-/// how much of their mail stays unread. Needs the graph current (for `own`, `edges`).
+/// how much of their mail stays unread. Production alerts (`inbox::is_alert` on the sender or
+/// any of its subjects) are never candidates. Needs the graph current (for `own`, `edges`).
 pub fn unsubscribe_candidates(db: &Connection, days: i64, n: usize) -> Result<Vec<Value>> {
     let since = chrono::Utc::now().timestamp_millis() - days * 86_400_000;
     let mut st = db.prepare(
         "SELECT a.email, max(a.name), count(*) AS total,
                 sum(m.labels LIKE '% UNREAD %') AS unread,
                 sum(m.labels LIKE '% INBOX %') AS in_inbox,
-                max(m.date_ms), group_concat(DISTINCT m.account)
+                max(m.date_ms), group_concat(DISTINCT m.account),
+                group_concat(m.subject, char(10))
          FROM addrs a JOIN messages m ON m.rowid = a.msg
          WHERE a.role = 'from' AND m.date_ms >= ?1 AND m.labels NOT LIKE '% SENT %'
            AND a.email NOT IN (SELECT email FROM own)
            AND a.email NOT IN (SELECT e.dst FROM edges e JOIN own o ON o.email = e.src)
          GROUP BY a.email
          HAVING total >= 4
-         ORDER BY unread * 1.0 / total DESC, total DESC
-         LIMIT ?2",
+         ORDER BY unread * 1.0 / total DESC, total DESC",
     )?;
-    let out = st
-        .query_map(params![since, n as i64], |r| {
+    let out: Vec<Value> = st
+        .query_map(params![since], |r| {
+            let email: String = r.get(0)?;
+            let subjects: String = r.get::<_, Option<String>>(7)?.unwrap_or_default();
+            if subjects
+                .lines()
+                .chain([""])
+                .any(|s| crate::inbox::is_alert(&email, s))
+            {
+                return Ok(None);
+            }
             let total: i64 = r.get(2)?;
             let unread: i64 = r.get(3)?;
-            Ok(json!({
-                "email": r.get::<_, String>(0)?,
+            Ok(Some(json!({
+                "email": email,
                 "name": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
                 "messages": total,
                 "unread_share": (unread as f64 / total as f64 * 100.0).round() / 100.0,
                 "in_inbox": r.get::<_, i64>(4)?,
                 "last": iso(r.get(5)?),
                 "accounts": r.get::<_, String>(6)?,
-            }))
+            })))
         })?
+        .filter_map(|r| r.transpose())
+        .take(n)
         .collect::<rusqlite::Result<_>>()?;
     Ok(out)
 }

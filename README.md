@@ -191,7 +191,9 @@ Mail auth of your domains: ok
 
 A message matters when it comes from someone you write to, sits in a thread you answered,
 carries a label you listed as important, or Gmail marks it important; promotions, social,
-forums and no-reply senders count against it. The view saves its plan, and `apply` does
+forums and no-reply senders count against it. Production alerts (monitoring senders such as
+SNS, CloudWatch or UptimeRobot, `ALARM:` and `[FIRING]` subjects, failing webhooks) get their own
+group, archived once resolved and never offered for unsubscribing. The view saves its plan, and `apply` does
 exactly what was shown (a plan older than a day is refused).
 
 ```toml

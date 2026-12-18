@@ -444,7 +444,10 @@ impl Store {
             let text = format!("{subject}\n{body}");
             let mut flags = crate::guard::flags(&text);
             let stranger = m["sender"]["you_wrote"].as_i64() == Some(0);
-            if let Some(j) = judge.as_ref().filter(|_| stranger && flags.is_empty()) {
+            if let Some(j) = judge
+                .as_ref()
+                .filter(|_| stranger && crate::guard::only_low(&flags))
+            {
                 let cut: String = text.chars().take(4000).collect();
                 if let Ok(p) = j.injection(&cut)
                     && p > 0.5

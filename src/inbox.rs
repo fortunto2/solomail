@@ -5,7 +5,7 @@
 //! you answered, or Gmail marks it important; promotions, social, forums and
 //! robot senders count against it. With the decision model's verdict
 //! (`--judge`), that verdict counts most. What does not matter is grouped
-//! (promotions, social, notifications, old inbox mail, senders to unsubscribe
+//! (promotions, social, notifications, production alerts, old inbox mail, senders to unsubscribe
 //! from), each group with the action it suggests. The plan is saved, and
 //! `solomail apply GROUP --yes` does exactly what was shown, nothing newer.
 
@@ -33,6 +33,48 @@ const ROBOT: &[&str] = &[
     "marketing",
     "updates@",
 ];
+
+/// Hosts that send only monitoring mail: every message from them is a production alert.
+const ALERT_HOSTS: &[&str] = &[
+    "sns.amazonaws.com",
+    "cloudwatch",
+    "pagerduty.com",
+    "opsgenie",
+    "sentry.io",
+    "uptimerobot.com",
+    "betteruptime.com",
+    "betterstack.com",
+    "healthchecks.io",
+    "cronitor.io",
+    "datadoghq.com",
+    "grafana.net",
+    "honeybadger.io",
+    "rollbar.com",
+    "bugsnag.com",
+    "alertmanager",
+];
+
+/// Subjects of production alerts from any sender: CloudWatch's ALARM:/OK:/INSUFFICIENT_DATA:,
+/// Alertmanager's [FIRING]/[RESOLVED], a failing webhook (Stripe), a monitor that went down.
+static ALERT_SUBJECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)^\s*(\[[^\]]*\]\s*)?(alarm|ok|insufficient_data)\s*:\s*"|\[(firing|resolved)\b|\bwebhooks?\b.{0,60}\b(fail|failing|failed|failures?|errors?|disabled)\b|\b(fail|failing|failed|failures?|errors?)\b.{0,60}\bwebhooks?\b|\b(monitor|site|service|endpoint|server|website)\b.{0,40}\b(is|went|are)\s+(down|up|back up)\b"#,
+    )
+    .expect("static regex")
+});
+
+/// Mail from production monitoring: never a candidate for unsubscribing, whatever its volume
+/// or how much of it stays unread (silencing it silences the alarm). Archived once resolved.
+pub fn is_alert(email: &str, subject: &str) -> bool {
+    let email = email.to_ascii_lowercase();
+    let host = email.rsplit('@').next().unwrap_or("");
+    ALERT_HOSTS.iter().any(|h| host.contains(h)) || ALERT_SUBJECT.is_match(subject)
+}
+
+pub const ALERTS: (&str, &str) = (
+    "alerts",
+    "production alerts: archive when OK (resolved); never unsubscribe",
+);
 
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -263,6 +305,9 @@ pub fn last_sent(db: &Connection) -> Result<HashMap<String, i64>> {
 /// Where a message that does not matter goes, and what to do with it.
 fn group_of(it: &Item, unsub: &HashSet<String>) -> (&'static str, &'static str) {
     let has = |l: &str| it.labels.iter().any(|x| x == l);
+    if is_alert(&it.email, &it.subject) {
+        return ALERTS;
+    }
     if let Some((a, p)) = &it.verdict {
         let safe = !it.protected && it.importance.unwrap_or(0.0) < 2.0;
         match a.as_str() {
