@@ -10,6 +10,9 @@
 //! - `tier`: 1 colleague to, 2 colleague cc/list, 3 known to, 4 the rest, 5 machine mail
 //!   (bulk senders, a List-Unsubscribe/List-Id/Precedence header, promotions, social, forums,
 //!   alerts). Lower comes first.
+//! - Notifier mail (GitHub, Bitbucket, Google Docs, Jira, ...) is machine mail, tier 5, even
+//!   when a person wrote it: the owner reads it in the service, never answers it by mail
+//!   (Rustam, 2026-12-18). `via` names the service and the person, for display.
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
@@ -54,6 +57,82 @@ pub struct Rank {
     pub kind: &'static str,
     pub addressed: &'static str,
     pub tier: u8,
+    /// Mail a person sent through a notifier: the service (GitHub, Google Docs, Jira, ...) and
+    /// the person's name, for display only. It stays machine mail (tier 5): the owner reads
+    /// these in the service and never answers them by mail (Rustam, 2026-12-18).
+    pub via: Option<(&'static str, String)>,
+}
+
+/// Services that send mail on behalf of a person, the person's name in the display name:
+/// (service, a part of the sender address that identifies it).
+const NOTIFIERS: &[(&str, &str)] = &[
+    ("GitHub", "@github.com"),
+    ("GitLab", "gitlab.com"),
+    ("Bitbucket", "bitbucket.org"),
+    ("Google Docs", "docs.google.com"),
+    ("Google Docs", "drive-shares"),
+    ("Google Docs", "comments-noreply@"),
+    ("Confluence", "confluence@"),
+    ("Jira", "atlassian.net"),
+    ("Figma", "figma.com"),
+    ("Notion", "notion.so"),
+    ("Linear", "linear.app"),
+    ("Slack", "slack.com"),
+];
+
+/// The service, when `email` is a notifier's sending address.
+pub fn notifier(email: &str) -> Option<&'static str> {
+    let email = email.to_ascii_lowercase();
+    NOTIFIERS
+        .iter()
+        .find(|(_, part)| email.contains(part))
+        .map(|(s, _)| *s)
+}
+
+/// A person acting through a notifier: the service and the name, from "Jane Doe (via Google
+/// Docs)", "Jane Doe (Jira)" or a GitHub actor. Bots and the service's own name are not people.
+pub fn person_via(email: &str, name: &str) -> Option<(&'static str, String)> {
+    let service = notifier(email)?;
+    let mut n = name.trim().trim_matches(['"', '\'']).to_string();
+    for cut in [" (via ", " via ", " (", " ["] {
+        if let Some(i) = n.find(cut) {
+            n.truncate(i);
+        }
+    }
+    let n = n.trim().to_string();
+    let low = n.to_ascii_lowercase();
+    let machine_word = [
+        "github",
+        "gitlab",
+        "bitbucket",
+        "google",
+        "drive",
+        "docs",
+        "jira",
+        "atlassian",
+        "confluence",
+        "figma",
+        "notion",
+        "linear",
+        "slack",
+        "team",
+        "support",
+        "noreply",
+        "no-reply",
+        "notification",
+        "[bot]",
+        "bot",
+        "dependabot",
+        "renovate",
+        "actions",
+    ];
+    let bot = low.ends_with("[bot]")
+        || low.ends_with("-bot")
+        || low
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| machine_word.contains(&w))
+        || machine_word.iter().any(|w| low == *w);
+    (n.chars().any(char::is_alphabetic) && !bot && !n.contains('@')).then_some((service, n))
 }
 
 fn domain(email: &str) -> &str {
@@ -93,6 +172,7 @@ impl Who {
     /// colleague | known | bulk | stranger, for mail from `email` into `account`.
     pub fn kind(&self, account: &str, email: &str) -> &'static str {
         if crate::inbox::robot_address(email)
+            || notifier(email).is_some()
             || self.robots.contains(email)
             || crate::inbox::is_alert(email, "")
         {
@@ -150,6 +230,7 @@ impl Who {
             kind: if machine && !person { "bulk" } else { kind },
             addressed,
             tier,
+            via: person_via(m.email, m.name),
         }
     }
 }
@@ -158,6 +239,8 @@ impl Who {
 pub struct Msg<'a> {
     pub account: &'a str,
     pub email: &'a str,
+    /// The sender's display name ("Jane Doe (via Google Docs)").
+    pub name: &'a str,
     pub subject: &'a str,
     pub labels: &'a [String],
     pub to: Vec<String>,
@@ -239,6 +322,7 @@ mod tests {
         let r = who().rank(&Msg {
             account: "work",
             email,
+            name: "",
             subject: "Quarterly plan",
             labels: &labels,
             to: to.iter().map(|x| x.to_string()).collect(),
@@ -361,5 +445,48 @@ mod tests {
         assert!(list_headers(&h("list-id", "team.lists.example")));
         assert!(list_headers(&h("Precedence", "bulk")));
         assert!(!list_headers(&h("Precedence", "first-class")));
+    }
+
+    fn via(email: &str, name: &str) -> (u8, &'static str, Option<String>) {
+        let me = "me@corp.example".to_string();
+        let r = who().rank(&Msg {
+            account: "work",
+            email,
+            name,
+            subject: "Re: PR #12",
+            labels: &[],
+            to: vec![me],
+            cc: vec![],
+            list: false,
+        });
+        (r.tier, r.kind, r.via.map(|(s, p)| format!("{s}: {p}")))
+    }
+
+    #[test]
+    fn a_person_behind_a_notifier_stays_machine_mail_with_a_via_marker() {
+        assert_eq!(
+            via("pullrequests-reply@bitbucket.org", "Jane Reviewer"),
+            (5, "bulk", Some("Bitbucket: Jane Reviewer".into()))
+        );
+        assert_eq!(
+            via(
+                "drive-shares-dm-noreply@google.com",
+                "Sam Other (via Google Docs)"
+            ),
+            (5, "bulk", Some("Google Docs: Sam Other".into()))
+        );
+        assert_eq!(
+            via("jira@corp-team.atlassian.net", "Sam Other (Jira)").2,
+            Some("Jira: Sam Other".into())
+        );
+        assert_eq!(via("jira@corp-team.atlassian.net", "Sam Other (Jira)").0, 5);
+        for (email, name) in [
+            ("notifications@github.com", "github-actions[bot]"),
+            ("notifications@github.com", "dependabot[bot]"),
+            ("noreply@github.com", "GitHub"),
+            ("support+notifications@figma.com", "Figma"),
+        ] {
+            assert_eq!(via(email, name), (5, "bulk", None), "{name}");
+        }
     }
 }

@@ -99,6 +99,8 @@ pub struct Item {
     /// colleague | known | bulk | stranger, and to | cc | list (rank.rs).
     pub kind: &'static str,
     pub addressed: &'static str,
+    /// "Jane Doe via Bitbucket": a person behind a notifier, for display (still tier 5).
+    pub via: Option<String>,
     /// 1 colleague to the owner ... 5 machine mail (rank.rs); lower comes first.
     pub tier: u8,
 }
@@ -107,7 +109,7 @@ impl Item {
     fn json(&self) -> Value {
         json!({"account": self.account, "id": self.id, "date": iso(self.date_ms), "from": self.from,
                "subject": self.subject, "score": self.score, "why": self.why,
-               "kind": self.kind, "addressed": self.addressed, "tier": self.tier,
+               "kind": self.kind, "addressed": self.addressed, "tier": self.tier, "via": self.via,
                "verdict": self.verdict.as_ref().map(|(a, p)| json!({"action": a, "p": p}))})
     }
 }
@@ -261,9 +263,15 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             _ => {}
         }
         let (to, cc, list) = crate::rank::recipients(db, &account, &id)?;
+        let name = crate::parse::addresses(&from)
+            .into_iter()
+            .next()
+            .map(|a| a.name)
+            .unwrap_or_default();
         let rank = who.rank(&crate::rank::Msg {
             account: &account,
             email: &email,
+            name: &name,
             subject: &subject,
             labels: &labels,
             to,
@@ -271,6 +279,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             list,
         });
         out.push(Item {
+            via: rank.via.map(|(s, p)| format!("{p} via {s}")),
             kind: rank.kind,
             addressed: rank.addressed,
             tier: rank.tier,
@@ -315,6 +324,7 @@ pub fn robot_address(email: &str) -> bool {
 /// waits for a reply.
 pub fn machine(email: &str, labels: &[String], bulk: bool) -> bool {
     bulk || robot_address(email)
+        || crate::rank::notifier(email).is_some()
         || labels.iter().any(|l| {
             matches!(
                 l.as_str(),

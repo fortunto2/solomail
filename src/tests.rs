@@ -1402,3 +1402,65 @@ fn every_hit_says_who_and_how_with_a_tier() {
         );
     }
 }
+
+#[test]
+fn a_review_or_mention_through_a_notifier_never_waits_for_a_reply() {
+    let (_d, mut s) = store();
+    let msgs = [
+        Msg {
+            id: "s1",
+            thread: "ts",
+            from: "Me <me@example.com>",
+            to: "Jane <jane@acme.com>",
+            subject: "hello",
+            body: "hi",
+            labels: &["SENT"],
+            day: 0,
+        },
+        Msg {
+            id: "n1",
+            thread: "tn1",
+            from: "Sam Other <pullrequests-reply@bitbucket.org>",
+            to: "me@example.com",
+            subject: "Re: Pull request #12: fix the parser",
+            body: "Sam Other commented: please rename this.",
+            labels: &["INBOX", "UNREAD"],
+            day: 1,
+        },
+        Msg {
+            id: "n2",
+            thread: "tn2",
+            from: "Sam Other (Jira) <jira@corp-team.atlassian.net>",
+            to: "me@example.com",
+            subject: "Sam Other mentioned you on ABC-7",
+            body: "Can you look?",
+            labels: &["INBOX", "UNREAD"],
+            day: 2,
+        },
+    ];
+    sync(&mut s, "rs", &Fake::new(&msgs), &opt()).unwrap();
+    crate::graph::refresh(&mut s).unwrap();
+    let items = crate::inbox::items(&s.db, 0, i64::MAX).unwrap();
+    for id in ["n1", "n2"] {
+        let it = items.iter().find(|i| i.id == id).unwrap();
+        assert!(!it.waiting, "{id} waits");
+        assert_eq!(it.tier, 5, "{id}");
+        assert!(
+            it.via.as_deref().unwrap_or("").starts_with("Sam Other via"),
+            "{id}: {:?}",
+            it.via
+        );
+    }
+    let hits = Query::parse(
+        "newer_than:3650d",
+        None,
+        1_767_225_600_000 + 10 * 86_400_000,
+    )
+    .unwrap()
+    .run(&s.db, 20)
+    .unwrap();
+    for h in hits.iter().filter(|h| h["id"] == "n1" || h["id"] == "n2") {
+        assert!(h["awaiting_reply"].is_null(), "{h}");
+        assert_eq!(h["tier"], 5, "{h}");
+    }
+}

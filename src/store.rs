@@ -741,6 +741,7 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
             let r = who.rank(&crate::rank::Msg {
                 account: &account,
                 email: &email,
+                name: &addr.name,
                 subject: row["subject"].as_str().unwrap_or(""),
                 labels: &labels,
                 to,
@@ -749,6 +750,9 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
             });
             card["kind"] = json!(r.kind);
             card["addressed"] = json!(r.addressed);
+            if let Some((service, person)) = r.via {
+                card["via"] = json!(format!("{person} via {service}"));
+            }
             row["tier"] = json!(r.tier);
         }
         row["sender"] = card;
