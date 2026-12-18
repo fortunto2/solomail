@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS auth(account TEXT NOT NULL, id TEXT NOT NULL, result 
 CREATE TABLE IF NOT EXISTS dkim_keys(domain TEXT NOT NULL, selector TEXT NOT NULL, key TEXT NOT NULL,
     at INTEGER NOT NULL, PRIMARY KEY(domain, selector)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS lists(account TEXT NOT NULL, id TEXT NOT NULL,
-    unsubscribe TEXT, post TEXT, list_id TEXT,
+    unsubscribe TEXT, post TEXT, list_id TEXT, is_list INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY(account, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS imap_uids(
     account TEXT NOT NULL,
@@ -143,14 +143,20 @@ impl Store {
             db.pragma_update(None, "user_version", VERSION)?;
         }
         db.execute_batch(SCHEMA)?;
-        // `lists` began as a flag (2026-12-18); its header columns are added in place
+        // `lists` began as a flag for list mail (2026-12-18), so a row from then is list mail;
+        // its header columns and `is_list` are added in place
         let cols: Vec<String> = db
             .prepare("SELECT name FROM pragma_table_info('lists')")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        for c in ["unsubscribe", "post", "list_id"] {
+        for (c, ty) in [
+            ("unsubscribe", "TEXT"),
+            ("post", "TEXT"),
+            ("list_id", "TEXT"),
+            ("is_list", "INTEGER NOT NULL DEFAULT 1"),
+        ] {
             if !cols.iter().any(|x| x == c) {
-                db.execute_batch(&format!("ALTER TABLE lists ADD COLUMN {c} TEXT"))?;
+                db.execute_batch(&format!("ALTER TABLE lists ADD COLUMN {c} {ty}"))?;
             }
         }
         Ok(Self { db })
@@ -266,11 +272,17 @@ pub(crate) fn label_field(labels: &[String]) -> String {
     format!(" {} ", labels.join(" "))
 }
 
-/// Keep a message's list headers when they make it list mail; nothing otherwise.
-fn save_list(db: &Connection, account: &str, id: &str, headers: &[(String, String)]) -> Result<()> {
-    if !crate::rank::list_headers(headers) {
+/// Record that a message's headers were read: one row in `lists`, with the list headers and
+/// whether they make it list mail. Headers not read (None) leave no row, so the backfill asks.
+fn save_list(
+    db: &Connection,
+    account: &str,
+    id: &str,
+    headers: Option<&[(String, String)]>,
+) -> Result<()> {
+    let Some(headers) = headers else {
         return Ok(());
-    }
+    };
     let get = |n: &str| {
         headers
             .iter()
@@ -278,8 +290,16 @@ fn save_list(db: &Connection, account: &str, id: &str, headers: &[(String, Strin
             .map(|(_, v)| v.trim().to_string())
     };
     db.execute(
-        "INSERT OR REPLACE INTO lists(account, id, unsubscribe, post, list_id) VALUES (?, ?, ?, ?, ?)",
-        params![account, id, get("List-Unsubscribe"), get("List-Unsubscribe-Post"), get("List-Id")],
+        "INSERT OR REPLACE INTO lists(account, id, unsubscribe, post, list_id, is_list) \
+         VALUES (?, ?, ?, ?, ?, ?)",
+        params![
+            account,
+            id,
+            get("List-Unsubscribe"),
+            get("List-Unsubscribe-Post"),
+            get("List-Id"),
+            crate::rank::list_headers(headers)
+        ],
     )?;
     Ok(())
 }
@@ -290,7 +310,8 @@ fn save_list(db: &Connection, account: &str, id: &str, headers: &[(String, Strin
 fn list_json(db: &Connection, account: &str, id: &str) -> Result<Option<Value>> {
     let row: Option<(Option<String>, Option<String>, Option<String>)> = db
         .prepare_cached(
-            "SELECT unsubscribe, post, list_id FROM lists WHERE account = ?1 AND id = ?2",
+            "SELECT unsubscribe, post, list_id FROM lists \
+             WHERE account = ?1 AND id = ?2 AND is_list",
         )?
         .query_row([account, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
@@ -338,7 +359,7 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
         ],
     )?;
     let rowid = db.last_insert_rowid();
-    save_list(db, account, &m.id, &m.list)?;
+    save_list(db, account, &m.id, m.list.as_deref())?;
     if !m.auth.is_empty() {
         db.execute(
             "INSERT OR REPLACE INTO auth(account, id, result) VALUES (?, ?, ?)",
@@ -860,13 +881,43 @@ pub fn backfill_auth(
         ) else {
             continue;
         };
-        save_list(db, account, &id, &headers)?;
+        save_list(db, account, &id, Some(&headers))?;
         let v = json!({"payload": {"headers": headers.iter()
             .map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>()}});
         db.execute(
             "INSERT OR REPLACE INTO auth(account, id, result) VALUES (?, ?, ?)",
             params![account, id, crate::parse::auth_results(&v)],
         )?;
+        done += 1;
+    }
+    Ok(done)
+}
+
+/// Read the list headers of up to `n` messages of the last year whose headers were never read
+/// (indexed before they were kept, 2026-12-18), newest first: one metadata call each. Returns
+/// how many were read.
+pub fn backfill_lists(
+    db: &Connection,
+    account: &str,
+    api: &dyn crate::act::GmailWrite,
+    n: usize,
+) -> Result<usize> {
+    let since = chrono::Utc::now().timestamp_millis() - 365 * 86_400_000;
+    let ids: Vec<String> = db
+        .prepare(&format!(
+            "SELECT m.id FROM messages m WHERE m.account = ?1 AND m.date_ms >= ?2 \
+             AND m.labels NOT LIKE '% SENT %' AND m.labels NOT LIKE '% DRAFT %' \
+             AND NOT EXISTS (SELECT 1 FROM lists l WHERE l.account = m.account AND l.id = m.id) \
+             ORDER BY m.date_ms DESC LIMIT {n}"
+        ))?
+        .query_map(params![account, since], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = 0;
+    for id in ids {
+        let Ok(headers) = api.headers(&id, crate::rank::LIST_HEADERS) else {
+            continue;
+        };
+        save_list(db, account, &id, Some(&headers))?;
         done += 1;
     }
     Ok(done)

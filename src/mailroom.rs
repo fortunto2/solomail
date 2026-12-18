@@ -166,7 +166,7 @@ pub fn message(account: &str, v: &Value) -> Message {
             .unwrap_or_default(),
         // only Gmail's own verdict is read for now
         auth: String::new(),
-        list: Vec::new(),
+        list: None,
     }
 }
 

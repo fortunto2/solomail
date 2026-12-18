@@ -314,6 +314,10 @@ fn sync_cmd(a: &Args) -> Result<()> {
                 if let Err(e) = crate::store::backfill_auth(&store.db, &acct.name, &api, 200) {
                     eprintln!("{}: auth backfill: {e:#}", acct.name);
                 }
+                // and its list headers, newest first, for mail indexed before they were kept
+                if let Err(e) = crate::store::backfill_lists(&store.db, &acct.name, &api, 500) {
+                    eprintln!("{}: list backfill: {e:#}", acct.name);
+                }
                 if let Err(e) = crate::store::check_keys(&store.db, 50) {
                     eprintln!("{}: DKIM key check: {e:#}", acct.name);
                 }

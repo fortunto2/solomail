@@ -1620,7 +1620,7 @@ fn list_headers_are_kept_and_shown_on_a_hit() {
         to: crate::parse::addresses("me@example.com"),
         subject: "Weekly deals".into(),
         body: "Deals".into(),
-        list: headers,
+        list: Some(headers),
         ..Default::default()
     };
     crate::store::upsert(
@@ -1640,6 +1640,7 @@ fn list_headers_are_kept_and_shown_on_a_hit() {
     )
     .unwrap();
     crate::store::upsert(&s.db, "rs", &msg("l2", vec![])).unwrap();
+    assert!(!crate::rank::recipients(&s.db, "rs", "l2").unwrap().2);
     let hits = Query::parse("newer_than:3650d", None, 1_767_225_600_000 + 86_400_000)
         .unwrap()
         .run(&s.db, 20)
@@ -1651,7 +1652,7 @@ fn list_headers_are_kept_and_shown_on_a_hit() {
     assert_eq!(l["id"], "Deals <deals.shop.example>");
     assert!(hit("l2")["list"].is_null());
     // a database from before the header columns gets them in place
-    s.db.execute_batch("DROP TABLE lists; CREATE TABLE lists(account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(account, id)) WITHOUT ROWID;").unwrap();
+    s.db.execute_batch("DROP TABLE lists; CREATE TABLE lists(account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(account, id)) WITHOUT ROWID; INSERT INTO lists VALUES ('rs', 'l1');").unwrap();
     let path = _d.path().join("mail.db");
     drop(s);
     let s = Store::open(&path).unwrap();
@@ -1660,7 +1661,9 @@ fn list_headers_are_kept_and_shown_on_a_hit() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(n, 5);
+    assert_eq!(n, 6);
+    // a row from the flag-only days was list mail
+    assert!(crate::rank::recipients(&s.db, "rs", "l1").unwrap().2);
 }
 
 #[test]
@@ -1680,4 +1683,82 @@ fn in_drafts_finds_drafts_as_gmail_spells_it() {
     assert_eq!(find(&s, "in:drafts"), ["d1"]);
     assert_eq!(find(&s, "in:draft proposal"), ["d1"]);
     assert!(find(&s, "in:inbox").is_empty());
+}
+
+struct ListHeaders;
+
+impl crate::act::GmailWrite for ListHeaders {
+    fn modify(&self, _: &[String], _: &[&str], _: &[&str]) -> Result<()> {
+        Ok(())
+    }
+    fn trash(&self, _: &str) -> Result<bool> {
+        Ok(true)
+    }
+    fn untrash(&self, _: &str) -> Result<bool> {
+        Ok(true)
+    }
+    fn headers(&self, id: &str, _names: &[&str]) -> Result<Vec<(String, String)>> {
+        Ok(if id == "old-list" {
+            vec![
+                (
+                    "List-Unsubscribe".into(),
+                    "<https://shop.example/u?id=9>".into(),
+                ),
+                (
+                    "List-Unsubscribe-Post".into(),
+                    "List-Unsubscribe=One-Click".into(),
+                ),
+            ]
+        } else {
+            vec![]
+        })
+    }
+}
+
+#[test]
+fn old_mail_gets_its_list_headers_read_once() {
+    let (_d, s) = store();
+    let now = chrono::Utc::now().timestamp_millis();
+    for (id, from) in [
+        ("old-list", "Shop <deals@shop.example>"),
+        ("old-person", "Jane <jane@acme.com>"),
+    ] {
+        crate::store::upsert(
+            &s.db,
+            "rs",
+            &crate::parse::Message {
+                id: id.into(),
+                thread_id: id.into(),
+                date_ms: now - 86_400_000,
+                labels: vec!["INBOX".into()],
+                from: crate::parse::addresses(from),
+                to: crate::parse::addresses("me@example.com"),
+                subject: "Hello".into(),
+                list: None, // indexed before list headers were kept
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        crate::store::backfill_lists(&s.db, "rs", &ListHeaders, 500).unwrap(),
+        2
+    );
+    assert_eq!(
+        crate::store::backfill_lists(&s.db, "rs", &ListHeaders, 500).unwrap(),
+        0,
+        "a message is asked about once"
+    );
+    let hits = Query::parse("newer_than:7d", None, now)
+        .unwrap()
+        .run(&s.db, 20)
+        .unwrap();
+    let hit = |id: &str| hits.iter().find(|h| h["id"] == id).unwrap().clone();
+    assert_eq!(
+        hit("old-list")["list"]["one_click"],
+        "https://shop.example/u?id=9"
+    );
+    assert!(hit("old-person")["list"].is_null());
+    let (_, _, list) = crate::rank::recipients(&s.db, "rs", "old-list").unwrap();
+    assert!(list);
 }

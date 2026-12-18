@@ -165,7 +165,7 @@ pub fn message(account: &str, id: String, raw: &[u8], internal_ms: i64) -> Messa
             .collect(),
         // only Gmail's own verdict is read for now
         auth: String::new(),
-        list: header_fields(raw, crate::rank::LIST_HEADERS),
+        list: Some(header_fields(raw, crate::rank::LIST_HEADERS)),
     }
 }
 

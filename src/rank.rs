@@ -278,10 +278,10 @@ pub fn recipients(
         }
     }
     let list = db
-        .prepare_cached("SELECT 1 FROM lists WHERE account = ?1 AND id = ?2")?
-        .query_row([account, id], |_| Ok(()))
+        .prepare_cached("SELECT is_list FROM lists WHERE account = ?1 AND id = ?2")?
+        .query_row([account, id], |r| r.get::<_, bool>(0))
         .optional()?
-        .is_some();
+        .unwrap_or(false);
     Ok((to, cc, list))
 }
 
