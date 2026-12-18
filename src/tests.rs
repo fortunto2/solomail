@@ -886,3 +886,16 @@ fn mailroom_account_parses_and_refuses_a_second_kind() {
         .is_err()
     );
 }
+
+#[test]
+fn a_newsletter_reads_as_text_long_tracking_links_cut_to_their_host() {
+    let long = format!("https://click.discord.com/ls/click?upn={}", "a".repeat(200));
+    let plain =
+        format!("View messages ({long})\nSent by Discord &bull; see https://discord.com/help");
+    let out = crate::parse::readable(&plain);
+    assert!(out.contains("View messages (click.discord.com/…)"), "{out}");
+    assert!(
+        out.contains("Sent by Discord • see https://discord.com/help"),
+        "{out}"
+    );
+}

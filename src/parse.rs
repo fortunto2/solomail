@@ -234,14 +234,35 @@ pub fn readable(body: &str) -> String {
         });
         html_to_text(&linked)
     } else {
-        body.to_string()
+        // plain parts of newsletters carry entities too (`Sent by Discord &bull;`)
+        html_entities(body)
     };
     let t = CSS.replace_all(&t, "");
+    let t = short_links(&t);
     let lines: Vec<&str> = t.lines().map(str::trim).collect();
     BLANKS
         .replace_all(&lines.join("\n"), "\n\n")
         .trim()
         .to_string()
+}
+
+/// A link longer than this is a tracking redirect in practice (a click.<sender> URL of
+/// 200-400 characters, repeated per button); it is cut to its host so a newsletter reads as
+/// text. The whole link is still in the message (`gws` / Gmail) when one is needed.
+pub const LINK_MAX: usize = 120;
+
+static URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"https?://([^/\s)"'<>]+)[^\s)"'<>]*"#).expect("static regex"));
+
+pub fn short_links(text: &str) -> String {
+    URL.replace_all(text, |c: &regex::Captures| {
+        if c[0].len() > LINK_MAX {
+            format!("{}/…", &c[1])
+        } else {
+            c[0].to_string()
+        }
+    })
+    .into_owned()
 }
 
 /// An HTML-only message as text: enough for a search to match its words.
@@ -281,6 +302,16 @@ pub fn html_entities(text: &str) -> String {
                     "ndash" => Some('–'),
                     "laquo" => Some('«'),
                     "raquo" => Some('»'),
+                    "bull" => Some('•'),
+                    "middot" => Some('·'),
+                    "hellip" => Some('…'),
+                    "rsquo" => Some('’'),
+                    "lsquo" => Some('‘'),
+                    "rdquo" => Some('”'),
+                    "ldquo" => Some('“'),
+                    "copy" => Some('©'),
+                    "reg" => Some('®'),
+                    "trade" => Some('™'),
                     _ => None,
                 }
             };
