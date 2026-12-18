@@ -56,10 +56,12 @@ const ALERT_HOSTS: &[&str] = &[
 
 /// Subjects of production alerts from any sender: CloudWatch's ALARM:/OK:/INSUFFICIENT_DATA:,
 /// Alertmanager's [FIRING]/[RESOLVED], a failing webhook (Stripe), a monitor that went down,
-/// an integration, sync or backup that warns or fails, a certificate about to expire.
+/// an integration, sync or backup that warns or fails, a certificate about to expire, a site
+/// unavailable (5xx), a device or service gone offline, a [ALERT]/[WARNING] tag, a security
+/// alert or new sign-in, a spend or usage threshold.
 static ALERT_SUBJECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r#"(?i)^\s*(\[[^\]]*\]\s*)?(alarm|ok|insufficient_data)\s*:\s*"|\[(firing|resolved)\b|\bwebhooks?\b.{0,60}\b(fail|failing|failed|failures?|errors?|disabled)\b|\b(fail|failing|failed|failures?|errors?)\b.{0,60}\bwebhooks?\b|\b(monitor|site|service|endpoint|server|website)\b.{0,40}\b(is|went|are)\s+(down|up|back up)\b|\b(integration|connector|sync|pipeline|backup|certificate|ssl)\b.{0,40}\b(warning|failed|failing|failure|error|disconnected|expired|expiring|expires)\b"#,
+        r#"(?i)^\s*(\[[^\]]*\]\s*)?(alarm|ok|insufficient_data)\s*:\s*"|\[(firing|resolved)\b|\bwebhooks?\b.{0,60}\b(fail|failing|failed|failures?|errors?|disabled)\b|\b(fail|failing|failed|failures?|errors?)\b.{0,60}\bwebhooks?\b|\b(monitor|site|service|endpoint|server|website)\b.{0,40}\b(is|went|are)\s+(down|up|back up)\b|\b(integration|connector|sync|pipeline|backup|certificate|ssl)\b.{0,40}\b(warning|failed|failing|failure|error|disconnected|expired|expiring|expires)\b|\bwebhooks?\b.{0,60}\b(issues?|problems?|recovered|restored|resumed)\b|\b(unavailable|unreachable|offline|is down)\b.{0,30}\b5\d\d\b|\b(site|website|service|server|app|api)\b.{0,30}\b(is |was |became )?(unavailable|unreachable)\b|^\s*\[(alert|warning|critical|error|incident)\]|\b(went|is|are|gone|now) offline\b|:\s*offline\s*$|\bsecurity alert\b|\bnew sign-?in\b|\bsign-?in attempt\b|\bnew login\b|\b(spend|spending|usage|billing|budget|cost)\s+(alert|limit|threshold)\b|\bnotification threshold\b|\bthreshold (reached|exceeded|crossed)\b"#,
     )
     .expect("static regex")
 });

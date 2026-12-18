@@ -1762,3 +1762,30 @@ fn old_mail_gets_its_list_headers_read_once() {
     let (_, _, list) = crate::rank::recipients(&s.db, "rs", "old-list").unwrap();
     assert!(list);
 }
+
+#[test]
+fn more_alert_shapes_from_hosting_payments_automation_devices_and_billing() {
+    use crate::inbox::is_alert;
+    for subject in [
+        "example.com is unavailable due to 504",
+        "Webhook delivery issues for https://api.example.com",
+        "Webhook recovered: https://api.example.com",
+        "[ALERT] Possible error on your \"Billing\" Zap!",
+        "Camera-2: Offline",
+        "Your device went offline",
+        "Security alert",
+        "New sign-in to your account",
+        "Spend alert: you reached $50",
+        "API usage has reached your notification threshold",
+    ] {
+        assert!(is_alert("noreply@service.example", subject), "{subject}");
+    }
+    for subject in [
+        "Lunch offline next week?",
+        "Our offline meetup in March",
+        "The service you asked about",
+        "Budget for Q3",
+    ] {
+        assert!(!is_alert("anna@example.com", subject), "{subject}");
+    }
+}
