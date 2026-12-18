@@ -385,27 +385,28 @@ pub fn keep_plan(db: &Connection, max: usize) -> Result<KeepPlan> {
     for (_, mut list) in by_account {
         // important (or under a protected label), then other people's mail; newest first.
         // A protected label only keeps a message out of the trash: it counts against `max` too.
-        let rank = |(it, g): &(Item, &str)| match (it.protected, *g) {
-            _ if it.waiting && matches!(*g, "important" | "other") => 0,
+        let rank = |it: &Item, g: &str| match (it.protected, g) {
+            _ if it.waiting && matches!(g, "important" | "other") => 0,
             (_, "important") | (true, "other") => 1,
             (_, "other") => 2,
             _ => 3,
         };
-        list.sort_by(|a, b| {
-            rank(a)
-                .cmp(&rank(b))
-                .then(b.0.score.cmp(&a.0.score))
-                .then(b.0.date_ms.cmp(&a.0.date_ms))
+        list.sort_by_cached_key(|(it, g)| {
+            (
+                rank(it, g),
+                std::cmp::Reverse(it.score),
+                std::cmp::Reverse(it.date_ms),
+            )
         });
         // the cap counts conversations: a thread's messages stay or go together
-        let mut threads: Vec<String> = Vec::new();
+        let mut threads: HashSet<String> = HashSet::new();
         for (it, g) in &list {
-            if rank(&(it.clone(), g)) <= 2 && !threads.contains(&it.thread) && threads.len() < max {
-                threads.push(it.thread.clone());
+            if rank(it, g) <= 2 && threads.len() < max {
+                threads.insert(it.thread.clone());
             }
         }
         for (it, g) in list {
-            if rank(&(it.clone(), g)) <= 2 && threads.contains(&it.thread) {
+            if rank(&it, g) <= 2 && threads.contains(&it.thread) {
                 kept.push(it);
             } else {
                 gone.push((it, g));
@@ -422,9 +423,16 @@ pub fn plan_path() -> PathBuf {
 /// The inbox view and its plan. `days`: how far back counts as new.
 pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
     let since = now_ms - days * 86_400_000;
-    let recent = items(db, since, i64::MAX)?;
     let old_cut = now_ms - 30 * 86_400_000;
-    let old = items(db, 0, old_cut)?;
+    // one read of the inbox, split by date (items() builds its sender sets each call)
+    let (mut recent, mut old) = (Vec::new(), Vec::new());
+    for it in items(db, 0, i64::MAX)? {
+        if it.date_ms >= since {
+            recent.push(it);
+        } else if it.date_ms < old_cut {
+            old.push(it);
+        }
+    }
     let unsub: HashSet<String> = crate::act::unsubscribe_candidates(db, 90, 200)?
         .iter()
         .filter_map(|c| c["email"].as_str().map(String::from))
@@ -457,7 +465,8 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
             *senders.entry(it.from.as_str()).or_default() += 1;
         }
         let mut top: Vec<(&str, usize)> = senders.into_iter().collect();
-        top.sort_by_key(|a| std::cmp::Reverse(a.1));
+        // ties by name, so the same inbox gives the same view
+        top.sort_by_key(|a| (std::cmp::Reverse(a.1), a.0));
         top.truncate(4);
         out_groups.push(json!({
             "group": name, "action": action, "messages": list.len(),
