@@ -21,11 +21,6 @@ pub enum Backend {
     File(PathBuf),
 }
 
-fn on_path(tool: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
-}
-
 /// The keystore this machine offers, picked as `solo secret` picks it.
 pub fn backend() -> Result<Backend> {
     if std::env::var("SECRETS_BACKEND").as_deref() == Ok("file") {
@@ -33,9 +28,9 @@ pub fn backend() -> Result<Backend> {
             .context("SECRETS_BACKEND=file needs SECRETS_FILE_STORE=<dir>")?;
         return Ok(Backend::File(crate::paths::expand(&dir)));
     }
-    if on_path("security") {
+    if crate::paths::on_path("security") {
         Ok(Backend::Keychain)
-    } else if on_path("secret-tool") {
+    } else if crate::paths::on_path("secret-tool") {
         Ok(Backend::SecretTool)
     } else {
         bail!(

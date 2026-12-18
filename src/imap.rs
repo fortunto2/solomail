@@ -256,12 +256,7 @@ pub fn sync(
     let mut seen = HashSet::new();
     let mut report = Report {
         mode: if first { "full" } else { "incremental" },
-        fetched: 0,
-        relabeled: 0,
-        deleted: 0,
-        failed: 0,
-        pending: 0,
-        history_id: None,
+        ..Default::default()
     };
     for folder in api.folders()?.into_iter().filter(wanted) {
         let base = folder_labels(&folder);

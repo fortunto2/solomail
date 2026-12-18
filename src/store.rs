@@ -404,15 +404,35 @@ impl Store {
     /// Every message of a thread, oldest first, bodies included. `id` is a thread
     /// id or the id of any message in it.
     pub fn thread(&self, id: &str, account: Option<&str>) -> Result<Value> {
-        let key: Option<(String, String)> = self
-            .db
-            .query_row(
-                "SELECT account, thread_id FROM messages WHERE (thread_id = ?1 OR id = ?1) \
-                 AND (?2 IS NULL OR account = ?2) LIMIT 1",
-                params![id, account],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
+        // per account, a thread id then a message id: each lookup is one index probe, where
+        // `thread_id = ? OR id = ?` over every account reads the whole table
+        let accounts: Vec<String> = match account {
+            Some(a) => vec![a.to_string()],
+            None => self
+                .db
+                .prepare("SELECT account FROM accounts")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?,
+        };
+        let mut key = None;
+        'find: for a in &accounts {
+            for col in ["thread_id", "id"] {
+                key = self
+                    .db
+                    .query_row(
+                        &format!(
+                            "SELECT account, thread_id FROM messages \
+                             WHERE account = ?1 AND {col} = ?2 LIMIT 1"
+                        ),
+                        [a, id],
+                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                    )
+                    .optional()?;
+                if key.is_some() {
+                    break 'find;
+                }
+            }
+        }
         let Some((account, thread)) = key else {
             anyhow::bail!("no thread or message {id} in the mail index");
         };

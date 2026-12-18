@@ -111,11 +111,7 @@ pub const FREEMAIL: &[&str] = &[
 ];
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(8)))
-        .http_status_as_error(false)
-        .build()
-        .into()
+    crate::google::http(8)
 }
 
 /// Records of `kind` (16 TXT, 15 MX) at `name`. None when the lookup failed.

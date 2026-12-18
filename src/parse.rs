@@ -224,7 +224,7 @@ pub fn addresses(header: &str) -> Vec<Addr> {
     out
 }
 
-fn one_address(raw: &str) -> Option<Addr> {
+pub(crate) fn one_address(raw: &str) -> Option<Addr> {
     let raw = raw.trim();
     if raw.is_empty() {
         return None;

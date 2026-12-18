@@ -52,12 +52,17 @@ impl Client {
     }
 }
 
-fn agent() -> ureq::Agent {
+/// The one HTTP client setup: a whole-call timeout, and statuses left for the caller to read.
+pub(crate) fn http(secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(60)))
+        .timeout_global(Some(Duration::from_secs(secs)))
         .http_status_as_error(false)
         .build()
         .into()
+}
+
+fn agent() -> ureq::Agent {
+    http(60)
 }
 
 // ---- The refresh token, in the OS keystore (see keystore.rs) ------------------

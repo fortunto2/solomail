@@ -12,7 +12,6 @@
 //! SPAM label is. Nothing is ever written back: archive, trash and unsubscribe refuse the account.
 
 use std::collections::HashSet;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::params;
@@ -58,11 +57,7 @@ impl Api {
         let key = key(account)?.with_context(|| {
             format!("no API key for {account}: `pbpaste | solomail login --account {account}`")
         })?;
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(60)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let agent = crate::google::http(60);
         Ok(Self {
             base: base.trim_end_matches('/').to_string(),
             key: key.trim().to_string(),
@@ -109,24 +104,13 @@ impl Inbound for Api {
     }
 }
 
-/// `Name <a@b.c>` or a bare address, as the index keeps it.
-pub fn addr(s: &str) -> Option<Addr> {
-    let s = s.trim();
-    let (name, email) = match (s.rfind('<'), s.rfind('>')) {
-        (Some(l), Some(r)) if l < r => (s[..l].trim().trim_matches('"'), &s[l + 1..r]),
-        _ => ("", s),
-    };
-    let email = email.trim().to_lowercase();
-    email.contains('@').then(|| Addr {
-        name: name.to_string(),
-        email,
-    })
-}
-
 fn addrs(v: &Value) -> Vec<Addr> {
     match v {
-        Value::Array(a) => a.iter().filter_map(|x| x.as_str().and_then(addr)).collect(),
-        Value::String(s) => addr(s).into_iter().collect(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|x| x.as_str().and_then(crate::parse::one_address))
+            .collect(),
+        Value::String(s) => crate::parse::one_address(s).into_iter().collect(),
         _ => Vec::new(),
     }
 }
@@ -201,12 +185,7 @@ pub fn sync(store: &mut Store, account: &str, api: &mut dyn Inbound) -> Result<R
         } else {
             "incremental"
         },
-        fetched: 0,
-        relabeled: 0,
-        deleted: 0,
-        failed: 0,
-        pending: 0,
-        history_id: None,
+        ..Default::default()
     };
     let mut after: Option<String> = None;
     'pages: loop {

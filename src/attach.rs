@@ -328,15 +328,9 @@ fn run_tool(tool: &str, args: &[&std::ffi::OsStr], out_dir: &Path) -> Option<Vec
     }
 }
 
-fn on_path(tool: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
-        .unwrap_or(false)
-}
-
 /// Text per page via pdftotext (pages are separated by form feeds), None without the tool.
 fn pdf_pages(pdf: &Path) -> Option<Vec<String>> {
-    if !on_path("pdftotext") {
+    if !crate::paths::on_path("pdftotext") {
         return None;
     }
     let dir = pdf.parent().unwrap_or(Path::new("."));
@@ -363,7 +357,7 @@ fn render_page(pdf: &Path, page: usize) -> Option<PathBuf> {
     let target = sibling(pdf, &format!(".page{page}.preview.png"));
     let dir = pdf.parent().unwrap_or(Path::new("."));
     let (px, pg) = (PREVIEW_PX.to_string(), page.to_string());
-    let done = if on_path("pdftoppm") {
+    let done = if crate::paths::on_path("pdftoppm") {
         let prefix = target.with_extension("");
         run_tool(
             "pdftoppm",
@@ -382,7 +376,7 @@ fn render_page(pdf: &Path, page: usize) -> Option<PathBuf> {
             dir,
         )
         .is_some()
-    } else if on_path("mutool") {
+    } else if crate::paths::on_path("mutool") {
         run_tool(
             "mutool",
             &[
@@ -821,7 +815,7 @@ mod tests {
 
     #[test]
     fn pdf_text_comes_first_and_is_capped_unless_full() {
-        if !on_path("pdftotext") {
+        if !crate::paths::on_path("pdftotext") {
             eprintln!("pdftotext missing: skipped");
             return;
         }
@@ -849,7 +843,9 @@ mod tests {
 
     #[test]
     fn a_pdf_page_without_text_gets_a_page_preview_when_a_renderer_exists() {
-        if !on_path("pdftotext") || !(on_path("pdftoppm") || on_path("mutool")) {
+        if !crate::paths::on_path("pdftotext")
+            || !(crate::paths::on_path("pdftoppm") || crate::paths::on_path("mutool"))
+        {
             eprintln!("pdf tools missing: skipped");
             return;
         }

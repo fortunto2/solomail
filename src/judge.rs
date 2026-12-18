@@ -90,11 +90,7 @@ impl Judge {
             base,
             key: if key.is_empty() { "local".into() } else { key },
             model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "jev-latest".into()),
-            agent: ureq::Agent::config_builder()
-                .timeout_global(Some(std::time::Duration::from_secs(30)))
-                .http_status_as_error(false)
-                .build()
-                .into(),
+            agent: crate::google::http(30),
         }))
     }
 

@@ -325,11 +325,7 @@ pub fn parse_unsubscribe(headers: &[(String, String)]) -> Unsub {
 
 /// The one-click POST (RFC 8058). Returns the HTTP status.
 pub fn one_click(url: &str) -> Result<u16> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build()
-        .into();
+    let agent = crate::google::http(30);
     let resp = agent
         .post(url)
         .send_form([("List-Unsubscribe", "One-Click")])?;
