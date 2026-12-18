@@ -123,7 +123,7 @@ pub struct AttachmentArgs {
     /// The mailbox (default: the one holding the message)
     #[serde(default, deserialize_with = "filter")]
     pub account: Option<String>,
-    /// Save into this directory (default ~/.solo/mail-attachments/<account>/<message_id>)
+    /// Save into this directory (default: the cache, ~/Library/Caches/solomail/attachments/<account>/<message_id>, swept after 14 days)
     #[serde(default, deserialize_with = "filter")]
     pub out: Option<String>,
     /// Return the original: the full image, the whole PDF text (default: a shrunk preview)

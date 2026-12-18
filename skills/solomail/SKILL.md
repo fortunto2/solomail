@@ -51,7 +51,7 @@ solomail attachment <message-id> --index 2        # save it, get a small preview
 ```
 
 Always use this, not a connector that returns file bytes. The original lands in
-`~/.solo/mail-attachments/<account>/<message-id>/`; an image comes back as one preview block
+`~/Library/Caches/solomail/attachments/<account>/<message-id>/` (a cache: swept 14 days after the fetch; `--out` to keep a file); an image comes back as one preview block
 (at most 1200 px), a PDF as its text (about 4000 chars) plus page previews for scans. Read the
 saved `path` only if the preview is not enough; `--full` (`full: true`) returns the original.
 

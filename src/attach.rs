@@ -175,13 +175,57 @@ pub fn save_original(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
     unreachable!()
 }
 
-/// `~/.solo/mail-attachments/<account>/<message_id>`
+/// Fetched attachments are a cache: kept this long after their folder was last written, then
+/// removed by the next fetch. An original that matters is copied out with `--out`.
+pub const KEEP_DAYS: u64 = 14;
+
+/// The cache root: `SOLOMAIL_ATTACHMENTS`, else the OS cache folder (`~/Library/Caches` on
+/// macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere) + `solomail/attachments`.
+pub fn cache_root() -> PathBuf {
+    if let Some(p) = std::env::var_os("SOLOMAIL_ATTACHMENTS").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    let base = if cfg!(target_os = "macos") {
+        home().join("Library").join("Caches")
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join(".cache"))
+    };
+    base.join("solomail").join("attachments")
+}
+
+/// `<cache_root>/<account>/<message_id>`
 pub fn default_dir(account: &str, message_id: &str) -> PathBuf {
-    home()
-        .join(".solo")
-        .join("mail-attachments")
+    cache_root()
         .join(safe_name(account))
         .join(safe_name(message_id))
+}
+
+/// Remove message folders under `root/<account>/` last written before `cutoff`; returns how
+/// many went. Errors are skipped: a cache sweep must never fail the fetch it runs before.
+pub fn prune(root: &Path, cutoff: std::time::SystemTime) -> usize {
+    let mut gone = 0;
+    let Ok(accounts) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    for acct in accounts.flatten() {
+        let Ok(msgs) = std::fs::read_dir(acct.path()) else {
+            continue;
+        };
+        for m in msgs.flatten() {
+            let old = m
+                .metadata()
+                .and_then(|md| md.modified())
+                .map(|t| t < cutoff)
+                .unwrap_or(false);
+            if old && m.path().is_dir() && std::fs::remove_dir_all(m.path()).is_ok() {
+                gone += 1;
+            }
+        }
+    }
+    gone
 }
 
 fn sibling(orig: &Path, suffix: &str) -> PathBuf {
@@ -443,9 +487,16 @@ pub fn run(
         (None, Some(data)) => decode_b64(data)?,
         (None, None) => bail!("attachment {} has no body", att.filename),
     };
-    let dir = out
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| default_dir(&acct.name, message_id));
+    let dir = match out {
+        Some(o) => o.to_path_buf(),
+        None => {
+            let keep = std::time::Duration::from_secs(KEEP_DAYS * 86_400);
+            if let Some(cutoff) = std::time::SystemTime::now().checked_sub(keep) {
+                prune(&cache_root(), cutoff);
+            }
+            default_dir(&acct.name, message_id)
+        }
+    };
     let mut o = process(att, &bytes, &dir, full)?;
     o.info["account"] = json!(acct.name);
     o.info["message_id"] = json!(message_id);
@@ -504,6 +555,22 @@ mod tests {
 
     fn size_of(path: &Value) -> (u32, u32) {
         image::image_dimensions(path.as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn prune_removes_only_message_folders_older_than_the_cutoff() {
+        let root = std::env::temp_dir().join(format!("solomail-prune-{}", std::process::id()));
+        let (old, new) = (root.join("rs").join("old"), root.join("rs").join("new"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("a.png"), b"x").unwrap();
+        let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        std::fs::write(new.join("b.png"), b"y").unwrap();
+        // `new` was written after the cutoff (its mtime moved with the file), `old` before
+        assert_eq!(prune(&root, cutoff), 1);
+        assert!(!old.exists() && new.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

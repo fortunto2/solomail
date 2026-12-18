@@ -278,7 +278,8 @@ solomail attachment 1a1f047acb5186fc --name invoice --out ./files --full
 ```
 
 Fetched through the Gmail API with the existing token (no `--write` needed). The original is
-saved untouched to `~/.solo/mail-attachments/<account>/<message_id>/` (or `--out`), never over
+saved untouched to the cache, `~/Library/Caches/solomail/attachments/<account>/<message_id>/`
+(`~/.cache/...` off macOS, `SOLOMAIL_ATTACHMENTS` to move it, `--out` to keep a file elsewhere), never over
 a different file. Next to it: an image gets a preview of at most 1200 px on the long side (PNG
 stays PNG, JPEG becomes q80 JPEG); a PDF gets its text (`pdftotext`, saved as `.txt`, about
 4000 characters returned) and, for pages with no text layer, a rendered page preview
