@@ -43,6 +43,18 @@ solomail status                                              # accounts, counts,
 - Each hit carries `id` (Gmail message id), `thread_id`, account, date, from, to, subject,
   labels (user labels by name) and a snippet with the match in `[brackets]`.
 
+## Attachments
+
+```bash
+solomail attachment <message-id>                  # MCP: mail_attachment. List: index, name, mime, size
+solomail attachment <message-id> --index 2        # save it, get a small preview
+```
+
+Always use this, not a connector that returns file bytes. The original lands in
+`~/.solo/mail-attachments/<account>/<message-id>/`; an image comes back as one preview block
+(at most 1200 px), a PDF as its text (about 4000 chars) plus page previews for scans. Read the
+saved `path` only if the preview is not enough; `--full` (`full: true`) returns the original.
+
 ## The inbox and acting on mail
 
 ```bash

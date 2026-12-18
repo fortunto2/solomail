@@ -264,9 +264,28 @@ your label's name) `in:` `is:` `has:attachment` `after:` `before:` `newer_than:`
 `account:` `thread:`, each negated by a leading `-` (`-from:noreply`, `-newsletter`). Words are BM25 over English and Russian stems; every word is required
 first, any word if that finds nothing.
 
-MCP (`solomail mcp`, stdio only, read-only): `mail_search` (query, account, thread_id,
+MCP (`solomail mcp`, stdio only): `mail_search` (query, account, thread_id,
 n_results), `mail_people` (filter, account, n_results), `mail_graph` (person, path_to) and
-`mail_inbox` (days).
+`mail_inbox` (days) read the local index; `mail_attachment` (message_id, index, name, account,
+out, full) fetches a file, see below.
+
+## Attachments
+
+```bash
+solomail attachment 1a1f047acb5186fc                 # list: index, filename, mime, size
+solomail attachment 1a1f047acb5186fc --index 2       # save it, print path and a preview
+solomail attachment 1a1f047acb5186fc --name invoice --out ./files --full
+```
+
+Fetched through the Gmail API with the existing token (no `--write` needed). The original is
+saved untouched to `~/.solo/mail-attachments/<account>/<message_id>/` (or `--out`), never over
+a different file. Next to it: an image gets a preview of at most 1200 px on the long side (PNG
+stays PNG, JPEG becomes q80 JPEG); a PDF gets its text (`pdftotext`, saved as `.txt`, about
+4000 characters returned) and, for pages with no text layer, a rendered page preview
+(`pdftoppm` or `mutool`; skipped if neither is installed). The MCP tool answers with the paths
+and one image block of the preview, never the raw bytes: a 1440x780 screenshot costs about
+1.5k tokens as a preview block, tens of thousands as base64 text. `--full` returns the
+original image or the whole PDF text.
 
 ## How it works
 

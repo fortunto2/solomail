@@ -40,6 +40,10 @@ pub const USAGE: &str =
                                           is: has:attachment after: before: newer_than:
                                           older_than: account: thread:; a leading - negates
   solomail thread ID [--account A]        a whole thread (thread or message id), bodies
+  solomail attachment ID [--index N | --name F] [--account A] [--out DIR] [--full]
+                                          list a message's attachments; with --index or --name
+                                          save it (never over a different file) and print a
+                                          preview (image <= 1200 px) or the PDF text
   solomail people [FILTER] [--account A] [-n N]
                                           who wrote, who got mail from you, two-way threads
   solomail graph PERSON [-n N]            whom a person corresponds with, both ways
@@ -105,6 +109,7 @@ pub fn run(raw: &[String]) -> Result<()> {
         "sync" => sync_cmd(&a),
         "search" => search(&a),
         "thread" => thread(&a),
+        "attachment" => attachment(&a),
         "people" => people(&a),
         "graph" => graph_cmd(&a),
         "path" => path_cmd(&a),
@@ -388,6 +393,20 @@ fn search(a: &Args) -> Result<()> {
             s(h, "snippet").replace('\n', " ")
         );
     }
+    Ok(())
+}
+
+fn attachment(a: &Args) -> Result<()> {
+    let n = |k: &str| a.val(k).map(|_| a.num(k, 0)).transpose();
+    let o = crate::attach::run(
+        a.arg(0, "message id")?,
+        n("index")?,
+        a.val("name"),
+        a.val("account"),
+        a.val("out").map(std::path::Path::new),
+        a.on("full"),
+    )?;
+    println!("{}", pretty(&o.info));
     Ok(())
 }
 

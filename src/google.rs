@@ -512,6 +512,24 @@ impl Google {
         )
     }
 
+    /// A message with its whole MIME tree (`format=full`), for its attachment parts.
+    pub(crate) fn message_full(&self, id: &str) -> Result<Value> {
+        self.must(&format!("messages/{}", pct(id)), &[("format", "full")])
+    }
+
+    /// The bytes of one attachment (`messages.attachments.get`).
+    pub(crate) fn attachment_data(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
+        let v = self.must(
+            &format!(
+                "messages/{}/attachments/{}",
+                pct(message_id),
+                pct(attachment_id)
+            ),
+            &[],
+        )?;
+        crate::attach::decode_b64(v["data"].as_str().unwrap_or(""))
+    }
+
     pub(crate) fn submit(&self, message: Value, send: bool) -> Result<Value> {
         let (path, body) = submission(message, send);
         self.post_json(path, &body)?

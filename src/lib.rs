@@ -4,6 +4,7 @@
 pub mod act;
 pub mod approve;
 pub mod args;
+pub mod attach;
 pub mod auth;
 pub mod cli;
 pub mod google;

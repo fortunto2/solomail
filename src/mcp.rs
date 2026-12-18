@@ -1,5 +1,5 @@
 //! The MCP server, stdio only: a mailbox is not something to serve off this
-//! machine. Four tools, all reads of the local index, annotated so: a client
+//! machine. Four tools read the local index, mail_attachment fetches one file; all annotated so: a client
 //! that sees no annotations must treat a tool as destructive.
 
 use anyhow::Result;
@@ -17,7 +17,9 @@ const INSTRUCTIONS: &str = "solomail searches the user's Gmail boxes in a local 
 is:unread after: newer_than: account:) and returns Gmail message ids; with thread_id it reads a \
 whole thread. mail_people lists correspondents; mail_graph a person's contacts, first contact, \
 or the chain of people between two; mail_inbox what matters now and a plan for the rest. All \
-read-only: archiving, trash and unsubscribing are `solomail` commands the user confirms (--yes).";
+read-only: archiving, trash and unsubscribing are `solomail` commands the user confirms (--yes). \
+mail_attachment lists a message's attachments, or saves one to disk and returns a small preview \
+(an image block of at most 1200 px; for a PDF its text and page previews), never the raw bytes.";
 
 /// Clients send numbers as strings at times, and an empty string for "no filter".
 fn count<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
@@ -33,6 +35,15 @@ fn count<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
 
 fn filter<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(Option::<String>::deserialize(d)?.filter(|s| !s.trim().is_empty()))
+}
+
+fn flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Bool(b) => Ok(b),
+        Value::String(s) => Ok(matches!(s.trim(), "true" | "1" | "yes")),
+        Value::Null => Ok(false),
+        _ => Err(D::Error::custom("expected a boolean")),
+    }
 }
 
 fn ten() -> usize {
@@ -97,6 +108,47 @@ pub struct InboxArgs {
     /// How many days back count as new (default 3)
     #[serde(default = "three", deserialize_with = "count")]
     pub days: usize,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AttachmentArgs {
+    /// The Gmail message id (from mail_search)
+    pub message_id: String,
+    /// Which attachment, counting from 1 as listed. Without index and name: list them.
+    #[serde(default, deserialize_with = "opt_count")]
+    pub index: Option<usize>,
+    /// Or the attachment's file name (exact, else a unique part of it)
+    #[serde(default, deserialize_with = "filter")]
+    pub name: Option<String>,
+    /// The mailbox (default: the one holding the message)
+    #[serde(default, deserialize_with = "filter")]
+    pub account: Option<String>,
+    /// Save into this directory (default ~/.solo/mail-attachments/<account>/<message_id>)
+    #[serde(default, deserialize_with = "filter")]
+    pub out: Option<String>,
+    /// Return the original: the full image, the whole PDF text (default: a shrunk preview)
+    #[serde(default, deserialize_with = "flag")]
+    pub full: bool,
+}
+
+fn opt_count<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(s) if s.trim().is_empty() => Ok(None),
+        Value::Number(n) => Ok(n.as_u64().map(|n| n as usize)),
+        Value::String(s) => s.trim().parse().map(Some).map_err(D::Error::custom),
+        _ => Err(D::Error::custom("expected a number")),
+    }
+}
+
+/// mail_attachment's answer: the info as text (paths, sizes, capped PDF text) and, for an
+/// image, one image block. The original's bytes never go into the text.
+pub fn attachment_blocks(o: crate::attach::Outcome) -> Vec<ContentBlock> {
+    let mut blocks = vec![ContentBlock::text(o.info.to_string())];
+    if let Some((bytes, mime)) = o.image {
+        blocks.push(ContentBlock::image(crate::attach::image_b64(&bytes), mime));
+    }
+    blocks
 }
 
 /// mail_graph's work: a person's contacts and how they came in, or a chain.
@@ -203,6 +255,39 @@ impl Server {
         .await
         .unwrap_or_else(|e| Err(anyhow::anyhow!("mail_search panicked: {e}")));
         Ok(answer("mail_search", out))
+    }
+
+    #[tool(
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
+        description = "List a Gmail message's attachments, or fetch one. Without `index` and `name`: a list (index from 1, filename, mime, size). With one: the original is saved to disk (never over a different file) and the result gives its `path`, mime and size. An image comes back as ONE image block, a preview of at most 1200 px (screenshots stay PNG, photos become JPEG), plus the original's path; a PDF as its text (about 4000 chars, the rest in `text_path`) and, for pages with no text layer, paths of page previews. `full: true` returns the original image or the whole PDF text. Needs the Gmail token (`solomail login`); the message id comes from mail_search."
+    )]
+    async fn mail_attachment(
+        &self,
+        Parameters(a): Parameters<AttachmentArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let out = tokio::task::spawn_blocking(move || {
+            crate::attach::run(
+                &a.message_id,
+                a.index,
+                a.name.as_deref(),
+                a.account.as_deref(),
+                a.out.as_deref().map(std::path::Path::new),
+                a.full,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(anyhow::anyhow!("mail_attachment panicked: {e}")));
+        Ok(match out {
+            Ok(o) => CallToolResult::success(attachment_blocks(o)),
+            Err(e) => CallToolResult::error(vec![ContentBlock::text(format!(
+                "Error executing tool mail_attachment: {e:#}"
+            ))]),
+        })
     }
 
     #[tool(

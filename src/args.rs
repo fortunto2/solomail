@@ -13,6 +13,9 @@ const VALUED: &[(&str, &[&str])] = &[
     ("contacts", &["--contacts"]),
     ("selectors", &["--selectors"]),
     ("headers", &["--headers"]),
+    ("index", &["--index"]),
+    ("name", &["--name"]),
+    ("out", &["--out"]),
 ];
 const SEND: &[(&str, &[&str])] = &[
     ("account", &["-a", "--account"]),
@@ -32,6 +35,7 @@ const SWITCHES: &[(&str, &[&str])] = &[
     ("yes", &["-y", "--yes"]),
     ("judge", &["--judge"]),
     ("all", &["--all"]),
+    ("full", &["--full"]),
 ];
 
 pub struct Args {
