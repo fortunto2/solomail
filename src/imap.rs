@@ -163,6 +163,8 @@ pub fn message(account: &str, id: String, raw: &[u8], internal_ms: i64) -> Messa
             .attachments()
             .filter_map(|a| a.attachment_name().map(str::to_string))
             .collect(),
+        // only Gmail's own verdict is read for now
+        auth: String::new(),
     }
 }
 

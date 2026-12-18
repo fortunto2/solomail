@@ -1096,3 +1096,22 @@ fn mail_from_a_person_waits_until_the_owner_writes_in_its_thread() {
         &bulk
     ));
 }
+
+#[test]
+fn gmail_auth_results_are_read_and_failures_named() {
+    let v = serde_json::json!({"payload": {"headers": [
+        {"name": "ARC-Authentication-Results", "value": "i=1; mx.google.com; dkim=fail; dmarc=fail"},
+        {"name": "Authentication-Results", "value": "mx.google.com; dkim=pass header.i=@x.com; spf=pass (google.com: ok) smtp.mailfrom=a@x.com; dmarc=pass (p=REJECT) header.from=x.com"},
+    ]}});
+    assert_eq!(
+        crate::parse::auth_results(&v),
+        "dkim=pass spf=pass dmarc=pass"
+    );
+    assert!(crate::parse::auth_failure("dkim=pass spf=pass dmarc=pass").is_none());
+    assert!(crate::parse::auth_failure("dkim=pass spf=pass dmarc=fail").is_some());
+    assert!(crate::parse::auth_failure("dkim=none spf=softfail dmarc=none").is_some());
+    assert!(
+        crate::parse::auth_failure("").is_none(),
+        "unknown is not a failure"
+    );
+}

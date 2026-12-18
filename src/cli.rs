@@ -305,6 +305,10 @@ fn sync_cmd(a: &Args) -> Result<()> {
         let t = std::time::Instant::now();
         match sync::sync(&mut store, &acct.name, &api, &opt) {
             Ok(r) => {
+                // older inbox mail gets its authentication verdict a batch per run
+                if let Err(e) = crate::store::backfill_auth(&store.db, &acct.name, &api, 200) {
+                    eprintln!("{}: auth backfill: {e:#}", acct.name);
+                }
                 if !a.on("json") {
                     println!(
                         "{}: {} — {} fetched, {} relabeled, {} deleted, {} failed, {} queued ({:.1}s)",

@@ -66,6 +66,8 @@ CREATE TABLE IF NOT EXISTS labels(
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(subject, people, body,
     tokenize='unicode61 remove_diacritics 2');
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS auth(account TEXT NOT NULL, id TEXT NOT NULL, result TEXT NOT NULL,
+    PRIMARY KEY(account, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS imap_uids(
     account TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -272,6 +274,12 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
         ],
     )?;
     let rowid = db.last_insert_rowid();
+    if !m.auth.is_empty() {
+        db.execute(
+            "INSERT OR REPLACE INTO auth(account, id, result) VALUES (?, ?, ?)",
+            params![account, m.id, m.auth],
+        )?;
+    }
     let roles = [("from", &m.from), ("to", &m.to), ("cc", &m.cc)];
     for (role, list) in roles {
         for a in list.iter() {
@@ -310,6 +318,10 @@ pub fn delete(db: &Connection, account: &str, id: &str) -> Result<bool> {
             |r| r.get(0),
         )
         .optional()?;
+    db.execute(
+        "DELETE FROM auth WHERE account = ? AND id = ?",
+        params![account, id],
+    )?;
     let Some(rowid) = row else {
         return Ok(false);
     };
@@ -447,6 +459,7 @@ impl Store {
                 m["suspicious"] = json!(flags);
             }
         }
+        auth_flags(&self.db, &mut messages)?;
         Ok(json!({"account": account, "thread_id": thread, "messages": messages}))
     }
 
@@ -540,6 +553,7 @@ pub(super) fn search_rows(
         name_labels(db, &mut out)?;
         senders(db, &mut out)?;
         awaiting(db, &mut out)?;
+        auth_flags(db, &mut out)?;
         return Ok(out);
     };
     let sql = format!(
@@ -577,6 +591,7 @@ pub(super) fn search_rows(
     name_labels(db, &mut out)?;
     senders(db, &mut out)?;
     awaiting(db, &mut out)?;
+    auth_flags(db, &mut out)?;
     Ok(out)
 }
 
@@ -647,6 +662,59 @@ fn awaiting(db: &Connection, rows: &mut [Value]) -> Result<()> {
             continue;
         }
         row["awaiting_reply"] = json!({"hours": (now - date) / 3_600_000});
+    }
+    Ok(())
+}
+
+/// Fill Gmail's authentication verdict for up to `n` inbox messages indexed before it was
+/// kept (2026-12-18): one metadata call each. An empty verdict is stored too, so a message
+/// is asked about once. Returns how many were filled.
+pub fn backfill_auth(
+    db: &Connection,
+    account: &str,
+    api: &dyn crate::act::GmailWrite,
+    n: usize,
+) -> Result<usize> {
+    let ids: Vec<String> = db
+        .prepare(&format!(
+            "SELECT m.id FROM messages m WHERE m.account = ?1 AND m.labels LIKE '% INBOX %' \
+             AND m.labels NOT LIKE '% SENT %' \
+             AND NOT EXISTS (SELECT 1 FROM auth a WHERE a.account = m.account AND a.id = m.id) \
+             ORDER BY m.date_ms DESC LIMIT {n}"
+        ))?
+        .query_map([account], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut done = 0;
+    for id in ids {
+        let Ok(headers) = api.headers(&id, &["Authentication-Results"]) else {
+            continue;
+        };
+        let v = json!({"payload": {"headers": headers.iter()
+            .map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>()}});
+        db.execute(
+            "INSERT OR REPLACE INTO auth(account, id, result) VALUES (?, ?, ?)",
+            params![account, id, crate::parse::auth_results(&v)],
+        )?;
+        done += 1;
+    }
+    Ok(done)
+}
+
+/// A message whose sender failed authentication carries it in `suspicious`.
+fn auth_flags(db: &Connection, rows: &mut [Value]) -> Result<()> {
+    let mut st = db.prepare_cached("SELECT result FROM auth WHERE account = ?1 AND id = ?2")?;
+    for row in rows.iter_mut() {
+        let (account, id) = (
+            row["account"].as_str().unwrap_or("").to_string(),
+            row["id"].as_str().unwrap_or("").to_string(),
+        );
+        let auth: Option<String> = st.query_row([&account, &id], |r| r.get(0)).optional()?;
+        if let Some(why) = auth.as_deref().and_then(crate::parse::auth_failure) {
+            match row["suspicious"].as_array_mut() {
+                Some(list) => list.push(json!(why)),
+                None => row["suspicious"] = json!([why]),
+            }
+        }
     }
     Ok(())
 }

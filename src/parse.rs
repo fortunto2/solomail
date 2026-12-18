@@ -32,6 +32,8 @@ pub struct Message {
     pub snippet: String,
     pub body: String,
     pub attachments: Vec<String>,
+    /// Gmail's verdict on the sender: "dkim=pass spf=pass dmarc=pass"; empty when unknown.
+    pub auth: String,
 }
 
 /// A number Gmail sends as a string ("historyId": "12345").
@@ -87,7 +89,53 @@ pub fn message(v: &Value) -> Message {
         snippet: html_entities(v["snippet"].as_str().unwrap_or("")),
         body: clip(&strip_quoted(&body), BODY_CAP),
         attachments,
+        auth: auth_results(v),
     }
+}
+
+/// The receiving server's DKIM, SPF and DMARC results from its own Authentication-Results
+/// header (Gmail's says mx.google.com; ARC copies and other hops are not trusted).
+pub fn auth_results(v: &Value) -> String {
+    static RESULT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(dkim|spf|dmarc)=([a-z]+)").expect("static regex"));
+    let Some(value) = v["payload"]["headers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|h| {
+            h["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Authentication-Results"))
+        })
+        .filter_map(|h| h["value"].as_str())
+        .find(|v| v.trim_start().starts_with("mx.google.com"))
+    else {
+        return String::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for c in RESULT.captures_iter(value) {
+        let k = c[1].to_ascii_lowercase();
+        if !out.iter().any(|o| o.starts_with(&format!("{k}="))) {
+            out.push(format!("{k}={}", c[2].to_ascii_lowercase()));
+        }
+    }
+    out.join(" ")
+}
+
+/// Why an authentication result says the From may be forged, or None when it holds up.
+pub fn auth_failure(auth: &str) -> Option<String> {
+    let get = |k: &str| {
+        auth.split_whitespace()
+            .find_map(|t| t.strip_prefix(&format!("{k}=")))
+            .unwrap_or("none")
+    };
+    if auth.is_empty() {
+        return None;
+    }
+    let dmarc_fail = get("dmarc") == "fail";
+    let neither = get("dkim") != "pass" && get("spf") != "pass";
+    (dmarc_fail || neither)
+        .then(|| format!("sender authentication failed ({auth}): the From may be forged"))
 }
 
 /// Every text/plain and text/html leaf, in order; file names of attachments.
