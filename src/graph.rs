@@ -77,7 +77,7 @@ pub fn refresh(store: &mut Store) -> Result<bool> {
     Ok(true)
 }
 
-fn own(db: &Connection) -> Result<HashSet<String>> {
+pub(crate) fn own(db: &Connection) -> Result<HashSet<String>> {
     let mut st = db.prepare("SELECT email FROM own")?;
     Ok(st
         .query_map([], |r| r.get(0))?

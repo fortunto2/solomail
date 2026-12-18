@@ -1031,7 +1031,7 @@ fn dangerous_attachments_and_active_pdfs_are_named() {
 fn a_display_name_showing_another_address_is_flagged() {
     let (_d, s) = store();
     let mut rows = vec![serde_json::json!({"from": "\"billing@bank.com\" <x@evil.io>"})];
-    crate::store::senders_for_test(&s.db, &mut rows).unwrap();
+    crate::store::decorate_for_test(&s.db, &mut rows).unwrap();
     let flags = rows[0]["sender"]["flags"].to_string();
     assert!(
         flags.contains("display name shows billing@bank.com") && flags.contains("first message"),
@@ -1071,30 +1071,24 @@ fn mail_from_a_person_waits_until_the_owner_writes_in_its_thread() {
         if it.waiting {
             assert!(replied.is_none_or(|t| t < it.date_ms), "{}", it.id);
             assert!(
-                !crate::inbox::machine(&it.email, &it.labels, &Default::default()),
+                !crate::inbox::machine(&it.email, &it.labels, false),
                 "{}",
                 it.id
             );
         }
     }
-    let none = Default::default();
-    assert!(crate::inbox::machine("noreply@shop.com", &[], &none));
+    assert!(crate::inbox::machine("noreply@shop.com", &[], false));
     assert!(crate::inbox::machine(
         "anna@x.org",
         &["CATEGORY_UPDATES".into()],
-        &none
+        false
     ));
     assert!(!crate::inbox::machine(
         "anna@x.org",
         &["INBOX".into()],
-        &none
+        false
     ));
-    let bulk = std::iter::once("news@x.org".to_string()).collect();
-    assert!(crate::inbox::machine(
-        "news@x.org",
-        &["INBOX".into()],
-        &bulk
-    ));
+    assert!(crate::inbox::machine("news@x.org", &["INBOX".into()], true));
 }
 
 #[test]

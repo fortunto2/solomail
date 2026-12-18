@@ -136,16 +136,26 @@ pub fn auth_results(v: &Value) -> String {
     out.join(" ")
 }
 
+/// One field of a stored verdict ("dkim", "dmarc", "dkim.d", ...), as auth_results writes it.
+pub fn auth_field<'a>(auth: &'a str, key: &str) -> Option<&'a str> {
+    auth.split_whitespace()
+        .find_map(|t| t.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// The key that signed it (domain, selector), when the verdict names one.
+pub fn auth_signer(auth: &str) -> Option<(String, String)> {
+    Some((
+        auth_field(auth, "dkim.d")?.into(),
+        auth_field(auth, "dkim.s")?.into(),
+    ))
+}
+
 /// Why an authentication result says the From may be forged, or None when it holds up.
 pub fn auth_failure(auth: &str) -> Option<String> {
-    let get = |k: &str| {
-        auth.split_whitespace()
-            .find_map(|t| t.strip_prefix(&format!("{k}=")))
-            .unwrap_or("none")
-    };
     if auth.is_empty() {
         return None;
     }
+    let get = |k: &str| auth_field(auth, k).unwrap_or("none");
     let dmarc_fail = get("dmarc") == "fail";
     let neither = get("dkim") != "pass" && get("spf") != "pass";
     (dmarc_fail || neither)

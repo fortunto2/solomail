@@ -188,10 +188,13 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             score += 2;
             why.push("a thread you answered");
         }
-        let waiting = !cfg.ignored(&email)
-            && !machine(&email, &labels, &bulk)
-            && replied.is_none_or(|t| t < date_ms)
-            && !matches!(action.as_deref(), Some("unsubscribe" | "trash"));
+        let waiting = waits(
+            machine(&email, &labels, bulk.contains(&email)),
+            cfg.ignored(&email),
+            action.as_deref(),
+            replied,
+            date_ms,
+        );
         if waiting {
             score += 2;
             why.push("waits for your reply");
@@ -284,15 +287,30 @@ pub fn bulk_senders(db: &Connection) -> Result<HashSet<String>> {
 
 /// Mail from a machine (a robot address, a bulk sender or a Gmail category), which never
 /// waits for a reply.
-pub fn machine(email: &str, labels: &[String], bulk: &HashSet<String>) -> bool {
-    bulk.contains(email)
-        || ROBOT.iter().any(|r| email.contains(r))
+pub fn machine(email: &str, labels: &[String], bulk: bool) -> bool {
+    bulk || ROBOT.iter().any(|r| email.contains(r))
         || labels.iter().any(|l| {
             matches!(
                 l.as_str(),
                 "CATEGORY_PROMOTIONS" | "CATEGORY_SOCIAL" | "CATEGORY_FORUMS" | "CATEGORY_UPDATES"
             )
         })
+}
+
+/// The one rule for mail that waits for the owner's reply (the inbox view and every read use
+/// it): from a person, not ignored, not a sender the model says to drop, and nothing sent by
+/// the owner in its thread since it came.
+pub fn waits(
+    machine: bool,
+    ignored: bool,
+    verdict: Option<&str>,
+    replied: Option<i64>,
+    date_ms: i64,
+) -> bool {
+    !machine
+        && !ignored
+        && !matches!(verdict, Some("unsubscribe" | "trash"))
+        && replied.is_none_or(|t| t < date_ms)
 }
 
 /// When the owner last sent something in each thread, keyed "account thread".

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use serde_json::{Value, json};
 
 use super::parse::{Addr, Message};
-use crate::secrets::{SHORT_LIVED, mask, redact, redact_except};
+use crate::secrets::{SHORT_LIVED, redact, redact_except};
 use crate::text::fold;
 
 /// Bump when the layout changes: an older file is dropped and synced again.
@@ -347,7 +347,6 @@ pub fn excluded(labels: &[String]) -> bool {
     labels.iter().any(|l| l == "SPAM" || l == "TRASH")
 }
 
-/// One result row as JSON, without the body.
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
@@ -358,6 +357,8 @@ fn reveal() -> i64 {
     *R.get_or_init(crate::secrets::reveal_minutes)
 }
 
+/// One result row as JSON, without the body. `_ms` (the date in milliseconds) is for
+/// `decorate`, which removes it; text fields are masked there too.
 fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value>> {
     let date_ms: i64 = r.get("date_ms")?;
     let labels: String = r.get("labels")?;
@@ -366,22 +367,14 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value
     o.insert("id".into(), json!(r.get::<_, String>("id")?));
     o.insert("thread_id".into(), json!(r.get::<_, String>("thread_id")?));
     o.insert("date".into(), json!(iso(date_ms)));
+    o.insert("_ms".into(), json!(date_ms));
     o.insert("from".into(), json!(r.get::<_, String>("from_addr")?));
     o.insert("to".into(), json!(r.get::<_, String>("to_addr")?));
     let cc: String = r.get("cc_addr")?;
     if !cc.is_empty() {
         o.insert("cc".into(), json!(cc));
     }
-    // masked again on the way out: rows indexed before a rule was added get it too
-    o.insert(
-        "subject".into(),
-        json!(mask(
-            &r.get::<_, String>("subject")?,
-            date_ms,
-            now_ms(),
-            reveal()
-        )),
-    );
+    o.insert("subject".into(), json!(r.get::<_, String>("subject")?));
     o.insert(
         "labels".into(),
         json!(labels.split_whitespace().collect::<Vec<_>>()),
@@ -390,15 +383,7 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value
     if !att.is_empty() {
         o.insert("attachments".into(), json!(att));
     }
-    o.insert(
-        "snippet".into(),
-        json!(mask(
-            &r.get::<_, String>("snippet")?,
-            date_ms,
-            now_ms(),
-            reveal()
-        )),
-    );
+    o.insert("snippet".into(), json!(r.get::<_, String>("snippet")?));
     Ok(o)
 }
 
@@ -448,39 +433,28 @@ impl Store {
                 Ok(Value::Object(o))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        name_labels(&self.db, &mut messages)?;
-        senders(&self.db, &mut messages)?;
-        awaiting(&self.db, &mut messages)?;
+        decorate(&self.db, &mut messages)?;
         // the optional model layer: only for senders the owner never wrote to, and only when
-        // a key or local server is there; any failure leaves the base flags alone
-        let judge = match std::env::var("SOLOMAIL_GUARD_MODEL").as_deref() {
-            Ok("off") => None,
-            _ if cfg!(test) => None,
-            _ => crate::judge::Judge::from_env().ok().flatten(),
-        };
+        // a key or local server is there; any failure leaves the base flags alone. Built on
+        // first need: it may read the keychain.
+        let mut judge: Option<Option<crate::judge::Judge>> = None;
         let mut seen = std::collections::HashSet::new();
         for m in &mut messages {
-            let date_ms: i64 = self
-                .db
-                .query_row(
-                    "SELECT date_ms FROM messages WHERE account = ?1 AND id = ?2",
-                    [
-                        m["account"].as_str().unwrap_or(""),
-                        m["id"].as_str().unwrap_or(""),
-                    ],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let raw = m["body"].as_str().unwrap_or("").to_string();
-            let body = mask(&raw, date_ms, now_ms(), reveal()).into_owned();
+            let body = m["body"].as_str().unwrap_or("").to_string();
             m["body"] = json!(crate::parse::drop_seen(&body, &mut seen));
             let subject = m["subject"].as_str().unwrap_or("").to_string();
             let text = format!("{subject}\n{body}");
             let mut flags = crate::guard::flags(&text);
             let stranger = m["sender"]["you_wrote"].as_i64() == Some(0);
-            if let Some(j) = judge
-                .as_ref()
-                .filter(|_| stranger && crate::guard::only_low(&flags))
+            if stranger
+                && crate::guard::only_low(&flags)
+                && let Some(j) = judge
+                    .get_or_insert_with(|| match std::env::var("SOLOMAIL_GUARD_MODEL").as_deref() {
+                        Ok("off") => None,
+                        _ if cfg!(test) => None,
+                        _ => crate::judge::Judge::from_env().ok().flatten(),
+                    })
+                    .as_ref()
             {
                 // a model server never gets a code, fresh or not
                 let cut: String = redact(&text).chars().take(4000).collect();
@@ -494,10 +468,12 @@ impl Store {
                 }
             }
             if !flags.is_empty() {
-                m["suspicious"] = json!(flags);
+                // the content's flags first, then the sender's (from decorate)
+                let mut all: Vec<Value> = flags.into_iter().map(Value::from).collect();
+                all.extend(m["suspicious"].as_array().cloned().unwrap_or_default());
+                m["suspicious"] = json!(all);
             }
         }
-        auth_flags(&self.db, &mut messages)?;
         Ok(json!({"account": account, "thread_id": thread, "messages": messages}))
     }
 
@@ -588,10 +564,7 @@ pub(super) fn search_rows(
         let mut out: Vec<Value> = st
             .query_map(params_from_iter(args), |r| row_json(r).map(Value::Object))?
             .collect::<rusqlite::Result<_>>()?;
-        name_labels(db, &mut out)?;
-        senders(db, &mut out)?;
-        awaiting(db, &mut out)?;
-        auth_flags(db, &mut out)?;
+        decorate(db, &mut out)?;
         return Ok(out);
     };
     let sql = format!(
@@ -616,11 +589,7 @@ pub(super) fn search_rows(
                 let mut o = row_json(r)?;
                 let hit: String = r.get("hit")?;
                 if hit.contains('[') {
-                    let date_ms: i64 = r.get("date_ms")?;
-                    o.insert(
-                        "snippet".into(),
-                        json!(mask(&hit, date_ms, now_ms(), reveal())),
-                    );
+                    o.insert("snippet".into(), json!(hit));
                 }
                 Ok(o)
             })
@@ -630,82 +599,110 @@ pub(super) fn search_rows(
             out.push(Value::Object(o));
         }
     }
-    name_labels(db, &mut out)?;
-    senders(db, &mut out)?;
-    awaiting(db, &mut out)?;
-    auth_flags(db, &mut out)?;
+    decorate(db, &mut out)?;
     Ok(out)
 }
 
-/// Who sent each message, in a few fields an agent can act on: the sender's history with the
-/// owner (messages from them, messages the owner sent them, since when), the kind a decision
-/// model gave them, and flags worth a second look (a first message from this address, a display
-/// name that shows another address). Details by id: mail_search from:<email>, mail_graph.
-fn senders(db: &Connection, rows: &mut [Value]) -> Result<()> {
-    let own: std::collections::HashSet<String> = db
-        .prepare("SELECT email FROM own")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut cache: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
+/// Everything a row carries besides its columns, in one pass, for search hits and thread
+/// messages alike: label names; `sender` (who it is to the owner); text masked by mail age
+/// (secrets::mask); `awaiting_reply` (inbox::waits); `suspicious` from the sender's
+/// authentication and signing key. Removes the private `_ms`.
+fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    name_labels(db, rows)?;
+    let own = crate::graph::own(db)?;
+    let cfg = crate::inbox_config();
+    let (now, reveal, min, shared) = (
+        now_ms(),
+        reveal(),
+        crate::auth::min_bits(),
+        crate::auth::shared_keys(),
+    );
+    let mut cards: std::collections::HashMap<String, Value> = Default::default();
+    let mut sent = db.prepare_cached(
+        "SELECT max(date_ms) FROM messages WHERE account = ?1 AND thread_id = ?2 \
+         AND labels LIKE '% SENT %'",
+    )?;
+    let mut verdict =
+        db.prepare_cached("SELECT action FROM verdicts WHERE account = ?1 AND id = ?2")?;
+    let mut auth = db.prepare_cached("SELECT result FROM auth WHERE account = ?1 AND id = ?2")?;
+    let mut keys =
+        db.prepare_cached("SELECT key FROM dkim_keys WHERE domain = ?1 AND selector = ?2")?;
     for row in rows.iter_mut() {
+        let date = row["_ms"].as_i64().unwrap_or(0);
+        if let Some(o) = row.as_object_mut() {
+            o.remove("_ms");
+            for k in ["subject", "snippet", "body"] {
+                if let Some(t) = o.get(k).and_then(Value::as_str) {
+                    let masked = crate::secrets::mask(t, date, now, reveal).into_owned();
+                    o.insert(k.into(), json!(masked));
+                }
+            }
+        }
+        let (account, id, thread) = (
+            row["account"].as_str().unwrap_or("").to_string(),
+            row["id"].as_str().unwrap_or("").to_string(),
+            row["thread_id"].as_str().unwrap_or("").to_string(),
+        );
+        // whether the sender is who it says
+        let result: Option<String> = auth.query_row([&account, &id], |r| r.get(0)).optional()?;
+        let mut why: Vec<String> = result
+            .as_deref()
+            .and_then(crate::parse::auth_failure)
+            .into_iter()
+            .collect();
+        if let Some((d, sel)) = result.as_deref().and_then(crate::parse::auth_signer) {
+            let key: Option<String> = keys.query_row([&d, &sel], |r| r.get(0)).optional()?;
+            if let Some(w) = key
+                .and_then(|k| serde_json::from_str::<Value>(&k).ok())
+                .and_then(|k| {
+                    crate::auth::weak_key(&k, &format!("{sel}._domainkey.{d}"), min, &shared)
+                })
+            {
+                why.push(w);
+            }
+        }
+        if !why.is_empty() {
+            row["suspicious"] = json!(why);
+        }
+        // who sent it
         let from = row["from"].as_str().unwrap_or("").to_string();
         let Some(addr) = crate::parse::addresses(&from).into_iter().next() else {
             continue;
         };
         let email = addr.email.to_lowercase();
-        if !cache.contains_key(&email) {
+        if !cards.contains_key(&email) {
             let card = sender_card(db, &own, &email, &addr.name)?;
-            cache.insert(email.clone(), card);
+            cards.insert(email.clone(), card);
         }
-        row["sender"] = cache[&email].clone();
-    }
-    Ok(())
-}
-
-/// `awaiting_reply` with the hours waited on mail from a person that the owner has not answered
-/// in its thread since: the owner's rule is a reply the same day (inbox::machine, last_sent).
-fn awaiting(db: &Connection, rows: &mut [Value]) -> Result<()> {
-    let sent = crate::inbox::last_sent(db)?;
-    let bulk = crate::inbox::bulk_senders(db)?;
-    let cfg = crate::inbox_config();
-    let now = chrono::Utc::now().timestamp_millis();
-    for row in rows.iter_mut() {
-        if row["sender"]["you"] == true {
-            continue;
-        }
-        let email = row["sender"]["email"].as_str().unwrap_or("").to_string();
+        let card = cards[&email].clone();
+        // whether it waits for the owner: only mail still in the inbox can
         let labels: Vec<String> = row["labels"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|l| l.as_str().map(String::from))
             .collect();
-        let key = format!(
-            "{} {}",
-            row["account"].as_str().unwrap_or(""),
-            row["thread_id"].as_str().unwrap_or("")
-        );
-        let (account, id) = (
-            row["account"].as_str().unwrap_or(""),
-            row["id"].as_str().unwrap_or(""),
-        );
-        let date: Option<i64> = db
-            .query_row(
-                "SELECT date_ms FROM messages WHERE account = ?1 AND id = ?2",
-                [account, id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(date) = date else { continue };
-        // only mail still in the inbox waits: an archived one was dealt with
-        if !labels.iter().any(|l| l == "INBOX")
-            || cfg.ignored(&email)
-            || crate::inbox::machine(&email, &labels, &bulk)
-            || sent.get(&key).is_some_and(|t| *t >= date)
-        {
-            continue;
+        if card["you"] != true && labels.iter().any(|l| l == "INBOX") {
+            let bulk = (card["from_them"].as_i64() >= Some(5) && card["you_wrote"] == 0)
+                || card["kind"] == "robot";
+            let replied: Option<i64> = sent.query_row([&account, &thread], |r| r.get(0))?;
+            let action: Option<String> = verdict
+                .query_row([&account, &id], |r| r.get(0))
+                .optional()?;
+            if crate::inbox::waits(
+                crate::inbox::machine(&email, &labels, bulk),
+                cfg.ignored(&email),
+                action.as_deref(),
+                replied,
+                date,
+            ) {
+                row["awaiting_reply"] = json!({"hours": (now - date) / 3_600_000});
+            }
         }
-        row["awaiting_reply"] = json!({"hours": (now - date) / 3_600_000});
+        row["sender"] = card;
     }
     Ok(())
 }
@@ -723,8 +720,7 @@ pub fn backfill_auth(
         .prepare(&format!(
             "SELECT m.id FROM messages m WHERE m.account = ?1 AND m.labels LIKE '% INBOX %' \
              AND m.labels NOT LIKE '% SENT %' \
-             AND NOT EXISTS (SELECT 1 FROM auth a WHERE a.account = m.account AND a.id = m.id \
-                             AND (a.result NOT LIKE '%dkim=pass%' OR a.result LIKE '%dkim.d=%')) \
+             AND NOT EXISTS (SELECT 1 FROM auth a WHERE a.account = m.account AND a.id = m.id) \
              ORDER BY m.date_ms DESC LIMIT {n}"
         ))?
         .query_map([account], |r| r.get(0))?
@@ -745,17 +741,6 @@ pub fn backfill_auth(
     Ok(done)
 }
 
-/// The signer (domain, selector) of a verdict that has one.
-fn signer(result: &str) -> Option<(String, String)> {
-    let get = |k: &str| {
-        result
-            .split_whitespace()
-            .find_map(|t| t.strip_prefix(k))
-            .map(String::from)
-    };
-    Some((get("dkim.d=")?, get("dkim.s=")?))
-}
-
 /// Look up the size of every signing key seen in verdicts and not checked in 30 days, up to
 /// `n` per run, over public DNS. Returns how many were looked up.
 pub fn check_keys(db: &Connection, n: usize) -> Result<usize> {
@@ -764,7 +749,10 @@ pub fn check_keys(db: &Connection, n: usize) -> Result<usize> {
         .prepare("SELECT DISTINCT result FROM auth WHERE result LIKE '%dkim.s=%'")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut pairs: Vec<(String, String)> = results.iter().filter_map(|r| signer(r)).collect();
+    let mut pairs: Vec<(String, String)> = results
+        .iter()
+        .filter_map(|r| crate::parse::auth_signer(r))
+        .collect();
     pairs.sort();
     pairs.dedup();
     let mut done = 0;
@@ -793,44 +781,6 @@ pub fn check_keys(db: &Connection, n: usize) -> Result<usize> {
     Ok(done)
 }
 
-/// A message whose sender failed authentication carries it in `suspicious`.
-fn auth_flags(db: &Connection, rows: &mut [Value]) -> Result<()> {
-    let mut st = db.prepare_cached("SELECT result FROM auth WHERE account = ?1 AND id = ?2")?;
-    let mut keys =
-        db.prepare_cached("SELECT key FROM dkim_keys WHERE domain = ?1 AND selector = ?2")?;
-    let (min, shared) = (crate::auth::min_bits(), crate::auth::shared_keys());
-    for row in rows.iter_mut() {
-        let (account, id) = (
-            row["account"].as_str().unwrap_or("").to_string(),
-            row["id"].as_str().unwrap_or("").to_string(),
-        );
-        let auth: Option<String> = st.query_row([&account, &id], |r| r.get(0)).optional()?;
-        let mut why: Vec<String> = auth
-            .as_deref()
-            .and_then(crate::parse::auth_failure)
-            .into_iter()
-            .collect();
-        if let Some((d, sel)) = auth.as_deref().and_then(signer) {
-            let key: Option<String> = keys.query_row([&d, &sel], |r| r.get(0)).optional()?;
-            if let Some(w) = key
-                .and_then(|k| serde_json::from_str::<Value>(&k).ok())
-                .and_then(|k| {
-                    crate::auth::weak_key(&k, &format!("{sel}._domainkey.{d}"), min, &shared)
-                })
-            {
-                why.push(w);
-            }
-        }
-        for w in why {
-            match row["suspicious"].as_array_mut() {
-                Some(list) => list.push(json!(w)),
-                None => row["suspicious"] = json!([w]),
-            }
-        }
-    }
-    Ok(())
-}
-
 fn sender_card(
     db: &Connection,
     own: &std::collections::HashSet<String>,
@@ -840,22 +790,21 @@ fn sender_card(
     if own.contains(email) {
         return Ok(json!({"email": email, "you": true}));
     }
-    let (from_them, first): (i64, Option<i64>) = db.query_row(
-        "SELECT count(*), min(m.date_ms) FROM addrs a JOIN messages m ON m.rowid = a.msg \
-         WHERE a.email = ?1 AND a.role = 'from'",
-        [email],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let you_wrote: i64 = db.query_row(
-        "SELECT count(DISTINCT a.msg) FROM addrs a JOIN addrs f ON f.msg = a.msg AND f.role = 'from' \
-         WHERE a.email = ?1 AND a.role IN ('to', 'cc') AND f.email IN (SELECT email FROM own)",
-        [email],
-        |r| r.get(0),
-    )?;
+    let (from_them, first): (i64, Option<i64>) = db
+        .prepare_cached(
+            "SELECT count(*), min(m.date_ms) FROM addrs a JOIN messages m ON m.rowid = a.msg \
+             WHERE a.email = ?1 AND a.role = 'from'",
+        )?
+        .query_row([email], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    // the graph's edges count what the owner sent them (graph::refresh keeps them current)
+    let you_wrote: i64 = db
+        .prepare_cached(
+            "SELECT ifnull(sum(n), 0) FROM edges WHERE dst = ?1 AND src IN (SELECT email FROM own)",
+        )?
+        .query_row([email], |r| r.get(0))?;
     let kind: Option<String> = db
-        .query_row("SELECT kind FROM kinds WHERE email = ?1", [email], |r| {
-            r.get(0)
-        })
+        .prepare_cached("SELECT kind FROM kinds WHERE email = ?1")?
+        .query_row([email], |r| r.get(0))
         .optional()?;
     let mut card = json!({"email": email, "from_them": from_them, "you_wrote": you_wrote});
     if let Some(t) = first {
@@ -890,8 +839,8 @@ fn sender_card(
 }
 
 #[cfg(test)]
-pub fn senders_for_test(db: &Connection, rows: &mut [Value]) -> Result<()> {
-    senders(db, rows)
+pub fn decorate_for_test(db: &Connection, rows: &mut [Value]) -> Result<()> {
+    decorate(db, rows)
 }
 
 /// User labels by name (`Label_14` → `Clients/Acme`); system ids stay as they are.
