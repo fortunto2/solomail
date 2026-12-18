@@ -626,10 +626,13 @@ fn inbox_puts_people_you_answer_above_robots() {
     let jane = score("m1").unwrap();
     let news = score("m3").unwrap();
     assert!(
-        jane >= crate::inbox::IMPORTANT,
+        jane >= crate::rules::Weights::default().important,
         "contact + answered thread: {jane}"
     );
-    assert!(news < crate::inbox::IMPORTANT, "noreply digest: {news}");
+    assert!(
+        news < crate::rules::Weights::default().important,
+        "noreply digest: {news}"
+    );
     assert!(score("m2").is_none(), "your own sent mail is not inbox");
 }
 
@@ -1463,4 +1466,64 @@ fn a_review_or_mention_through_a_notifier_never_waits_for_a_reply() {
         assert!(h["awaiting_reply"].is_null(), "{h}");
         assert_eq!(h["tier"], 5, "{h}");
     }
+}
+
+#[test]
+fn rules_match_domains_globs_and_regexes() {
+    let r = crate::rules::parse(
+        r#"
+[weights]
+contact = 5
+
+[[rule]]
+from = "*.gov.tr"
+score = 4
+why = "state"
+
+[[rule]]
+from = "re:^(anna|ben)@x\\.org$"
+subject = "re:fatura|invoice"
+score = 2
+
+[[rule]]
+from = "zorro-apps.com"
+waits = false
+tier = 5
+"#,
+    )
+    .unwrap();
+    assert_eq!(r.weights.contact, 5);
+    assert_eq!(r.weights.important, 2, "unset weights keep their default");
+    let hit = |a: &str, e: &str, s: &str| {
+        r.matching(a, e, s)
+            .map(|x| x.why.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hit("sd", "info@gib.gov.tr", "x"), ["state"]);
+    assert_eq!(hit("sd", "a@gov.tr.evil.com", "x"), Vec::<String>::new());
+    assert_eq!(hit("sd", "Anna@X.org", "Your INVOICE").len(), 1);
+    assert!(hit("sd", "anna@x.org", "hello").is_empty());
+    let z: Vec<_> = r.matching("sd", "ad@mail.zorro-apps.com", "hi").collect();
+    assert!(!crate::rules::waits(&z, true, None, 10));
+    assert_eq!(z[0].tier, Some(5));
+}
+
+#[test]
+fn a_broken_rules_file_is_an_error_not_defaults() {
+    assert!(crate::rules::parse("[weights]\ncontakt = 1\n").is_err());
+    assert!(
+        crate::rules::parse("[[rule]]\nscore = 3\n").is_err(),
+        "a rule must match something"
+    );
+    assert!(crate::rules::parse("[[rule]]\nfrom = \"re:(\"\n").is_err());
+    let keep = crate::rules::parse("[[rule]]\nfrom = \"a@x.org\"\nwaits = true\n").unwrap();
+    let m: Vec<_> = keep.matching("rs", "a@x.org", "").collect();
+    assert!(
+        crate::rules::waits(&m, false, None, 10),
+        "a rule can make machine mail wait"
+    );
+    assert!(
+        !crate::rules::waits(&m, false, Some(20), 10),
+        "not once answered"
+    );
 }

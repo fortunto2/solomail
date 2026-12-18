@@ -88,7 +88,7 @@ pub struct Item {
     pub subject: String,
     pub labels: Vec<String>,
     pub score: i32,
-    pub why: Vec<&'static str>,
+    pub why: Vec<String>,
     pub verdict: Option<(String, f64)>,
     /// The model's importance, 0 to 4.
     pub importance: Option<f64>,
@@ -140,6 +140,8 @@ fn under(name: &str, roots: &[String]) -> bool {
 
 pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>> {
     let cfg = crate::inbox_config();
+    let rules = crate::rules::load()?;
+    let w = &rules.weights;
     let names = label_names(db)?;
     let contacts = set(
         db,
@@ -186,32 +188,38 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
         let mut score = 0;
         let mut why = Vec::new();
         if contacts.contains(&email) {
-            score += 3;
-            why.push("you write to them");
+            score += w.contact;
+            why.push("you write to them".into());
         }
         if cfg.ignored(&email) {
-            score -= 10;
-            why.push("ignored sender");
+            score += w.ignored;
+            why.push("ignored sender".into());
         }
         let replied = sent.get(&format!("{account} {thread}")).copied();
         if replied.is_some() {
-            score += 2;
-            why.push("a thread you answered");
+            score += w.answered;
+            why.push("a thread you answered".into());
         }
-        let waiting = waits(
+        let mine: Vec<&crate::rules::Rule> = rules.matching(&account, &email, &subject).collect();
+        let base = waits(
             machine(&email, &labels, bulk.contains(&email)),
             cfg.ignored(&email),
             action.as_deref(),
             replied,
             date_ms,
         );
+        let waiting = crate::rules::waits(&mine, base, replied, date_ms);
+        for r in &mine {
+            score += r.score;
+            why.push(r.why.clone());
+        }
         if waiting {
-            score += 2;
-            why.push("waits for your reply");
+            score += w.waiting;
+            why.push("waits for your reply".into());
         }
         if has("IMPORTANT") {
-            score += 1;
-            why.push("Gmail: important");
+            score += w.gmail_important;
+            why.push("Gmail: important".into());
         }
         let user: Vec<&String> = labels
             .iter()
@@ -219,47 +227,47 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             .collect();
         let protected = user.iter().any(|n| under(n, &cfg.important));
         if protected {
-            score += 3;
-            why.push("an important label");
+            score += w.important_label;
+            why.push("an important label".into());
         }
         if user.iter().any(|n| under(n, &cfg.noise)) {
-            score -= 3;
-            why.push("a noise label");
+            score += w.noise_label;
+            why.push("a noise label".into());
         }
         if has("STARRED") {
-            score += 2;
-            why.push("starred");
+            score += w.starred;
+            why.push("starred".into());
         }
         if ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"]
             .iter()
             .any(|c| has(c))
         {
-            score -= 3;
-            why.push("promotions/social/forums");
+            score += w.promotions;
+            why.push("promotions/social/forums".into());
         } else if has("CATEGORY_UPDATES") {
-            score -= 1;
-            why.push("updates");
+            score += w.updates;
+            why.push("updates".into());
         }
         if robot_address(&email) {
-            score -= 2;
-            why.push("automated sender");
+            score += w.robot;
+            why.push("automated sender".into());
         }
         // The model's importance (0 to 4) says more than its action: a security
         // alert is "archive" and still matters. "archive" itself is neutral.
         if let (Some(a), Some(p)) = (&action, p) {
             let w = match a.as_str() {
-                "reply" => 3,
-                "read" => 1,
-                "unsubscribe" | "trash" => -3,
+                "reply" => w.model_reply,
+                "read" => w.model_read,
+                "unsubscribe" | "trash" => w.model_drop,
                 _ => 0,
             };
             score += if p >= 0.6 { w } else { w / 2 };
-            why.push("decision model");
+            why.push("decision model".into());
         }
         match importance {
-            Some(i) if i >= 2.5 => score += 2,
-            Some(i) if i >= 2.0 => score += 1,
-            Some(i) if i < 1.5 => score -= 1,
+            Some(i) if i >= 2.5 => score += w.importance_high,
+            Some(i) if i >= 2.0 => score += w.importance_mid,
+            Some(i) if i < 1.5 => score += w.importance_low,
             _ => {}
         }
         let (to, cc, list) = crate::rank::recipients(db, &account, &id)?;
@@ -282,7 +290,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             via: rank.via.map(|(s, p)| format!("{p} via {s}")),
             kind: rank.kind,
             addressed: rank.addressed,
-            tier: rank.tier,
+            tier: mine.iter().rev().find_map(|r| r.tier).unwrap_or(rank.tier),
             account,
             id,
             thread: thread.clone(),
@@ -301,8 +309,6 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
     }
     Ok(out)
 }
-
-pub const IMPORTANT: i32 = 2;
 
 /// Senders that write in bulk: 5+ messages and never one from the owner to them, or the
 /// decision model called them a robot. Newsletters without a Gmail category land here.
@@ -400,6 +406,7 @@ fn group_of(it: &Item, unsub: &HashSet<String>) -> (&'static str, &'static str) 
 pub type KeepPlan = (Vec<Item>, Vec<(Item, &'static str)>);
 
 pub fn keep_plan(db: &Connection, max: usize) -> Result<KeepPlan> {
+    let important = crate::rules::load()?.weights.important;
     let all = items(db, 0, i64::MAX)?;
     let unsub: HashSet<String> = crate::act::unsubscribe_candidates(db, 90, 200)?
         .iter()
@@ -407,7 +414,7 @@ pub fn keep_plan(db: &Connection, max: usize) -> Result<KeepPlan> {
         .collect();
     let mut by_account: BTreeMap<String, Vec<(Item, &'static str)>> = BTreeMap::new();
     for it in all {
-        let g = if it.protected || it.score >= IMPORTANT {
+        let g = if it.protected || it.score >= important {
             "important"
         } else {
             group_of(&it, &unsub).0
@@ -459,6 +466,7 @@ pub fn plan_path() -> PathBuf {
 
 /// The inbox view and its plan. `days`: how far back counts as new.
 pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
+    let bar = crate::rules::load()?.weights.important;
     let since = now_ms - days * 86_400_000;
     let old_cut = now_ms - 30 * 86_400_000;
     // one read of the inbox, split by date (items() builds its sender sets each call)
@@ -475,7 +483,7 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
         .filter_map(|c| c["email"].as_str().map(String::from))
         .collect();
 
-    let mut important: Vec<&Item> = recent.iter().filter(|i| i.score >= IMPORTANT).collect();
+    let mut important: Vec<&Item> = recent.iter().filter(|i| i.score >= bar).collect();
     important.sort_by(|a, b| {
         a.tier
             .cmp(&b.tier)
@@ -484,11 +492,11 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
     });
 
     let mut groups: BTreeMap<&str, (&str, Vec<&Item>)> = BTreeMap::new();
-    for it in recent.iter().filter(|i| i.score < IMPORTANT) {
+    for it in recent.iter().filter(|i| i.score < bar) {
         let (g, action) = group_of(it, &unsub);
         groups.entry(g).or_insert((action, Vec::new())).1.push(it);
     }
-    let stale: Vec<&Item> = old.iter().filter(|i| i.score < IMPORTANT).collect();
+    let stale: Vec<&Item> = old.iter().filter(|i| i.score < bar).collect();
     if !stale.is_empty() {
         groups.insert(
             "old",

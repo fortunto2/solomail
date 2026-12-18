@@ -646,6 +646,7 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
     name_labels(db, rows)?;
     let own = crate::graph::own(db)?;
     let cfg = crate::inbox_config();
+    let rules = crate::rules::load()?;
     let (now, reveal, min, shared) = (
         now_ms(),
         reveal(),
@@ -718,6 +719,11 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
             .flatten()
             .filter_map(|l| l.as_str().map(String::from))
             .collect();
+        let subject = row["subject"].as_str().unwrap_or("").to_string();
+        let mine: Vec<&crate::rules::Rule> = rules.matching(&account, &email, &subject).collect();
+        if !mine.is_empty() {
+            row["rules"] = json!(mine.iter().map(|r| &r.why).collect::<Vec<_>>());
+        }
         if card["you"] != true && labels.iter().any(|l| l == "INBOX") {
             let bulk = (card["from_them"].as_i64() >= Some(5) && card["you_wrote"] == 0)
                 || card["model_kind"] == "robot";
@@ -725,13 +731,14 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
             let action: Option<String> = verdict
                 .query_row([&account, &id], |r| r.get(0))
                 .optional()?;
-            if crate::inbox::waits(
+            let base = crate::inbox::waits(
                 crate::inbox::machine(&email, &labels, bulk),
                 cfg.ignored(&email),
                 action.as_deref(),
                 replied,
                 date,
-            ) {
+            );
+            if crate::rules::waits(&mine, base, replied, date) {
                 row["awaiting_reply"] = json!({"hours": (now - date) / 3_600_000});
             }
         }

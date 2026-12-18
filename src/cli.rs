@@ -54,6 +54,7 @@ pub const USAGE: &str =
                                           to B, each hop with the message linking it
   solomail intro PERSON                   the first message they appear in, who was on it
   solomail status                         accounts, tokens, counts, cursors
+  solomail rules                          inbox weights and rules in force (rules.toml), checked
   solomail mcp                            MCP server on stdio (read-only): mail_search,
                                           mail_people, mail_graph, mail_inbox
 
@@ -119,6 +120,10 @@ pub fn run(raw: &[String]) -> Result<()> {
         "path" => path_cmd(&a),
         "intro" => intro_cmd(&a),
         "status" => status(&a),
+        "rules" => {
+            print!("{}", crate::rules::effective()?);
+            Ok(())
+        }
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(())

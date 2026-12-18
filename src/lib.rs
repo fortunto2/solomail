@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod parse;
 mod paths;
 pub mod rank;
+pub mod rules;
 pub mod search;
 pub mod secrets;
 pub mod send;
