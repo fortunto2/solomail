@@ -193,7 +193,10 @@ A message matters when it comes from someone you write to, sits in a thread you 
 carries a label you listed as important, or Gmail marks it important; promotions, social,
 forums and no-reply senders count against it. Production alerts (monitoring senders such as
 SNS, CloudWatch or UptimeRobot, `ALARM:` and `[FIRING]` subjects, failing webhooks) get their own
-group, archived once resolved and never offered for unsubscribing. The view saves its plan, and `apply` does
+group, archived once resolved and never offered for unsubscribing. Mail that matters is listed by
+tier: a colleague (a person on the account's own, non-free-mail domain) with you in To, then a
+colleague via Cc or a list, then someone you wrote to with you in To, then the rest, machine mail
+last; every search hit carries the same `tier`, `sender.kind` and `sender.addressed`. The view saves its plan, and `apply` does
 exactly what was shown (a plan older than a day is refused).
 
 ```toml

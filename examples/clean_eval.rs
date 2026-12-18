@@ -7,7 +7,7 @@
 //!       cleans every saved message with the current code, prints totals, writes one line
 //!       per message (chars, junk counts, content words) to compare two versions
 //!   cargo run --release --example clean_eval -- show <file.json>   the cleaned body of one
-//!   cargo run --release --example clean_eval -- corpus [db] [examples]
+//!   cargo run --release --example clean_eval -- corpus [db] [examples] [newest N]
 //!       every indexed message (subject and cleaned body, read-only) through guard::scan:
 //!       how many each check flags, and the first few matches, to measure false positives
 use anyhow::Result;
@@ -165,23 +165,40 @@ fn jev(file: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Each guard check over every message in the index: count, and up to `show` matches.
-fn corpus(db: &Path, show: usize) -> Result<()> {
+/// Each guard check over every message in the index, and each secret rule that masks text
+/// indexing left (rules added since): count, and up to `show` matches.
+fn corpus(db: &Path, show: usize, limit: i64) -> Result<()> {
     let uri = format!("file:{}?immutable=1", db.display());
     let db = rusqlite::Connection::open_with_flags(
         uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
     )?;
-    let mut st =
-        db.prepare("SELECT coalesce(c0,'') || char(10) || coalesce(c2,'') FROM fts_content")?;
-    let mut hits: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
+    let mut st = db.prepare(&format!(
+        "SELECT coalesce(c0,'') || char(10) || coalesce(c2,'') FROM fts_content \
+         ORDER BY id DESC LIMIT {limit}"
+    ))?;
+    let masked = Regex::new(r"\[redacted:[a-z-]+\]")?;
+    let mut hits: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     let mut n = 0usize;
     for text in st.query_map([], |r| r.get::<_, String>(0))? {
         n += 1;
-        for (name, m) in solomail::guard::found(&text?) {
-            hits.entry(name)
-                .or_default()
-                .push(m.chars().take(120).collect());
+        let text = text?;
+        for (name, m) in solomail::guard::found(&text) {
+            let m: String = m.chars().take(120).collect();
+            hits.entry(name.to_string()).or_default().push(m);
+        }
+        let red = solomail::secrets::redact(&text);
+        for m in masked.find_iter(&red) {
+            if text.contains(m.as_str()) {
+                continue; // masked at indexing already
+            }
+            let from = red[..m.start()]
+                .char_indices()
+                .rev()
+                .nth(60)
+                .map_or(0, |(i, _)| i);
+            let ctx: String = red[from..].chars().take(110).collect();
+            hits.entry(m.as_str().to_string()).or_default().push(ctx);
         }
     }
     println!("{n} messages");
@@ -210,6 +227,7 @@ fn main() -> Result<()> {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(solomail::db_path),
             a.get(3).map_or(Ok(5), |s| s.parse())?,
+            a.get(4).map_or(Ok(-1), |s| s.parse())?,
         ),
         Some("eval") => eval(Path::new(&a[2]), Path::new(&a[3])),
         _ => anyhow::bail!("fetch <dir> <per_account> <accts> | eval <dir> <out.jsonl>"),

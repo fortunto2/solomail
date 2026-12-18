@@ -18,6 +18,7 @@ pub mod mailroom;
 pub mod mcp;
 pub mod parse;
 mod paths;
+pub mod rank;
 pub mod search;
 pub mod secrets;
 pub mod send;

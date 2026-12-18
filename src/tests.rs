@@ -1364,3 +1364,41 @@ fn a_fresh_login_code_reaches_the_agent_only_when_allowed() {
         "expired"
     );
 }
+
+#[test]
+fn an_integration_warning_is_an_alert_not_an_unsubscribe() {
+    use crate::inbox::is_alert;
+    assert!(is_alert(
+        "noreply@crm.example",
+        "Integration warning: calendar sync disconnected"
+    ));
+    assert!(is_alert("ops@example.com", "Backup failed for db-1"));
+    assert!(is_alert(
+        "ssl@example.com",
+        "Your SSL certificate expires in 7 days"
+    ));
+    assert!(!is_alert(
+        "anna@example.com",
+        "Integration of the new hire, notes"
+    ));
+}
+
+#[test]
+fn every_hit_says_who_and_how_with_a_tier() {
+    let (_d, mut s) = store();
+    sync(&mut s, "rs", &mailbox(), &opt()).unwrap();
+    crate::graph::refresh(&mut s).unwrap();
+    let hits = Query::parse("invoice", None, 1_767_225_600_000 + 10 * 86_400_000)
+        .unwrap()
+        .run(&s.db, 20)
+        .unwrap();
+    assert!(!hits.is_empty());
+    for h in hits.iter().filter(|h| h["sender"]["you"] != true) {
+        let t = h["tier"].as_u64().unwrap_or(0);
+        assert!((1..=5).contains(&t), "{h}");
+        assert!(
+            h["sender"]["kind"].is_string() && h["sender"]["addressed"].is_string(),
+            "{h}"
+        );
+    }
+}

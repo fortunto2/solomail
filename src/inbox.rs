@@ -55,10 +55,11 @@ const ALERT_HOSTS: &[&str] = &[
 ];
 
 /// Subjects of production alerts from any sender: CloudWatch's ALARM:/OK:/INSUFFICIENT_DATA:,
-/// Alertmanager's [FIRING]/[RESOLVED], a failing webhook (Stripe), a monitor that went down.
+/// Alertmanager's [FIRING]/[RESOLVED], a failing webhook (Stripe), a monitor that went down,
+/// an integration, sync or backup that warns or fails, a certificate about to expire.
 static ALERT_SUBJECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r#"(?i)^\s*(\[[^\]]*\]\s*)?(alarm|ok|insufficient_data)\s*:\s*"|\[(firing|resolved)\b|\bwebhooks?\b.{0,60}\b(fail|failing|failed|failures?|errors?|disabled)\b|\b(fail|failing|failed|failures?|errors?)\b.{0,60}\bwebhooks?\b|\b(monitor|site|service|endpoint|server|website)\b.{0,40}\b(is|went|are)\s+(down|up|back up)\b"#,
+        r#"(?i)^\s*(\[[^\]]*\]\s*)?(alarm|ok|insufficient_data)\s*:\s*"|\[(firing|resolved)\b|\bwebhooks?\b.{0,60}\b(fail|failing|failed|failures?|errors?|disabled)\b|\b(fail|failing|failed|failures?|errors?)\b.{0,60}\bwebhooks?\b|\b(monitor|site|service|endpoint|server|website)\b.{0,40}\b(is|went|are)\s+(down|up|back up)\b|\b(integration|connector|sync|pipeline|backup|certificate|ssl)\b.{0,40}\b(warning|failed|failing|failure|error|disconnected|expired|expiring|expires)\b"#,
     )
     .expect("static regex")
 });
@@ -95,12 +96,18 @@ pub struct Item {
     pub protected: bool,
     /// From a person, and the owner has sent nothing in this thread since: waits for a reply.
     pub waiting: bool,
+    /// colleague | known | bulk | stranger, and to | cc | list (rank.rs).
+    pub kind: &'static str,
+    pub addressed: &'static str,
+    /// 1 colleague to the owner ... 5 machine mail (rank.rs); lower comes first.
+    pub tier: u8,
 }
 
 impl Item {
     fn json(&self) -> Value {
         json!({"account": self.account, "id": self.id, "date": iso(self.date_ms), "from": self.from,
                "subject": self.subject, "score": self.score, "why": self.why,
+               "kind": self.kind, "addressed": self.addressed, "tier": self.tier,
                "verdict": self.verdict.as_ref().map(|(a, p)| json!({"action": a, "p": p}))})
     }
 }
@@ -139,6 +146,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
     let own = set(db, "SELECT email FROM own")?;
     let sent = last_sent(db)?;
     let bulk = bulk_senders(db)?;
+    let who = crate::rank::Who::load(db)?;
     let mut st = db.prepare(
         "SELECT m.account, m.id, m.thread_id, m.date_ms, ifnull(a.email, ''), m.from_addr, m.subject,
                 m.labels, v.action, v.p, v.importance
@@ -230,7 +238,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             score -= 1;
             why.push("updates");
         }
-        if ROBOT.iter().any(|r| email.contains(r)) {
+        if robot_address(&email) {
             score -= 2;
             why.push("automated sender");
         }
@@ -252,7 +260,20 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             Some(i) if i < 1.5 => score -= 1,
             _ => {}
         }
+        let (to, cc, list) = crate::rank::recipients(db, &account, &id)?;
+        let rank = who.rank(&crate::rank::Msg {
+            account: &account,
+            email: &email,
+            subject: &subject,
+            labels: &labels,
+            to,
+            cc,
+            list,
+        });
         out.push(Item {
+            kind: rank.kind,
+            addressed: rank.addressed,
+            tier: rank.tier,
             account,
             id,
             thread: thread.clone(),
@@ -285,10 +306,15 @@ pub fn bulk_senders(db: &Connection) -> Result<HashSet<String>> {
     )
 }
 
+/// A robot or role address (noreply@, notifications@, info@, ...).
+pub fn robot_address(email: &str) -> bool {
+    ROBOT.iter().any(|r| email.contains(r))
+}
+
 /// Mail from a machine (a robot address, a bulk sender or a Gmail category), which never
 /// waits for a reply.
 pub fn machine(email: &str, labels: &[String], bulk: bool) -> bool {
-    bulk || ROBOT.iter().any(|r| email.contains(r))
+    bulk || robot_address(email)
         || labels.iter().any(|l| {
             matches!(
                 l.as_str(),
@@ -348,7 +374,7 @@ fn group_of(it: &Item, unsub: &HashSet<String>) -> (&'static str, &'static str) 
         ("promotions", "archive")
     } else if has("CATEGORY_SOCIAL") || has("CATEGORY_FORUMS") {
         ("social", "archive")
-    } else if has("CATEGORY_UPDATES") || ROBOT.iter().any(|r| it.email.contains(r)) {
+    } else if has("CATEGORY_UPDATES") || robot_address(&it.email) {
         ("notifications", "archive")
     } else {
         ("other", "read when you have time; nothing suggested")
@@ -394,6 +420,7 @@ pub fn keep_plan(db: &Connection, max: usize) -> Result<KeepPlan> {
         list.sort_by_cached_key(|(it, g)| {
             (
                 rank(it, g),
+                it.tier,
                 std::cmp::Reverse(it.score),
                 std::cmp::Reverse(it.date_ms),
             )
@@ -439,7 +466,12 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
         .collect();
 
     let mut important: Vec<&Item> = recent.iter().filter(|i| i.score >= IMPORTANT).collect();
-    important.sort_by(|a, b| b.score.cmp(&a.score).then(b.date_ms.cmp(&a.date_ms)));
+    important.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then(b.score.cmp(&a.score))
+            .then(b.date_ms.cmp(&a.date_ms))
+    });
 
     let mut groups: BTreeMap<&str, (&str, Vec<&Item>)> = BTreeMap::new();
     for it in recent.iter().filter(|i| i.score < IMPORTANT) {

@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS auth(account TEXT NOT NULL, id TEXT NOT NULL, result 
     PRIMARY KEY(account, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS dkim_keys(domain TEXT NOT NULL, selector TEXT NOT NULL, key TEXT NOT NULL,
     at INTEGER NOT NULL, PRIMARY KEY(domain, selector)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS lists(account TEXT NOT NULL, id TEXT NOT NULL,
+    PRIMARY KEY(account, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS imap_uids(
     account TEXT NOT NULL,
     id TEXT NOT NULL,
@@ -276,6 +278,12 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
         ],
     )?;
     let rowid = db.last_insert_rowid();
+    if m.list {
+        db.execute(
+            "INSERT OR REPLACE INTO lists(account, id) VALUES (?, ?)",
+            params![account, m.id],
+        )?;
+    }
     if !m.auth.is_empty() {
         db.execute(
             "INSERT OR REPLACE INTO auth(account, id, result) VALUES (?, ?, ?)",
@@ -322,6 +330,10 @@ pub fn delete(db: &Connection, account: &str, id: &str) -> Result<bool> {
         .optional()?;
     db.execute(
         "DELETE FROM auth WHERE account = ? AND id = ?",
+        params![account, id],
+    )?;
+    db.execute(
+        "DELETE FROM lists WHERE account = ? AND id = ?",
         params![account, id],
     )?;
     let Some(rowid) = row else {
@@ -650,6 +662,7 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
     let mut auth = db.prepare_cached("SELECT result FROM auth WHERE account = ?1 AND id = ?2")?;
     let mut keys =
         db.prepare_cached("SELECT key FROM dkim_keys WHERE domain = ?1 AND selector = ?2")?;
+    let who = crate::rank::Who::load(db)?;
     for row in rows.iter_mut() {
         let date = row["_ms"].as_i64().unwrap_or(0);
         if let Some(o) = row.as_object_mut() {
@@ -697,7 +710,7 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
             let card = sender_card(db, &own, &email, &addr.name)?;
             cards.insert(email.clone(), card);
         }
-        let card = cards[&email].clone();
+        let mut card = cards[&email].clone();
         // whether it waits for the owner: only mail still in the inbox can
         let labels: Vec<String> = row["labels"]
             .as_array()
@@ -707,7 +720,7 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
             .collect();
         if card["you"] != true && labels.iter().any(|l| l == "INBOX") {
             let bulk = (card["from_them"].as_i64() >= Some(5) && card["you_wrote"] == 0)
-                || card["kind"] == "robot";
+                || card["model_kind"] == "robot";
             let replied: Option<i64> = sent.query_row([&account, &thread], |r| r.get(0))?;
             let action: Option<String> = verdict
                 .query_row([&account, &id], |r| r.get(0))
@@ -721,6 +734,22 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
             ) {
                 row["awaiting_reply"] = json!({"hours": (now - date) / 3_600_000});
             }
+        }
+        // who it is to the owner and how it came: kind, addressed, tier (rank.rs)
+        if card["you"] != true {
+            let (to, cc, list) = crate::rank::recipients(db, &account, &id)?;
+            let r = who.rank(&crate::rank::Msg {
+                account: &account,
+                email: &email,
+                subject: row["subject"].as_str().unwrap_or(""),
+                labels: &labels,
+                to,
+                cc,
+                list,
+            });
+            card["kind"] = json!(r.kind);
+            card["addressed"] = json!(r.addressed);
+            row["tier"] = json!(r.tier);
         }
         row["sender"] = card;
     }
@@ -747,9 +776,23 @@ pub fn backfill_auth(
         .collect::<rusqlite::Result<_>>()?;
     let mut done = 0;
     for id in ids {
-        let Ok(headers) = api.headers(&id, &["Authentication-Results"]) else {
+        let Ok(headers) = api.headers(
+            &id,
+            &[
+                "Authentication-Results",
+                "List-Unsubscribe",
+                "List-Id",
+                "Precedence",
+            ],
+        ) else {
             continue;
         };
+        if crate::rank::list_headers(&headers) {
+            db.execute(
+                "INSERT OR REPLACE INTO lists(account, id) VALUES (?, ?)",
+                params![account, id],
+            )?;
+        }
         let v = json!({"payload": {"headers": headers.iter()
             .map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>()}});
         db.execute(
@@ -831,7 +874,7 @@ fn sender_card(
         card["since"] = json!(iso(t).get(..10).unwrap_or(""));
     }
     if let Some(k) = kind {
-        card["kind"] = json!(k);
+        card["model_kind"] = json!(k);
     }
     let mut flags = Vec::new();
     if from_them <= 1 && you_wrote == 0 {

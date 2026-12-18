@@ -8,7 +8,9 @@
 //! is still found and only the value is gone.
 //!
 //! Since 2026-12-18 also what mail carries most: login and confirmation codes, links that log
-//! in or reset a password, card numbers (Luhn), "password:" in several languages. Applied at
+//! in or reset a password (the whole link when its path says so, else the value of a
+//! token-bearing parameter: token, code, key, sig, otp, ...), two-part JWTs, an AWS secret next
+//! to its key id, card numbers (Luhn), "password:" in several languages. Applied at
 //! index time and again when mail is read (thread, search hit, PDF text, the Jev check), so
 //! nothing an agent or a model server sees carries them, and old index rows get the new rules.
 
@@ -45,7 +47,8 @@ const TOKEN_RULES: &[(&str, &str)] = &[
     ),
     (
         "jwt",
-        r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+        // a signed token, or its header and payload alone (eyJ... is base64 of '{"')
+        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]{8,})?",
     ),
 ];
 
@@ -62,6 +65,16 @@ const VALUE_RULES: &[(&str, &str)] = &[
     (
         "password",
         r#"(?i)(?:\b(?:password|passwd|pwd|passwort|parola|şifre|sifre|contraseña|senha)|пароль)\s*[:=]\s*["']?(?P<v>[^\s"'`,;)\[]{4,})"#,
+    ),
+    // a URL parameter that carries a credential: the value goes, the link stays readable
+    (
+        "url-token",
+        r#"(?i)[?&#;](?:token|access_token|id_token|refresh_token|auth|auth_token|authtoken|code|key|api_key|apikey|sig|signature|otp|magic|magic_token|reset|reset_token|login_token|confirmation_token|session|session_id|sid|secret|ticket|hash)=(?P<v>[^&#\s<>"')\]]{8,})"#,
+    ),
+    // the 40-character AWS secret after its label or right after an access key id
+    (
+        "aws-secret-key",
+        r"(?i)(?:aws_?secret_?access_?key|secret\s*access\s*key|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b)[\s\S]{0,60}?[^A-Za-z0-9/+](?P<v>[A-Za-z0-9/+]{40})(?:[^A-Za-z0-9/+=]|$)",
     ),
     (
         "login-code",
@@ -179,6 +192,9 @@ fn find(text: &str) -> Vec<(&'static str, String)> {
             } else if r.name == "login-code" {
                 // a year next to the word "code" is not a code
                 !(v.len() == 4 && (v.starts_with("19") || v.starts_with("20")))
+            } else if r.name == "url-token" {
+                // a token mixes letters and digits or is long; a word (?code=promo) is not one
+                !PLACEHOLDER.is_match(v) && (looks_secret(v) || v.len() >= 20)
             } else if r.name == "password" {
                 !PLACEHOLDER.is_match(v) && !COMMON_WORD.is_match(v)
             } else {
@@ -300,6 +316,46 @@ mod tests {
             "OAUTH_TOKEN_URL = \"https://api.producthunt.com/v2/oauth/token\"",
             "sk-proj-abcdefghijklmnopqrstuvwxyzabcdefgh has no digit, so it is not a key",
             "песочница для агента на маке",
+        ] {
+            assert_eq!(redact(text), text);
+        }
+    }
+
+    #[test]
+    fn token_links_jwts_and_aws_pairs_are_masked() {
+        // built at run time so no scanner mistakes the fixtures for leaked keys
+        let jwt = format!("eyJhbGciOiJIUzI1NiJ9{}abcdefghijklmnop", '.');
+        let reset = format!("https://accounts.example.com/reset?token={jwt}");
+        let out = redact(&reset);
+        assert!(!out.contains("abcdefghijklmnop"), "{out}");
+        let magic = "https://app.example.com/magic?code=Zx81Kq0pLmN2vB7c";
+        let out = redact(magic);
+        assert!(!out.contains("Zx81Kq0pLmN2vB7c"), "{out}");
+        let out = redact(&format!("header {jwt} sent")).into_owned();
+        assert_eq!(out, "header [redacted:jwt] sent");
+        let id = ["AKIA", "Z7QX4MRT2LWN8PKD"].concat();
+        let secret = ["k3Jd9fQ2/xLm8Vb1", "Rt7Yp0Zs4Hc6Gn5Wq9Ea+Uo2"].concat();
+        for text in [
+            format!("id {id}\nsecret {secret}\n"),
+            format!("aws_secret_access_key = {secret}"),
+        ] {
+            let out = redact(&text);
+            assert!(!out.contains(&secret), "{out}");
+        }
+        assert!(!redact(&format!("{id}:{secret}")).contains(&id));
+        // the AWS documentation pair stays: it is published on purpose
+        let docs = [
+            "AKIAIOSFODNN7",
+            "EXAMPLE wJalrXUtnFEMI/K7MDENG/bPxRfiCY",
+            "EXAMPLEKEY",
+        ]
+        .concat();
+        assert_eq!(redact(&docs), docs);
+        // a word in ?code= is a promo code, not a credential; short values stay
+        for text in [
+            "https://shop.example.com/cart?code=WINTERSALE",
+            "https://maps.example.com/?key=abc",
+            "https://x.com/search?hash=tag",
         ] {
             assert_eq!(redact(text), text);
         }
