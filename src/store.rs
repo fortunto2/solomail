@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS auth(account TEXT NOT NULL, id TEXT NOT NULL, result 
 CREATE TABLE IF NOT EXISTS dkim_keys(domain TEXT NOT NULL, selector TEXT NOT NULL, key TEXT NOT NULL,
     at INTEGER NOT NULL, PRIMARY KEY(domain, selector)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS lists(account TEXT NOT NULL, id TEXT NOT NULL,
+    unsubscribe TEXT, post TEXT, list_id TEXT,
     PRIMARY KEY(account, id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS imap_uids(
     account TEXT NOT NULL,
@@ -142,6 +143,16 @@ impl Store {
             db.pragma_update(None, "user_version", VERSION)?;
         }
         db.execute_batch(SCHEMA)?;
+        // `lists` began as a flag (2026-12-18); its header columns are added in place
+        let cols: Vec<String> = db
+            .prepare("SELECT name FROM pragma_table_info('lists')")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for c in ["unsubscribe", "post", "list_id"] {
+            if !cols.iter().any(|x| x == c) {
+                db.execute_batch(&format!("ALTER TABLE lists ADD COLUMN {c} TEXT"))?;
+            }
+        }
         Ok(Self { db })
     }
 
@@ -255,6 +266,55 @@ pub(crate) fn label_field(labels: &[String]) -> String {
     format!(" {} ", labels.join(" "))
 }
 
+/// Keep a message's list headers when they make it list mail; nothing otherwise.
+fn save_list(db: &Connection, account: &str, id: &str, headers: &[(String, String)]) -> Result<()> {
+    if !crate::rank::list_headers(headers) {
+        return Ok(());
+    }
+    let get = |n: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(n))
+            .map(|(_, v)| v.trim().to_string())
+    };
+    db.execute(
+        "INSERT OR REPLACE INTO lists(account, id, unsubscribe, post, list_id) VALUES (?, ?, ?, ?, ?)",
+        params![account, id, get("List-Unsubscribe"), get("List-Unsubscribe-Post"), get("List-Id")],
+    )?;
+    Ok(())
+}
+
+/// A hit's list headers as an agent uses them: the list id, every unsubscribe link, and the
+/// https one-click URL when the sender supports RFC 8058. None for mail that is not list mail;
+/// an empty object for list mail indexed before its headers were kept.
+fn list_json(db: &Connection, account: &str, id: &str) -> Result<Option<Value>> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = db
+        .prepare_cached(
+            "SELECT unsubscribe, post, list_id FROM lists WHERE account = ?1 AND id = ?2",
+        )?
+        .query_row([account, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    Ok(row.map(|(unsub, post, list_id)| {
+        let headers: Vec<(String, String)> =
+            [("List-Unsubscribe", unsub), ("List-Unsubscribe-Post", post)]
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|v| (k.to_string(), v)))
+                .collect();
+        let u = crate::act::parse_unsubscribe(&headers);
+        let mut o = serde_json::Map::new();
+        if let Some(l) = list_id {
+            o.insert("id".into(), json!(l));
+        }
+        if !u.links.is_empty() {
+            o.insert("unsubscribe".into(), json!(u.links));
+        }
+        if let Some(c) = u.one_click {
+            o.insert("one_click".into(), json!(c));
+        }
+        Value::Object(o)
+    }))
+}
+
 /// Insert or replace one message, its addresses and its text.
 pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
     delete(db, account, &m.id)?;
@@ -278,12 +338,7 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
         ],
     )?;
     let rowid = db.last_insert_rowid();
-    if m.list {
-        db.execute(
-            "INSERT OR REPLACE INTO lists(account, id) VALUES (?, ?)",
-            params![account, m.id],
-        )?;
-    }
+    save_list(db, account, &m.id, &m.list)?;
     if !m.auth.is_empty() {
         db.execute(
             "INSERT OR REPLACE INTO auth(account, id, result) VALUES (?, ?, ?)",
@@ -759,6 +814,9 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
             if crate::inbox::is_alert(&email, &subject) {
                 row["alert"] = json!(true);
             }
+            if let Some(l) = list_json(db, &account, &id)? {
+                row["list"] = l;
+            }
             card["addressed"] = json!(r.addressed);
             if let Some((service, person)) = r.via {
                 card["via"] = json!(format!("{person} via {service}"));
@@ -795,18 +853,14 @@ pub fn backfill_auth(
             &[
                 "Authentication-Results",
                 "List-Unsubscribe",
+                "List-Unsubscribe-Post",
                 "List-Id",
                 "Precedence",
             ],
         ) else {
             continue;
         };
-        if crate::rank::list_headers(&headers) {
-            db.execute(
-                "INSERT OR REPLACE INTO lists(account, id) VALUES (?, ?)",
-                params![account, id],
-            )?;
-        }
+        save_list(db, account, &id, &headers)?;
         let v = json!({"payload": {"headers": headers.iter()
             .map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>()}});
         db.execute(

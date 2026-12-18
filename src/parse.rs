@@ -34,8 +34,9 @@ pub struct Message {
     pub attachments: Vec<String>,
     /// Gmail's verdict on the sender: "dkim=pass spf=pass dmarc=pass"; empty when unknown.
     pub auth: String,
-    /// List or bulk mail: it carried List-Unsubscribe, List-Id or Precedence: bulk/list.
-    pub list: bool,
+    /// The list headers it carried (List-Unsubscribe, List-Unsubscribe-Post, List-Id,
+    /// Precedence); empty for mail from a person. `rank::list_headers` says if it is list mail.
+    pub list: Vec<(String, String)>,
 }
 
 /// A number Gmail sends as a string ("historyId": "12345").
@@ -92,13 +93,11 @@ pub fn message(v: &Value) -> Message {
         body: clip(&strip_quoted(&body), BODY_CAP),
         attachments,
         auth: auth_results(v),
-        list: crate::rank::list_headers(
-            &["List-Unsubscribe", "List-Id", "Precedence"]
-                .map(|h| (h.to_string(), header(v, h).to_string()))
-                .into_iter()
-                .filter(|(_, v)| !v.is_empty())
-                .collect::<Vec<_>>(),
-        ),
+        list: crate::rank::LIST_HEADERS
+            .iter()
+            .map(|h| (h.to_string(), header(v, h).to_string()))
+            .filter(|(_, v)| !v.is_empty())
+            .collect(),
     }
 }
 

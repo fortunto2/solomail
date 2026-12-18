@@ -285,6 +285,14 @@ pub fn recipients(
     Ok((to, cc, list))
 }
 
+/// The headers that make mail list mail, kept in the index (`lists`) and shown on each hit.
+pub const LIST_HEADERS: &[&str] = &[
+    "List-Unsubscribe",
+    "List-Unsubscribe-Post",
+    "List-Id",
+    "Precedence",
+];
+
 /// Whether Gmail headers mark a message as list or bulk mail.
 pub fn list_headers(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(k, v)| {

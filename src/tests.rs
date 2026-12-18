@@ -1601,3 +1601,64 @@ fn an_alert_hit_says_so() {
     let j = items.iter().find(|i| i.id == "a1").unwrap().json();
     assert_eq!(j["alert"], true);
 }
+
+#[test]
+fn list_headers_are_kept_and_shown_on_a_hit() {
+    let (_d, s) = store();
+    let list = |pairs: &[(&str, &str)]| {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let msg = |id: &str, headers: Vec<(String, String)>| crate::parse::Message {
+        id: id.into(),
+        thread_id: id.into(),
+        date_ms: 1_767_225_600_000,
+        labels: vec!["INBOX".into()],
+        from: crate::parse::addresses("News <news@shop.example>"),
+        to: crate::parse::addresses("me@example.com"),
+        subject: "Weekly deals".into(),
+        body: "Deals".into(),
+        list: headers,
+        ..Default::default()
+    };
+    crate::store::upsert(
+        &s.db,
+        "rs",
+        &msg(
+            "l1",
+            list(&[
+                (
+                    "List-Unsubscribe",
+                    "<mailto:u@shop.example>, <https://shop.example/u?id=7>",
+                ),
+                ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"),
+                ("List-Id", "Deals <deals.shop.example>"),
+            ]),
+        ),
+    )
+    .unwrap();
+    crate::store::upsert(&s.db, "rs", &msg("l2", vec![])).unwrap();
+    let hits = Query::parse("newer_than:3650d", None, 1_767_225_600_000 + 86_400_000)
+        .unwrap()
+        .run(&s.db, 20)
+        .unwrap();
+    let hit = |id: &str| hits.iter().find(|h| h["id"] == id).unwrap().clone();
+    let l = &hit("l1")["list"];
+    assert_eq!(l["one_click"], "https://shop.example/u?id=7", "{l}");
+    assert_eq!(l["unsubscribe"].as_array().unwrap().len(), 2);
+    assert_eq!(l["id"], "Deals <deals.shop.example>");
+    assert!(hit("l2")["list"].is_null());
+    // a database from before the header columns gets them in place
+    s.db.execute_batch("DROP TABLE lists; CREATE TABLE lists(account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(account, id)) WITHOUT ROWID;").unwrap();
+    let path = _d.path().join("mail.db");
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    let n: i64 =
+        s.db.query_row("SELECT count(*) FROM pragma_table_info('lists')", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(n, 5);
+}
