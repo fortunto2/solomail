@@ -73,10 +73,12 @@ Show the user the list and get a yes before any `--yes`. Trash is reversible for
 `mailto:` unsubscribe is printed, never sent. A 403 "insufficient" means the token is read-only:
 the user runs `solomail login --account A --write`.
 
-### Tuning what matters: `~/.solo/mail/rules.toml`
+### Tuning what matters: `rules.toml`
 
-The score and tier come from weights and rules in this file, read on every call (no rebuild,
-no restart). While triaging, write down what you learn about the owner's mail as a rule
+`rules.toml` sits next to the accounts file: `~/.solo/mail/rules.toml` by default, or in the
+directory of `SOLOMAIL_ACCOUNTS` when a profile sets it. `solomail rules` prints the path in
+force. The score and tier come from weights and rules in this file, read on every call (no
+rebuild, no restart). While triaging, write down what you learn about the owner's mail as a rule
 instead of remembering it: a sender who matters, a domain that is noise, a subject that is
 always urgent. Each rule names its reason in `why`; a matched rule shows in `why` of the inbox
 and in `rules` of a search hit.
