@@ -51,6 +51,8 @@ pub struct Item {
     pub importance: Option<f64>,
     /// Carries a label from `[inbox] important`: never suggested for the trash.
     pub protected: bool,
+    /// From a person, and the owner has sent nothing in this thread since: waits for a reply.
+    pub waiting: bool,
 }
 
 impl Item {
@@ -93,10 +95,8 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
         "SELECT e.dst FROM edges e JOIN own o ON o.email = e.src",
     )?;
     let own = set(db, "SELECT email FROM own")?;
-    let answered = set(
-        db,
-        "SELECT DISTINCT account || ' ' || thread_id FROM messages WHERE labels LIKE '% SENT %'",
-    )?;
+    let sent = last_sent(db)?;
+    let bulk = bulk_senders(db)?;
     let mut st = db.prepare(
         "SELECT m.account, m.id, m.thread_id, m.date_ms, ifnull(a.email, ''), m.from_addr, m.subject,
                 m.labels, v.action, v.p, v.importance
@@ -137,9 +137,17 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             score += 3;
             why.push("you write to them");
         }
-        if answered.contains(&format!("{account} {thread}")) {
+        let replied = sent.get(&format!("{account} {thread}")).copied();
+        if replied.is_some() {
             score += 2;
             why.push("a thread you answered");
+        }
+        let waiting = !machine(&email, &labels, &bulk)
+            && replied.is_none_or(|t| t < date_ms)
+            && !matches!(action.as_deref(), Some("unsubscribe" | "trash"));
+        if waiting {
+            score += 2;
+            why.push("waits for your reply");
         }
         if has("IMPORTANT") {
             score += 1;
@@ -208,12 +216,49 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             verdict: action.zip(p),
             importance,
             protected,
+            waiting,
         });
     }
     Ok(out)
 }
 
 pub const IMPORTANT: i32 = 2;
+
+/// Senders that write in bulk: 5+ messages and never one from the owner to them, or the
+/// decision model called them a robot. Newsletters without a Gmail category land here.
+pub fn bulk_senders(db: &Connection) -> Result<HashSet<String>> {
+    set(
+        db,
+        "SELECT a.email FROM addrs a WHERE a.role = 'from' GROUP BY a.email HAVING count(*) >= 5 \
+           AND a.email NOT IN (SELECT e.dst FROM edges e JOIN own o ON o.email = e.src) \
+         UNION SELECT email FROM kinds WHERE kind = 'robot'",
+    )
+}
+
+/// Mail from a machine (a robot address, a bulk sender or a Gmail category), which never
+/// waits for a reply.
+pub fn machine(email: &str, labels: &[String], bulk: &HashSet<String>) -> bool {
+    bulk.contains(email)
+        || ROBOT.iter().any(|r| email.contains(r))
+        || labels.iter().any(|l| {
+            matches!(
+                l.as_str(),
+                "CATEGORY_PROMOTIONS" | "CATEGORY_SOCIAL" | "CATEGORY_FORUMS" | "CATEGORY_UPDATES"
+            )
+        })
+}
+
+/// When the owner last sent something in each thread, keyed "account thread".
+pub fn last_sent(db: &Connection) -> Result<HashMap<String, i64>> {
+    let mut st = db.prepare(
+        "SELECT account || ' ' || thread_id, max(date_ms) FROM messages \
+         WHERE labels LIKE '% SENT %' GROUP BY 1",
+    )?;
+    let out = st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(out)
+}
 
 /// Where a message that does not matter goes, and what to do with it.
 fn group_of(it: &Item, unsub: &HashSet<String>) -> (&'static str, &'static str) {
@@ -273,6 +318,7 @@ pub fn keep_plan(db: &Connection, max: usize) -> Result<KeepPlan> {
         // important (or under a protected label), then other people's mail; newest first.
         // A protected label only keeps a message out of the trash: it counts against `max` too.
         let rank = |(it, g): &(Item, &str)| match (it.protected, *g) {
+            _ if it.waiting && matches!(*g, "important" | "other") => 0,
             (_, "important") | (true, "other") => 1,
             (_, "other") => 2,
             _ => 3,
@@ -369,6 +415,9 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
         "days": days,
         "new_in_inbox": recent.len(),
         "important": important.iter().map(|i| i.json()).collect::<Vec<_>>(),
+        "awaiting_reply": recent.iter().chain(old.iter()).filter(|i| i.waiting)
+            .map(|i| { let mut j = i.json(); j["waiting_hours"] = json!((now_ms - i.date_ms) / 3_600_000); j })
+            .collect::<Vec<_>>(),
         "groups": out_groups,
     }))
 }

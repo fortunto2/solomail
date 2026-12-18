@@ -488,7 +488,8 @@ pub fn process(att: &Att, bytes: &[u8], dir: &Path, full: bool) -> Result<Outcom
         match pdf_pages(&path) {
             None => info["note"] = json!("pdftotext not on PATH; text and previews skipped"),
             Some(pages) => {
-                let all = pages.join("\n\n");
+                // a statement or a contract carries card numbers and codes: masked like mail
+                let all = crate::secrets::redact(&pages.join("\n\n")).into_owned();
                 let txt = sibling(&path, ".txt");
                 std::fs::write(&txt, &all)?;
                 let (text, truncated) = if full {

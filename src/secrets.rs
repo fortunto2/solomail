@@ -6,6 +6,11 @@
 //! solo-factory's secret_guard hook, adapted from ScreenShield's leak detectors.
 //! A token is replaced whole; an assignment keeps its name, so `OPENAI_API_KEY=`
 //! is still found and only the value is gone.
+//!
+//! Since 2026-12-18 also what mail carries most: login and confirmation codes, links that log
+//! in or reset a password, card numbers (Luhn), "password:" in several languages. Applied at
+//! index time and again when mail is read (thread, search hit, PDF text, the Jev check), so
+//! nothing an agent or a model server sees carries them, and old index rows get the new rules.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -29,6 +34,15 @@ const TOKEN_RULES: &[(&str, &str)] = &[
     ("google-api-key", r"\bAIza[0-9A-Za-z_-]{35}"),
     ("huggingface-token", r"\bhf_[A-Za-z0-9]{34,}"),
     ("telegram-bot-token", r"\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b"),
+    // a link that logs in, resets a password or confirms an account is a key in itself
+    (
+        "login-link",
+        r#"(?i)https?://[^\s<>"')\]]*(?:reset|magic|login|log-in|signin|sign-in|sign_in|verify|verification|confirm|activate|unlock|auth|otp|token|invite|onetime|one-time)[^\s<>"')\]]*"#,
+    ),
+    (
+        "card-number",
+        r"\b(?:\d{4}[ -]){3}\d{1,7}\b|\b[3-6]\d{14,15}\b",
+    ),
     (
         "jwt",
         r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
@@ -47,7 +61,11 @@ const VALUE_RULES: &[(&str, &str)] = &[
     ),
     (
         "password",
-        r#"(?i)\b(?:password|passwd|pwd)\s*[:=]\s*["']?(?P<v>[^\s"'`,;)\[]{8,})"#,
+        r#"(?i)(?:\b(?:password|passwd|pwd|passwort|parola|şifre|sifre|contraseña|senha)|пароль)\s*[:=]\s*["']?(?P<v>[^\s"'`,;)\[]{4,})"#,
+    ),
+    (
+        "login-code",
+        r"(?i)(?:\b(?:code|codes|kod|kodu|pin|otp|passcode|verification|doğrulama|dogrulama|bestätigungscode|código)\b|код\w*|подтвержд\w*)[^\d\n]{0,40}?\b(?P<v>\d{4,8})\b",
     ),
 ];
 
@@ -57,6 +75,47 @@ static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("static regex")
 });
+/// A login link counts only with a token in it: a run of 20+ URL-safe characters.
+static LONG_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9_%-]{20,}").expect("static regex"));
+/// Words that follow "password:" in prose, not passwords.
+static COMMON_WORD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(must|should|will|was|has|reset|changed|required|expired|incorrect|needs|is|the|your|new|old|updated|forgotten)$")
+        .expect("static regex")
+});
+
+/// A token, not a slug: several digits, and not words joined by hyphens.
+fn token_like(run: &str) -> bool {
+    let digits = run.chars().filter(char::is_ascii_digit).count();
+    let words = run
+        .split('-')
+        .filter(|w| w.len() >= 3 && w.chars().all(|c| c.is_ascii_lowercase()))
+        .count();
+    digits >= 4 && words < 3
+}
+
+/// Card numbers pass the Luhn check; most other long digit runs do not.
+fn luhn(v: &str) -> bool {
+    let d: Vec<u32> = v.chars().filter_map(|c| c.to_digit(10)).collect();
+    if !(13..=19).contains(&d.len()) {
+        return false;
+    }
+    let sum: u32 = d
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, &x)| {
+            if i % 2 == 1 {
+                let y = x * 2;
+                if y > 9 { y - 9 } else { y }
+            } else {
+                x
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
 static DIGIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d").expect("static regex"));
 
 struct Rule {
@@ -103,6 +162,12 @@ fn find(text: &str) -> Vec<(&'static str, String)> {
             if matches!(r.name, "openai-key" | "jwt") && !DIGIT.is_match(v) {
                 continue;
             }
+            if r.name == "login-link" && !LONG_RUN.find_iter(v).any(|m| token_like(m.as_str())) {
+                continue;
+            }
+            if r.name == "card-number" && !luhn(v) {
+                continue;
+            }
             out.push((r.name, v.to_string()));
         }
     }
@@ -111,6 +176,11 @@ fn find(text: &str) -> Vec<(&'static str, String)> {
             let v = c.name("v").map_or("", |m| m.as_str());
             let keep = if r.name == "dsn-password" {
                 !PLACEHOLDER.is_match(v)
+            } else if r.name == "login-code" {
+                // a year next to the word "code" is not a code
+                !(v.len() == 4 && (v.starts_with("19") || v.starts_with("20")))
+            } else if r.name == "password" {
+                !PLACEHOLDER.is_match(v) && !COMMON_WORD.is_match(v)
             } else {
                 looks_secret(v)
             };
@@ -213,5 +283,43 @@ mod tests {
             "{once}"
         );
         assert_eq!(redact(&once), once);
+    }
+
+    #[test]
+    fn mail_secrets_are_masked() {
+        for (text, gone) in [
+            (
+                "Your verification code is 482915. It expires in 10 minutes.",
+                "482915",
+            ),
+            ("Ваш код подтверждения: 7731", "7731"),
+            ("Doğrulama kodunuz: 553201", "553201"),
+            (
+                "Reset it here: https://app.example.io/reset-password?token=Zx81kQmP0aLr7TbV2nYw9sEe",
+                "Zx81kQmP0aLr7TbV2nYw9sEe",
+            ),
+            (
+                "Card 4111 1111 1111 1111 was charged",
+                "4111 1111 1111 1111",
+            ),
+            ("логин: rustam, пароль: qwer1234", "qwer1234"),
+            ("Şifre: Ab12cd", "Ab12cd"),
+        ] {
+            let out = redact(text);
+            assert!(!out.contains(gone), "{text} -> {out}");
+        }
+    }
+
+    #[test]
+    fn ordinary_mail_numbers_stay() {
+        for text in [
+            "Promo code valid until 2026, order 1234567890123 shipped",
+            "Your password must be at least 8 characters",
+            "Tracking 1234 5678 9012 3456 is on its way",
+            "https://dev.to/someone/designing-a-cross-platform-auth-visualizer-in-rust-2365",
+            "See https://example.com/blog/how-to-login-faster for tips",
+        ] {
+            assert_eq!(redact(text), text);
+        }
     }
 }

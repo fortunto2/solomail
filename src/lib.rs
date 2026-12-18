@@ -19,7 +19,7 @@ pub mod mcp;
 pub mod parse;
 mod paths;
 pub mod search;
-mod secrets;
+pub mod secrets;
 pub mod send;
 pub mod store;
 pub mod sync;

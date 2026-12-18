@@ -348,7 +348,11 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value
     if !cc.is_empty() {
         o.insert("cc".into(), json!(cc));
     }
-    o.insert("subject".into(), json!(r.get::<_, String>("subject")?));
+    // masked again on the way out: rows indexed before a rule was added get it too
+    o.insert(
+        "subject".into(),
+        json!(redact(&r.get::<_, String>("subject")?)),
+    );
     o.insert(
         "labels".into(),
         json!(labels.split_whitespace().collect::<Vec<_>>()),
@@ -357,7 +361,10 @@ fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value
     if !att.is_empty() {
         o.insert("attachments".into(), json!(att));
     }
-    o.insert("snippet".into(), json!(r.get::<_, String>("snippet")?));
+    o.insert(
+        "snippet".into(),
+        json!(redact(&r.get::<_, String>("snippet")?)),
+    );
     Ok(o)
 }
 
@@ -409,6 +416,7 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         name_labels(&self.db, &mut messages)?;
         senders(&self.db, &mut messages)?;
+        awaiting(&self.db, &mut messages)?;
         // the optional model layer: only for senders the owner never wrote to, and only when
         // a key or local server is there; any failure leaves the base flags alone
         let judge = match std::env::var("SOLOMAIL_GUARD_MODEL").as_deref() {
@@ -418,7 +426,7 @@ impl Store {
         };
         let mut seen = std::collections::HashSet::new();
         for m in &mut messages {
-            let body = m["body"].as_str().unwrap_or("").to_string();
+            let body = redact(m["body"].as_str().unwrap_or("")).into_owned();
             m["body"] = json!(crate::parse::drop_seen(&body, &mut seen));
             let subject = m["subject"].as_str().unwrap_or("").to_string();
             let text = format!("{subject}\n{body}");
@@ -531,6 +539,7 @@ pub(super) fn search_rows(
             .collect::<rusqlite::Result<_>>()?;
         name_labels(db, &mut out)?;
         senders(db, &mut out)?;
+        awaiting(db, &mut out)?;
         return Ok(out);
     };
     let sql = format!(
@@ -555,7 +564,7 @@ pub(super) fn search_rows(
                 let mut o = row_json(r)?;
                 let hit: String = r.get("hit")?;
                 if hit.contains('[') {
-                    o.insert("snippet".into(), json!(hit));
+                    o.insert("snippet".into(), json!(redact(&hit)));
                 }
                 Ok(o)
             })
@@ -567,6 +576,7 @@ pub(super) fn search_rows(
     }
     name_labels(db, &mut out)?;
     senders(db, &mut out)?;
+    awaiting(db, &mut out)?;
     Ok(out)
 }
 
@@ -591,6 +601,52 @@ fn senders(db: &Connection, rows: &mut [Value]) -> Result<()> {
             cache.insert(email.clone(), card);
         }
         row["sender"] = cache[&email].clone();
+    }
+    Ok(())
+}
+
+/// `awaiting_reply` with the hours waited on mail from a person that the owner has not answered
+/// in its thread since: the owner's rule is a reply the same day (inbox::machine, last_sent).
+fn awaiting(db: &Connection, rows: &mut [Value]) -> Result<()> {
+    let sent = crate::inbox::last_sent(db)?;
+    let bulk = crate::inbox::bulk_senders(db)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    for row in rows.iter_mut() {
+        if row["sender"]["you"] == true {
+            continue;
+        }
+        let email = row["sender"]["email"].as_str().unwrap_or("").to_string();
+        let labels: Vec<String> = row["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l.as_str().map(String::from))
+            .collect();
+        let key = format!(
+            "{} {}",
+            row["account"].as_str().unwrap_or(""),
+            row["thread_id"].as_str().unwrap_or("")
+        );
+        let (account, id) = (
+            row["account"].as_str().unwrap_or(""),
+            row["id"].as_str().unwrap_or(""),
+        );
+        let date: Option<i64> = db
+            .query_row(
+                "SELECT date_ms FROM messages WHERE account = ?1 AND id = ?2",
+                [account, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(date) = date else { continue };
+        // only mail still in the inbox waits: an archived one was dealt with
+        if !labels.iter().any(|l| l == "INBOX")
+            || crate::inbox::machine(&email, &labels, &bulk)
+            || sent.get(&key).is_some_and(|t| *t >= date)
+        {
+            continue;
+        }
+        row["awaiting_reply"] = json!({"hours": (now - date) / 3_600_000});
     }
     Ok(())
 }

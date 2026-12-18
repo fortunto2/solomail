@@ -1059,3 +1059,40 @@ fn keep_holds_each_inbox_to_max_conversations_people_first() {
     );
     assert_eq!(kept.len() + gone.len(), kept_all.len() + gone_all.len());
 }
+
+#[test]
+fn mail_from_a_person_waits_until_the_owner_writes_in_its_thread() {
+    let (_d, mut s) = store();
+    sync(&mut s, "rs", &mailbox(), &opt()).unwrap();
+    let sent = crate::inbox::last_sent(&s.db).unwrap();
+    let items = crate::inbox::items(&s.db, 0, i64::MAX).unwrap();
+    for it in &items {
+        let replied = sent.get(&format!("{} {}", it.account, it.thread)).copied();
+        if it.waiting {
+            assert!(replied.is_none_or(|t| t < it.date_ms), "{}", it.id);
+            assert!(
+                !crate::inbox::machine(&it.email, &it.labels, &Default::default()),
+                "{}",
+                it.id
+            );
+        }
+    }
+    let none = Default::default();
+    assert!(crate::inbox::machine("noreply@shop.com", &[], &none));
+    assert!(crate::inbox::machine(
+        "anna@x.org",
+        &["CATEGORY_UPDATES".into()],
+        &none
+    ));
+    assert!(!crate::inbox::machine(
+        "anna@x.org",
+        &["INBOX".into()],
+        &none
+    ));
+    let bulk = std::iter::once("news@x.org".to_string()).collect();
+    assert!(crate::inbox::machine(
+        "news@x.org",
+        &["INBOX".into()],
+        &bulk
+    ));
+}

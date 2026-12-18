@@ -79,6 +79,8 @@ fn eval(dir: &Path, out: &Path) -> Result<()> {
             "quote": quote.find_iter(&b).count(),
             "words": word.find_iter(&b).count(),
             "flags": solomail::guard::flags(&b),
+            "masked": solomail::secrets::redact(&b).match_indices("[redacted:").count(),
+            "masked_text": solomail::secrets::redact(&b).split("[redacted:").skip(1).map(|x| x.split(']').next().unwrap_or("").to_string()).collect::<Vec<_>>(),
         });
         for k in [
             "chars",
