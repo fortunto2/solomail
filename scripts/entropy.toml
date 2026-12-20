@@ -1,0 +1,27 @@
+# The structure sensor's data (scripts/entropy.py, solo-factory's, kept as the same bytes). First match wins.
+# `who` reads it, `whose` it is: engine (the binary), tool, docs.
+extends = "entropy-base.toml"   # the shared base (solo-factory templates/entropy-base.toml); only this repository's own rules below
+
+place = [
+  { glob = "Cargo.toml", who = "cargo", whose = "tool" },
+  { glob = "Cargo.lock", who = "cargo", whose = "tool" },
+  { glob = "Makefile", who = "a person or an agent: build, test, check, install (make help)", whose = "tool" },
+  { glob = ".claude-plugin/*.json", who = "Claude Code: the plugin and its marketplace entry", whose = "tool" },
+  { glob = ".github/workflows/*.yml", who = "GitHub Actions: CI, release binaries", whose = "tool" },
+  { glob = "skills/solomail/SKILL.md", who = "Claude Code through the plugin", whose = "docs" },
+  { glob = "src/tests.rs", who = "cargo test: sync against a fake Gmail API, the write actions, search, parsing", whose = "engine" },
+  { glob = "src/*.rs", who = "the binary: sync, store, search, inbox, people, auth, send, MCP (README How it works)", whose = "engine" },
+  { glob = "tests/*.rs", who = "cargo test: the CLI and the MCP server end to end", whose = "engine" },
+  { glob = "examples/*.rs", who = "cargo run --example: body cleaning measured on real mail, locally", whose = "tool" },
+]
+folder = []
+listed = []
+crowded = []
+owned = []
+
+[repo]
+maps = ["CLAUDE.md"]   # a path the map names has to be there
+
+[repo.long]   # modules over the line limit today: debt that may not grow
+"src/tests.rs" = 1529
+"src/inbox.rs::items" = 170

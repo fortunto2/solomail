@@ -1,0 +1,3 @@
+#!/bin/sh
+# The structure sensor before every commit (core.hooksPath points here): a named place for every file.
+python3 "$(git rev-parse --show-toplevel)/scripts/entropy.py" --check
