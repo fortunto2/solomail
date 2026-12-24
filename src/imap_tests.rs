@@ -332,3 +332,105 @@ fn a_lost_connection_ends_the_sync_instead_of_failing_every_batch() {
     assert!(sync(&mut store, "icloud", "me@icloud.com", &mut api).is_err());
     assert_eq!(api.1, 1);
 }
+
+type Said = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// A signed-in session with a server that answers each command with `answer(command)`, untagged
+/// lines first and the tagged line as `TAG ...`; and every command it was given.
+fn scripted(answer: fn(&str) -> &'static str) -> (Server, Said) {
+    use std::io::{BufRead, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let said = Said::default();
+    let log = said.clone();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.write_all(b"* OK ready\r\n").unwrap();
+        for line in std::io::BufReader::new(s.try_clone().unwrap()).lines() {
+            let Ok(line) = line else { return };
+            let (tag, command) = line.split_once(' ').unwrap();
+            let reply = match command.starts_with("LOGIN") {
+                true => "TAG OK in\r\n",
+                false => {
+                    log.lock().unwrap().push(command.to_string());
+                    answer(command)
+                }
+            };
+            s.write_all(reply.replace("TAG", tag).as_bytes()).unwrap();
+        }
+    });
+    let (plain, wait) = (imap::ConnectionMode::Plaintext, Duration::from_secs(5));
+    let client = open("127.0.0.1", port, plain, wait, wait).unwrap();
+    let session = client.login("me", "pass").map_err(|(e, _)| e).unwrap();
+    (Server { session }, said)
+}
+
+/// A writer over that server, whose index has letter `five` as UID 5 and `six` as UID 6 of
+/// INBOX, UIDVALIDITY 1.
+fn writer(answer: fn(&str) -> &'static str) -> (tempfile::TempDir, Writer, Said) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("m.db")).unwrap();
+    for (id, uid) in [("five", 5), ("six", 6)] {
+        locate(&store.db, "icloud", id, "INBOX", 1, uid).unwrap();
+    }
+    let (server, said) = scripted(answer);
+    let w = Writer {
+        account: "icloud".into(),
+        inner: std::sync::Mutex::new((server, store)),
+        archive: "Archive".into(),
+        trash: "Deleted Messages".into(),
+    };
+    (dir, w, said)
+}
+
+#[test]
+fn a_renumbered_folder_stops_every_change() {
+    use crate::act::GmailWrite;
+    let (_d, w, said) = writer(|c| match c {
+        "SELECT \"INBOX\"" | "EXAMINE \"INBOX\"" => {
+            "* 2 EXISTS\r\n* OK [UIDVALIDITY 2] ok\r\nTAG OK done\r\n"
+        }
+        _ => "TAG OK [COPYUID 3 5 50] done\r\n",
+    });
+    let e = w.trash("five").unwrap_err();
+    assert!(format!("{e:#}").contains("run `solomail sync` first"));
+    assert!(w.modify(&["five".into()], &[], &["UNREAD"]).is_err());
+    assert!(w.headers("five", &["List-Unsubscribe"]).is_err());
+    let said = said.lock().unwrap();
+    assert!(said.iter().all(|c| !c.starts_with("UID ")), "{said:?}");
+}
+
+#[test]
+fn only_letters_the_server_copied_are_expunged_and_counted() {
+    let (_d, w, said) = writer(|c| match c {
+        "SELECT \"INBOX\"" => "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\nTAG OK done\r\n",
+        // UID 6 was moved on the phone: only 5 is there to copy, and alone it copies nothing
+        "UID COPY 5,6 \"Deleted Messages\"" => "TAG OK [COPYUID 3 5 50] done\r\n",
+        _ => "TAG OK done\r\n",
+    });
+    let ids = ["five".to_string(), "six".to_string()];
+    assert_eq!(w.move_to(&ids, "Deleted Messages").unwrap(), ["five"]);
+    assert!(!crate::act::GmailWrite::trash(&w, "six").unwrap());
+    let said = said.lock().unwrap();
+    let changes: Vec<&str> = said
+        .iter()
+        .map(String::as_str)
+        .filter(|c| c.starts_with("UID STORE") || c.starts_with("UID EXPUNGE"))
+        .collect();
+    assert_eq!(
+        changes,
+        ["UID STORE 5 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 5"]
+    );
+    let store = &w.inner.lock().unwrap().1;
+    let at = |id: &str| location(&store.db, "icloud", id).unwrap();
+    assert_eq!(at("five"), Some(("Deleted Messages".into(), 3, 50)));
+    assert_eq!(at("six"), Some(("INBOX".into(), 1, 6)));
+}
+
+#[test]
+fn a_server_without_uidplus_takes_no_moves() {
+    let (mut old, _) = scripted(|_| "* CAPABILITY IMAP4rev1\r\nTAG OK done\r\n");
+    assert!(needs_uidplus(&mut old).is_err());
+    let (mut new, _) = scripted(|_| "* CAPABILITY IMAP4rev1 UIDPLUS\r\nTAG OK done\r\n");
+    needs_uidplus(&mut new).unwrap();
+}

@@ -11,10 +11,10 @@
 //! first Message-ID it refers to; its folder and flags become the labels the
 //! search operators already know (INBOX, SENT, DRAFT, UNREAD, STARRED).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
@@ -465,7 +465,7 @@ impl Server {
             .with_context(|| format!("connecting to {host}:993"))?;
         let session = client
             .login(user, pass)
-            .map_err(|(e, _)| anyhow::anyhow!("{host}: sign-in as {user} refused: {e}"))?;
+            .map_err(|(e, _)| anyhow!("{host}: sign-in as {user} refused: {e}"))?;
         Ok(Self { session })
     }
 
@@ -604,6 +604,55 @@ fn quoted(folder: &str) -> String {
     format!("\"{}\"", folder.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// The messages of one folder a change is about, by the UIDs the index has for them.
+struct Placed {
+    validity: u32,
+    uids: BTreeMap<u32, String>,
+}
+
+impl Placed {
+    fn set(&self) -> String {
+        let uids: Vec<String> = self.uids.keys().map(u32::to_string).collect();
+        uids.join(",")
+    }
+}
+
+/// Where the index has these messages, by folder. Unknown ids are left out.
+fn placed(
+    db: &rusqlite::Connection,
+    account: &str,
+    ids: &[String],
+) -> Result<BTreeMap<String, Placed>> {
+    let mut out: BTreeMap<String, Placed> = BTreeMap::new();
+    for id in ids {
+        if let Some((folder, validity, uid)) = location(db, account, id)? {
+            let uids = BTreeMap::new();
+            let at = out
+                .entry(folder.clone())
+                .or_insert(Placed { validity, uids });
+            if at.validity != validity {
+                return Err(renumbered(&folder));
+            }
+            at.uids.insert(uid, id.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn renumbered(folder: &str) -> anyhow::Error {
+    anyhow!(
+        "the server renumbered folder {folder}; nothing changed in it, run `solomail sync` first"
+    )
+}
+
+/// Under another UIDVALIDITY the UIDs the index holds name other letters.
+fn still_numbered(folder: &str, validity: u32, now: &imap::types::Mailbox) -> Result<()> {
+    if now.uid_validity.unwrap_or(0) != validity {
+        return Err(renumbered(folder));
+    }
+    Ok(())
+}
+
 /// The write side for an IMAP box, behind the same trait as Gmail's: archive is a
 /// move to the Archive folder, trash a move to the trash folder (the server's own
 /// 30 days apply), undo a move back to INBOX. A move is UID COPY, \Deleted and UID
@@ -615,11 +664,21 @@ pub struct Writer {
     trash: String,
 }
 
+/// Without UIDPLUS a server neither says which letters a COPY took nor expunges by UID, so a
+/// move could not tell a letter moved from one that was gone.
+fn needs_uidplus(server: &mut Server) -> Result<()> {
+    if !server.session.capabilities()?.has_str("UIDPLUS") {
+        bail!("the IMAP server has no UIDPLUS: solomail cannot move mail there safely");
+    }
+    Ok(())
+}
+
 impl Writer {
     pub fn connect(acct: &crate::Account) -> Result<Self> {
         let host = acct.imap.as_deref().context("not an IMAP account")?;
         let user = acct.email.clone().unwrap_or_default();
         let mut server = Server::connect(host, &user, &acct.name, None)?;
+        needs_uidplus(&mut server)?;
         let folders = server.folders()?;
         let find = |special: &str, names: &[&str]| -> Option<String> {
             folders
@@ -645,62 +704,49 @@ impl Writer {
         })
     }
 
-    /// Move these messages to `dest`, wherever each is now. Unknown ids are skipped;
-    /// returns the ids moved.
+    /// Move these messages to `dest`, wherever each is now. Returns the ids moved: unknown ids
+    /// and those no longer in their folder are left out, and stay as they are in the index.
     fn move_to(&self, ids: &[String], dest: &str) -> Result<Vec<String>> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (server, store) = &mut *guard;
-        let mut by_folder: HashMap<String, Vec<(u32, String)>> = HashMap::new();
-        for id in ids {
-            if let Some((folder, _, uid)) = location(&store.db, &self.account, id)?
-                && folder != dest
-            {
-                by_folder.entry(folder).or_default().push((uid, id.clone()));
+        let mut by_folder = placed(&store.db, &self.account, ids)?;
+        by_folder.remove(dest);
+        let s = &mut server.session;
+        // All folders before the first change: a stop half-way would leave some mail moved.
+        if by_folder.len() > 1 {
+            for (folder, at) in &by_folder {
+                still_numbered(folder, at.validity, &s.examine(folder)?)?;
             }
         }
         let mut moved = Vec::new();
-        for (folder, items) in by_folder {
-            let s = &mut server.session;
-            s.select(&folder)?;
-            let set: Vec<String> = items.iter().map(|(u, _)| u.to_string()).collect();
+        for (folder, at) in by_folder {
+            still_numbered(&folder, at.validity, &s.select(&folder)?)?;
+            let (data, _) = s.run(format!("UID COPY {} {}", at.set(), quoted(dest)))?;
+            // A UID that is gone is not an error to COPY; COPYUID names those that were there.
+            let Some((validity, pairs)) = copyuid(&String::from_utf8_lossy(&data)) else {
+                continue;
+            };
+            let set: Vec<String> = pairs.iter().map(|(from, _)| from.to_string()).collect();
             let set = set.join(",");
-            let (data, _) = s.run(format!("UID COPY {set} {}", quoted(dest)))?;
-            let pairs = copyuid(&String::from_utf8_lossy(&data));
             s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)")?;
             s.uid_expunge(&set)?;
-            let by_uid: HashMap<u32, &String> = items.iter().map(|(u, id)| (*u, id)).collect();
-            match pairs {
-                Some((validity, pairs)) => {
-                    for (from, to) in pairs {
-                        if let Some(id) = by_uid.get(&from) {
-                            locate(&store.db, &self.account, id, dest, validity, to)?;
-                        }
-                    }
-                    // The folder's label follows at once, as the next sync would set it.
-                    let label = |name: &str| {
-                        folder_labels(&Folder {
-                            name: name.into(),
-                            special: None,
-                        })
-                    };
-                    let (old, new) = (label(&folder), label(dest));
-                    for (_, id) in &items {
-                        let remove: Vec<&str> = old.iter().map(String::as_str).collect();
-                        let add: Vec<&str> = new.iter().map(String::as_str).collect();
-                        crate::act::relabel_local(&store.db, &self.account, id, &add, &remove)?;
-                    }
-                }
-                // No COPYUID: the next sync finds them under new ids.
-                None => {
-                    for (_, id) in &items {
-                        store.db.execute(
-                            "DELETE FROM imap_uids WHERE account = ? AND id = ?",
-                            params![self.account, id],
-                        )?;
-                    }
+            // The folder's label follows at once, as the next sync would set it.
+            let label = |name: &str| {
+                folder_labels(&Folder {
+                    name: name.into(),
+                    special: None,
+                })
+            };
+            let (old, new) = (label(&folder), label(dest));
+            let remove: Vec<&str> = old.iter().map(String::as_str).collect();
+            let add: Vec<&str> = new.iter().map(String::as_str).collect();
+            for (from, to) in pairs {
+                if let Some(id) = at.uids.get(&from) {
+                    locate(&store.db, &self.account, id, dest, validity, to)?;
+                    crate::act::relabel_local(&store.db, &self.account, id, &add, &remove)?;
+                    moved.push(id.clone());
                 }
             }
-            moved.extend(items.into_iter().map(|(_, id)| id));
         }
         Ok(moved)
     }
@@ -708,17 +754,11 @@ impl Writer {
     fn flag(&self, ids: &[String], op: &str) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (server, store) = &mut *guard;
-        let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
-        for id in ids {
-            if let Some((folder, _, uid)) = location(&store.db, &self.account, id)? {
-                by_folder.entry(folder).or_default().push(uid.to_string());
-            }
-        }
-        for (folder, uids) in by_folder {
-            server.session.select(&folder)?;
+        for (folder, at) in placed(&store.db, &self.account, ids)? {
+            still_numbered(&folder, at.validity, &server.session.select(&folder)?)?;
             server
                 .session
-                .uid_store(uids.join(","), format!("{op}FLAGS.SILENT (\\Seen)"))?;
+                .uid_store(at.set(), format!("{op}FLAGS.SILENT (\\Seen)"))?;
         }
         Ok(())
     }
@@ -755,13 +795,13 @@ impl crate::act::GmailWrite for Writer {
     fn headers(&self, id: &str, names: &[&str]) -> Result<Vec<(String, String)>> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (server, store) = &mut *guard;
-        let Some((folder, _, uid)) = location(&store.db, &self.account, id)? else {
+        let Some((folder, validity, uid)) = location(&store.db, &self.account, id)? else {
             bail!(
                 "{}: {id} is not where the index last saw it; sync first",
                 self.account
             );
         };
-        server.session.examine(&folder)?;
+        still_numbered(&folder, validity, &server.session.examine(&folder)?)?;
         let f = server
             .session
             .uid_fetch(uid.to_string(), "BODY.PEEK[HEADER]")?;
