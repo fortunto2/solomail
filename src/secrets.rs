@@ -231,10 +231,15 @@ pub fn reveal_minutes() -> i64 {
 
 /// `redact` for mail received at `date_ms`, read at `now_ms`, with `reveal` minutes allowed.
 pub fn mask(text: &str, date_ms: i64, now_ms: i64, reveal: i64) -> Cow<'_, str> {
-    if reveal > 0 && now_ms - date_ms < reveal * 60_000 {
-        redact_except(text, SHORT_LIVED)
+    redact_except(text, kept(now_ms - date_ms, reveal))
+}
+
+/// The rules left alone in mail of this age (ms), with `reveal` minutes allowed.
+fn kept(age_ms: i64, reveal: i64) -> &'static [&'static str] {
+    if reveal > 0 && age_ms < reveal * 60_000 {
+        SHORT_LIVED
     } else {
-        redact(text)
+        &[]
     }
 }
 
@@ -248,6 +253,60 @@ pub fn masked(text: &str, date_ms: i64) -> String {
         reveal_once(),
     )
     .into_owned()
+}
+
+/// What a letter holds that may not be shown, less the rules in `keep`.
+pub(crate) struct Known {
+    keep: &'static [&'static str],
+    found: Vec<(&'static str, String)>,
+}
+
+impl Known {
+    pub(crate) fn of(subject: &str, body: &str, keep: &'static [&'static str]) -> Self {
+        // on one line too, as a snippet has it: a code often stands on a line of its own
+        let words = subject.split_whitespace().chain(body.split_whitespace());
+        let mut found = secrets_in(&words.collect::<Vec<_>>().join(" "), keep);
+        found.extend(secrets_in(body, keep));
+        Self { keep, found }
+    }
+
+    /// Mask a field of the letter beside its body: too short to be judged alone (`482915` is a
+    /// code because the body says so), and cut short it can end inside a secret. A secret without
+    /// a digit goes by its own words only: after `password:` a form has `Login`, or any word.
+    pub(crate) fn hide_in(&self, field: &str) -> String {
+        let mut known = self.found.clone();
+        known.retain(|(_, v)| DIGIT.is_match(v));
+        let mut all = known.clone();
+        all.extend(secrets_in(field, self.keep));
+        let mut text = hide(field, all);
+        for (rule, v) in &known {
+            let ends = |i: &usize| v.is_char_boundary(*i) && text.ends_with(&v[..*i]);
+            if let Some(i) = (4..v.len()).rev().find(ends) {
+                text.truncate(text.len() - i);
+                text.push_str(&format!("[redacted:{rule}]"));
+            }
+        }
+        text
+    }
+}
+
+/// Mask what a search hit or a thread shows of a letter beside its body, as its age allows now.
+/// True when the letter holds a secret.
+pub(crate) fn mask_letter(
+    o: &mut serde_json::Map<String, serde_json::Value>,
+    body: &str,
+    date_ms: i64,
+) -> bool {
+    let age = chrono::Utc::now().timestamp_millis() - date_ms;
+    let subject = o.get("subject").and_then(|s| s.as_str()).unwrap_or("");
+    let known = Known::of(subject, body, kept(age, reveal_once()));
+    for k in ["subject", "snippet"] {
+        if let Some(text) = o.get(k).and_then(|v| v.as_str()) {
+            let text = known.hide_in(text);
+            o.insert(k.into(), text.into());
+        }
+    }
+    !known.found.is_empty()
 }
 
 /// `reveal_minutes`, read once per process.
@@ -277,20 +336,27 @@ pub fn owner_only(db: &std::path::Path) {
 
 /// `redact`, leaving the rules in `keep` alone.
 pub fn redact_except<'a>(text: &'a str, keep: &[&str]) -> Cow<'a, str> {
-    let mut hits: Vec<(&'static str, String)> = find(text)
-        .into_iter()
-        .filter(|(r, _)| !keep.contains(r))
-        .collect();
+    let hits = secrets_in(text, keep);
     if hits.is_empty() {
         return Cow::Borrowed(text);
     }
+    Cow::Owned(hide(text, hits))
+}
+
+fn secrets_in(text: &str, keep: &[&str]) -> Vec<(&'static str, String)> {
+    let mut hits = find(text);
+    hits.retain(|(rule, _)| !keep.contains(rule));
+    hits
+}
+
+fn hide(text: &str, mut hits: Vec<(&'static str, String)>) -> String {
     // Longest first, so a key inside a longer match is not half-replaced.
     hits.sort_by_key(|h| std::cmp::Reverse(h.1.len()));
     let mut out = text.to_string();
     for (rule, v) in hits {
         out = out.replace(&v, &format!("[redacted:{rule}]"));
     }
-    Cow::Owned(out)
+    out
 }
 
 #[cfg(test)]

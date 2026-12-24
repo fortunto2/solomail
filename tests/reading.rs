@@ -138,6 +138,104 @@ fn a_search_snippet_never_carries_a_login_link_or_a_code() {
     );
 }
 
+/// What shows no secret when read alone: only the rest of the letter says that it is one.
+#[test]
+fn a_letter_known_to_hold_a_secret_shows_no_piece_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let with = |id: &str, subject: &str, body: &str, snippet: &str| Message {
+        snippet: snippet.into(),
+        ..letter(id, &format!("{id}@bank.example"), subject, body)
+    };
+    let link = "https://app.example/login/Zx81Kq0pLmN2vB7cQ4w5";
+    index(
+        dir.path(),
+        &[
+            with("bare", "Hello", "Your code is 482915. The heron.", "482915"),
+            with(
+                "line",
+                "Hello",
+                "Your code is:\n\n482915\n\nThe ibis.",
+                "482915 The ibis",
+            ),
+            with(
+                "title",
+                "Your login code",
+                "482915 or call the egret.",
+                "482915 or call",
+            ),
+            with(
+                "subject",
+                "482915",
+                "Your code is 482915. The crane.",
+                "Your",
+            ),
+            with(
+                "cut",
+                "Hello",
+                "Your code is 482915. The stork.",
+                "Dear Ann, 4829",
+            ),
+            with(
+                "link",
+                "Hello",
+                &format!("Open {link} The finch."),
+                &link[..45],
+            ),
+        ],
+    );
+    for (id, word) in [
+        ("bare", "heron"),
+        ("line", "ibis"),
+        ("title", "egret"),
+        ("subject", "crane"),
+        ("cut", "stork"),
+        ("link", "finch"),
+    ] {
+        // by an operator alone, and by a word, whose fragment would show the text around it
+        for q in [format!("from:{id}@bank.example"), word.to_string()] {
+            let v = solomail(dir.path(), &["search", &q], &[]);
+            assert_eq!(v[0]["id"], id, "{q}: {v}");
+            let v = v.to_string();
+            assert!(!v.contains("4829") && !v.contains("Kq0p"), "{q}: {v}");
+            assert!(v.contains("[redacted:login-"), "{q}: {v}");
+        }
+    }
+    let v = solomail(dir.path(), &["thread", "subject"], &[]).to_string();
+    assert!(!v.contains("482915"), "{v}");
+    // a secret that does not expire never enters the index, so it has to go before that
+    let m = with(
+        "lasting",
+        "Hello",
+        "Password: qwer1234. The swan.",
+        "qwer1234",
+    );
+    index(dir.path(), &[m]);
+    let v = solomail(dir.path(), &["search", "from:lasting@bank.example"], &[]);
+    assert_eq!(v[0]["snippet"], "[redacted:password]");
+    // a word after "password:" is masked there, and is no secret elsewhere
+    let m = with("form", "Login page", "Password: Login. The teal.", "Login");
+    index(dir.path(), &[m]);
+    let v = solomail(dir.path(), &["search", "from:form@bank.example"], &[]);
+    assert_eq!(
+        (&v[0]["subject"], &v[0]["snippet"]),
+        (&"Login page".into(), &"Login".into())
+    );
+    // the owner may allow a fresh code; the old letter stays masked
+    let mut now = with(
+        "fresh",
+        "Hello",
+        "Your code is 482915. The heron.",
+        "482915",
+    );
+    now.date_ms = chrono::Utc::now().timestamp_millis();
+    index(dir.path(), &[now]);
+    let accounts = "[accounts.work]\ngws = \"/x\"\n[secrets]\nreveal_codes_minutes = 10\n";
+    std::fs::write(dir.path().join("accounts.toml"), accounts).unwrap();
+    let snippet = |q: &str| solomail(dir.path(), &["search", q], &[])[0]["snippet"].clone();
+    assert_eq!(snippet("from:fresh@bank.example"), "482915");
+    assert_eq!(snippet("from:bare@bank.example"), "[redacted:login-code]");
+}
+
 /// The body holds a bracket of its own (the mark of cut quoted mail): that is no highlight.
 #[test]
 fn a_snippet_highlights_matches_and_never_shows_the_mark_of_a_cut_quote() {
