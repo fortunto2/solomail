@@ -537,3 +537,28 @@ fn the_one_click_post_stays_with_the_host_the_letter_named() {
     assert!(answer.join().unwrap());
     assert!(!followed.join().unwrap(), "the redirect was followed");
 }
+
+#[test]
+fn a_person_nobody_answered_is_no_candidate_for_unsubscribing() {
+    let d = Desk::new();
+    newsletters(&d);
+    for i in 0..6 {
+        let id = format!("rs/lena{i}");
+        d.add(
+            &id,
+            "Lena <lena@home.example>",
+            "The boiler",
+            &["INBOX", "UNREAD"],
+            i,
+        );
+    }
+    let found = solomail::act::unsubscribe_candidates(&d.store().db, 90, 25).unwrap();
+    let mut who: Vec<&str> = found.iter().map(|c| c["email"].as_str().unwrap()).collect();
+    who.sort();
+    let news = [
+        "noreply@a.example",
+        "noreply@b.example",
+        "noreply@c.example",
+    ];
+    assert_eq!(who, news);
+}

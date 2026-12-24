@@ -608,7 +608,7 @@ fn restore(
 
 /// Senders worth unsubscribing from: bulk senders you never wrote to, ranked by
 /// how much of their mail stays unread. Production alerts (`inbox::is_alert` on the sender or
-/// any of its subjects) are never candidates. Needs the graph current (for `own`, `edges`).
+/// any of its subjects) and people (`inbox::Senders`) are never candidates. Needs the graph current (for `own`, `edges`).
 pub fn unsubscribe_candidates(db: &Connection, days: i64, n: usize) -> Result<Vec<Value>> {
     unsubscribe_candidates_in(db, None, days, n)
 }
@@ -621,6 +621,7 @@ pub fn unsubscribe_candidates_in(
     n: usize,
 ) -> Result<Vec<Value>> {
     let since = chrono::Utc::now().timestamp_millis() - days * 86_400_000;
+    let senders = crate::inbox::Senders::load(db)?;
     let mut st = db.prepare(
         "SELECT a.email, max(a.name), count(*) AS total,
                 sum(m.labels LIKE '% UNREAD %') AS unread,
@@ -636,7 +637,7 @@ pub fn unsubscribe_candidates_in(
          HAVING total >= 4
          ORDER BY unread * 1.0 / total DESC, total DESC",
     )?;
-    let out: Vec<Value> = st
+    let rows = st
         .query_map(params![since, account], |r| {
             let email: String = r.get(0)?;
             let subjects: String = r.get::<_, Option<String>>(7)?.unwrap_or_default();
@@ -659,9 +660,17 @@ pub fn unsubscribe_candidates_in(
                 "accounts": r.get::<_, String>(6)?,
             })))
         })?
-        .filter_map(|r| r.transpose())
-        .take(n)
-        .collect::<rusqlite::Result<_>>()?;
+        .filter_map(|r| r.transpose());
+    let mut out = Vec::new();
+    for row in rows {
+        if out.len() == n {
+            break;
+        }
+        let row = row?;
+        if senders.of(row["email"].as_str().unwrap_or(""))? != crate::inbox::Sender::Person {
+            out.push(row);
+        }
+    }
     Ok(out)
 }
 
