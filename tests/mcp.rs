@@ -52,9 +52,12 @@ fn annotation_gaps_sees_a_missing_or_partial_annotation() {
 #[test]
 fn mcp_lists_both_tools_and_answers_on_an_empty_index() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("accounts.toml"), "[accounts]\n").unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_solomail"))
         .arg("mcp")
         .env("SOLOMAIL_DB", dir.path().join("mail.db"))
+        .env("SOLOMAIL_ACCOUNTS", dir.path().join("accounts.toml"))
+        .env("SOLOMAIL_ATTACHMENTS", dir.path().join("cache"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -114,6 +117,15 @@ fn mcp_lists_both_tools_and_answers_on_an_empty_index() {
         json!({"name": "mail_search", "arguments": {}}),
     );
     assert_eq!(none["result"]["isError"], true);
+    // no tool writes where the caller says: a folder named in a call is refused, not ignored
+    let agents = dir.path().join("LaunchAgents");
+    let out = rpc(
+        "tools/call",
+        json!({"name": "mail_attachment",
+               "arguments": {"message_id": "m1", "index": 1, "out": agents}}),
+    );
+    assert!(out.to_string().contains("unknown field `out`"), "{out}");
+    assert!(!agents.exists() && !dir.path().join("cache").exists());
     drop(stdin);
     let _ = child.wait();
 }

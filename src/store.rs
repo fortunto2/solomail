@@ -807,14 +807,12 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
             row["rules"] = json!(mine.iter().map(|r| &r.why).collect::<Vec<_>>());
         }
         if card["you"] != true && labels.iter().any(|l| l == "INBOX") {
-            let bulk = (card["from_them"].as_i64() >= Some(5) && card["you_wrote"] == 0)
-                || card["model_kind"] == "robot";
             let replied: Option<i64> = sent.query_row([&account, &thread], |r| r.get(0))?;
             let action: Option<String> = verdict
                 .query_row([&account, &id], |r| r.get(0))
                 .optional()?;
             let base = crate::inbox::waits(
-                crate::inbox::machine(&email, &labels, bulk),
+                crate::inbox::machine(&email, &labels, who.bulk.contains(&email)),
                 cfg.ignored(&email),
                 action.as_deref(),
                 replied,

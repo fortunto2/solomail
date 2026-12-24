@@ -4,7 +4,7 @@
 //! - `kind` of a sender, per account: `colleague` (a person on the account's own domain, not a
 //!   free-mail one, not a robot or role address), `known` (someone the owner has written to),
 //!   `bulk` (robot or role addresses, monitoring, a decision-model robot, or 5+ messages the
-//!   owner never answered), else `stranger`.
+//!   owner never answered, unless their headers show a person: inbox::Senders), else `stranger`.
 //! - `addressed` of a message: `to` (an owner address in To), `cc`, or `list` (neither: a
 //!   mailing list, an alias or Bcc).
 //! - `tier`: 1 colleague to, 2 colleague cc/list, 3 known to, 4 the rest, 5 machine mail
@@ -45,12 +45,15 @@ const FREE_MAIL: &[&str] = &[
 ];
 
 pub struct Who {
-    own: HashSet<String>,
+    pub own: HashSet<String>,
     /// account -> its own domain, when that is not free mail
     domains: HashMap<String, String>,
-    contacts: HashSet<String>,
+    /// those the owner has written to
+    pub contacts: HashSet<String>,
     robots: HashSet<String>,
-    bulk: HashSet<String>,
+    pub bulk: HashSet<String>,
+    /// the part of `bulk` counted by volume alone, their headers not read yet
+    pub unread: HashSet<String>,
 }
 
 pub struct Rank {
@@ -137,8 +140,31 @@ pub fn person_via(email: &str, name: &str) -> Option<(&'static str, String)> {
     (n.chars().any(char::is_alphabetic) && !bot && !n.contains('@')).then_some((service, n))
 }
 
-fn domain(email: &str) -> &str {
+/// Under Gmail's promotions, social or forums tab.
+pub(crate) fn promotional(labels: &[String]) -> bool {
+    labels.iter().any(|l| {
+        matches!(
+            l.as_str(),
+            "CATEGORY_PROMOTIONS" | "CATEGORY_SOCIAL" | "CATEGORY_FORUMS"
+        )
+    })
+}
+
+pub(crate) fn domain(email: &str) -> &str {
     email.rsplit_once('@').map_or("", |(_, d)| d)
+}
+
+/// account -> its own domain, for accounts not on free mail: the people there are colleagues.
+pub(crate) fn own_domains(db: &Connection) -> Result<HashMap<String, String>> {
+    let mut st = db.prepare("SELECT account, lower(ifnull(email, '')) FROM accounts")?;
+    Ok(st
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .filter_map(|r| r.ok())
+        .filter_map(|(a, e)| {
+            let d = domain(&e).to_string();
+            (!d.is_empty() && !FREE_MAIL.contains(&d.as_str())).then_some((a, d))
+        })
+        .collect())
 }
 
 fn set(db: &Connection, sql: &str) -> Result<HashSet<String>> {
@@ -150,24 +176,17 @@ fn set(db: &Connection, sql: &str) -> Result<HashSet<String>> {
 
 impl Who {
     pub fn load(db: &Connection) -> Result<Self> {
-        let mut st = db.prepare("SELECT account, lower(ifnull(email, '')) FROM accounts")?;
-        let domains = st
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            .filter_map(|r| r.ok())
-            .filter_map(|(a, e)| {
-                let d = domain(&e).to_string();
-                (!d.is_empty() && !FREE_MAIL.contains(&d.as_str())).then_some((a, d))
-            })
-            .collect();
+        let (bulk, unread) = crate::inbox::bulk_senders(db)?;
         Ok(Who {
             own: set(db, "SELECT email FROM own")?,
-            domains,
+            domains: own_domains(db)?,
             contacts: set(
                 db,
                 "SELECT e.dst FROM edges e JOIN own o ON o.email = e.src",
             )?,
             robots: set(db, "SELECT email FROM kinds WHERE kind = 'robot'")?,
-            bulk: crate::inbox::bulk_senders(db)?,
+            bulk,
+            unread,
         })
     }
 
@@ -212,15 +231,12 @@ impl Who {
     pub fn rank(&self, m: &Msg) -> Rank {
         let kind = self.kind(m.account, m.email);
         let addressed = self.addressed(&m.to, &m.cc);
-        let has = |l: &str| m.labels.iter().any(|x| x == l);
         let person = matches!(kind, "colleague" | "known");
         let machine = kind == "bulk"
             || m.list
             || crate::inbox::is_alert(m.email, m.subject)
-            || ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"]
-                .iter()
-                .any(|c| has(c))
-            || (has("CATEGORY_UPDATES") && !person);
+            || promotional(m.labels)
+            || (m.labels.iter().any(|l| l == "CATEGORY_UPDATES") && !person);
         let tier = match (machine, kind, addressed) {
             (true, ..) => 5,
             (_, "colleague", "to") => 1,
@@ -318,6 +334,7 @@ mod tests {
             contacts: s(&["client@partner.example"]),
             robots: HashSet::new(),
             bulk: s(&["boss@corp.example", "digest@news.example"]),
+            unread: HashSet::new(),
         }
     }
 
