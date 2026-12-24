@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::act::{self, Action, GmailWrite, Pick};
+use crate::act::{self, Action, Applied, GmailWrite, Journal, Pick};
 use crate::args::Args;
 use crate::cli::{graph_store, pretty, s, who};
 use crate::google::Google;
@@ -17,6 +17,22 @@ fn writer(account: &str) -> Result<Box<dyn GmailWrite>> {
         return Ok(Box::new(crate::imap::Writer::connect(&acct)?));
     }
     Ok(Box::new(Google::connect_write(&acct)?))
+}
+
+/// What a command changes mail with: the journal it writes, and a mailbox to write to. The
+/// tests give their own.
+pub struct Hands<'a> {
+    pub journal: Journal,
+    pub writer: &'a dyn Fn(&str) -> Result<Box<dyn GmailWrite>>,
+}
+
+impl Hands<'_> {
+    pub fn real() -> Self {
+        Self {
+            journal: Journal::here(),
+            writer: &writer,
+        }
+    }
 }
 
 fn show_picks(picks: &[Pick], n: usize) {
@@ -58,7 +74,7 @@ fn approve_unsubscribe(senders: &[String]) -> Result<bool> {
 }
 
 /// Run `action` on `picks`, or say what it would do.
-fn act_on(store: &mut Store, picks: &[Pick], action: Action, yes: bool) -> Result<()> {
+fn act_on(h: &Hands, store: &mut Store, picks: &[Pick], action: Action, yes: bool) -> Result<()> {
     if picks.is_empty() {
         println!("Nothing to {}.", action.name());
         return Ok(());
@@ -74,12 +90,23 @@ fn act_on(store: &mut Store, picks: &[Pick], action: Action, yes: bool) -> Resul
         println!("Not approved in the window: nothing changed.");
         return Ok(());
     }
-    let n = act::apply(store, picks, action, &writer)?;
-    println!(
-        "{}: {n} message(s). `solomail undo --yes` reverses it.",
-        action.name()
-    );
-    Ok(())
+    let done = act::apply(&h.journal, store, picks, action, h.writer);
+    say_done(action, &done);
+    done.whole().map(drop)
+}
+
+fn say_done(action: Action, done: &Applied) {
+    let undo = match done.changed {
+        0 => "",
+        _ => " `solomail undo --yes` reverses it.",
+    };
+    println!("{}: {} message(s).{undo}", action.name(), done.changed);
+    if !done.missing.is_empty() {
+        println!(
+            "  no longer in the mailbox, left out: {}",
+            done.missing.join(" ")
+        );
+    }
 }
 
 pub fn inbox(a: &Args) -> Result<()> {
@@ -172,6 +199,7 @@ fn judge_recent(store: &Store, days: i64) -> Result<()> {
 }
 
 pub fn apply(a: &Args) -> Result<()> {
+    let h = Hands::real();
     let group = a
         .arg(0, "a group from the inbox plan (or `all`)")?
         .to_string();
@@ -215,7 +243,7 @@ pub fn apply(a: &Args) -> Result<()> {
                 println!("  unsubscribe not approved in the window: skipped");
             }
             for sender in &senders {
-                unsubscribe_one(&store, sender, yes)?;
+                unsubscribe_one(&h, &store, sender, yes)?;
             }
         }
         let action = if g["action"] == "trash" {
@@ -223,7 +251,7 @@ pub fn apply(a: &Args) -> Result<()> {
         } else {
             Action::Archive
         };
-        act_on(&mut store, &picks, action, a.on("yes"))?;
+        act_on(&h, &mut store, &picks, action, a.on("yes"))?;
     }
     Ok(())
 }
@@ -236,6 +264,7 @@ pub fn keep_report_path() -> std::path::PathBuf {
 /// `solomail keep [-n MAX] [--yes]`: hold every inbox to the owner's rule (inbox::keep_plan).
 /// Without --yes it shows what would go; with it, archives (logged, `undo` reverses it).
 pub fn keep(a: &Args) -> Result<()> {
+    let h = Hands::real();
     let max = a.num("limit", 10)?;
     let mut store = Store::open(&crate::db_path())?;
     let (kept, gone) = crate::inbox::keep_plan(&store.db, max)?;
@@ -306,7 +335,7 @@ pub fn keep(a: &Args) -> Result<()> {
         by.entry(p.account.clone()).or_default().push(p);
     }
     for (acc, list) in by {
-        if let Err(e) = act_on(&mut store, &list, Action::Archive, a.on("yes")) {
+        if let Err(e) = act_on(&h, &mut store, &list, Action::Archive, a.on("yes")) {
             eprintln!("{acc}: {e:#}");
         }
     }
@@ -322,34 +351,75 @@ pub fn by_query(a: &Args, action: Action) -> Result<()> {
     let hits = crate::search_at(&crate::db_path(), &q, a.val("account"), n)?;
     let picks: Vec<Pick> = hits.iter().map(Pick::from_hit).collect();
     let mut store = Store::open(&crate::db_path())?;
-    act_on(&mut store, &picks, action, a.on("yes"))
+    act_on(&Hands::real(), &mut store, &picks, action, a.on("yes"))
 }
 
 pub fn undo(a: &Args) -> Result<()> {
-    let Some(last) = act::last_action()? else {
+    undo_with(a, &Hands::real())
+}
+
+/// Reverse the newest run not undone yet, in every account it changed.
+pub fn undo_with(a: &Args, h: &Hands) -> Result<()> {
+    let run = h.journal.last_run()?;
+    if run.is_empty() {
         println!("Nothing to undo.");
         return Ok(());
+    }
+    let what = |c: &act::Change| {
+        let (action, n) = (c.action.name(), c.ids.len());
+        format!("{action} of {n} message(s) in {} at {}", c.account, c.at)
     };
-    let ids = last["ids"].as_array().map_or(0, Vec::len);
-    let what = format!(
-        "{} of {ids} message(s) in {} at {}",
-        s(&last, "action"),
-        s(&last, "account"),
-        s(&last, "at")
-    );
     if !a.on("yes") {
-        println!("Would undo: {what}\nRun again with --yes to do it.");
+        println!("Would undo:");
+        for c in &run {
+            println!("  {}", what(c));
+            say_unrecorded(c);
+        }
+        println!("Run again with --yes to do it.");
         return Ok(());
     }
     let mut store = Store::open(&crate::db_path())?;
-    let api = writer(s(&last, "account"))?;
-    let n = act::undo(&mut store, &last, api.as_ref())?;
-    println!("Undone: {what} ({n} restored).");
+    let mut left = Vec::new();
+    for u in act::undo(&h.journal, &mut store, &run, h.writer) {
+        println!("Undone: {} ({} restored).", what(&u.change), u.back.len());
+        if !u.missing.is_empty() {
+            println!("  no longer in the mailbox: {}", u.missing.join(" "));
+        }
+        say_unrecorded(&u.change);
+        let account = &u.change.account;
+        if let Some(e) = &u.failed {
+            let not: Vec<&str> = (u.change.ids.iter().map(String::as_str))
+                .filter(|id| !u.back.iter().chain(&u.missing).any(|x| x == id))
+                .collect();
+            println!("  still to undo: {}", not.join(" "));
+            left.push(format!("{account}: {e:#}"));
+        } else if !u.missing.is_empty() {
+            left.push(format!("{account}: {} not restored", u.missing.len()));
+        } else if u.change.ids.is_empty() {
+            left.push(format!(
+                "{account}: the run was cut off, nothing to restore"
+            ));
+        }
+    }
+    if !left.is_empty() {
+        bail!("not everything was undone: {}", left.join("; "));
+    }
     Ok(())
 }
 
+/// Letters a cut-off run meant to change. Undo leaves them alone: most were never reached.
+fn say_unrecorded(c: &act::Change) {
+    if !c.unrecorded.is_empty() {
+        let ids: Vec<&str> = c.unrecorded.iter().map(String::as_str).collect();
+        println!(
+            "  the run was cut off: no record that these changed, look before trusting them: {}",
+            ids.join(" ")
+        );
+    }
+}
+
 /// Read a sender's List-Unsubscribe and use its one-click URL (with `yes`).
-fn unsubscribe_one(store: &Store, sender: &str, yes: bool) -> Result<()> {
+fn unsubscribe_one(h: &Hands, store: &Store, sender: &str, yes: bool) -> Result<()> {
     let Some((account, id)) = act::latest_from(&store.db, sender)? else {
         println!("  {sender}: no message from them in the index");
         return Ok(());
@@ -364,7 +434,7 @@ fn unsubscribe_one(store: &Store, sender: &str, yes: bool) -> Result<()> {
     match (&u.one_click, yes) {
         (Some(url), true) => {
             let status = act::one_click(url)?;
-            act::log_unsubscribe(sender, url, status)?;
+            act::log_unsubscribe(&h.journal, sender, url, status)?;
             println!("  {sender}: one-click unsubscribe sent (HTTP {status})");
         }
         (Some(url), false) => println!(
@@ -381,6 +451,7 @@ fn unsubscribe_one(store: &Store, sender: &str, yes: bool) -> Result<()> {
 }
 
 pub fn unsubscribe(a: &Args) -> Result<()> {
+    let h = Hands::real();
     let store = graph_store()?;
     if let Some(sender) = a.pos.first() {
         let (email, _) = crate::graph::resolve(&store.db, sender)
@@ -390,7 +461,7 @@ pub fn unsubscribe(a: &Args) -> Result<()> {
             println!("Not approved in the window: nothing sent.");
             return Ok(());
         }
-        unsubscribe_one(&store, &email, yes)?;
+        unsubscribe_one(&h, &store, &email, yes)?;
         if !a.on("yes") {
             println!("Run again with --yes to unsubscribe.");
         }

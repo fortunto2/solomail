@@ -446,7 +446,7 @@ fn only_letters_the_server_copied_are_expunged_and_counted() {
 
 /// `apply(Archive)` of `five` and `six` through `w`: its result, and the labels left in the index.
 fn archive_both(dir: &tempfile::TempDir, w: Writer) -> (Result<usize>, Vec<String>) {
-    use crate::act::{Action, GmailWrite, Pick, apply};
+    use crate::act::{Action, GmailWrite, Journal, Pick, apply};
     let mut store = Store::open(&dir.path().join("m.db")).unwrap();
     let mut picks = Vec::new();
     for id in ["five", "six"] {
@@ -460,7 +460,8 @@ fn archive_both(dir: &tempfile::TempDir, w: Writer) -> (Result<usize>, Vec<Strin
     let api = |_: &str| -> Result<Box<dyn GmailWrite>> {
         Ok(Box::new(w.lock().unwrap().take().unwrap()))
     };
-    let n = apply(&mut store, &picks, Action::Archive, &api);
+    let log = Journal::at(dir.path().join("actions.jsonl"));
+    let n = apply(&log, &mut store, &picks, Action::Archive, &api).whole();
     let labels = indexed(&store, "icloud").unwrap();
     let of = |id: &str| labels[id].trim().to_string();
     (n, vec![of("five"), of("six")])

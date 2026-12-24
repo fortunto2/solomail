@@ -2,11 +2,12 @@
 //!
 //! Every one of them shows what it would do and stops; `--yes` does it. Trash is
 //! Gmail's trash (30 days to take it back), never a permanent delete. Every change
-//! is appended to `actions.jsonl` next to the index, and `undo` reverses the last
-//! one. The local index is updated at once, so the next search already agrees.
+//! is written to `actions.jsonl` next to the index (`Journal`), and `undo` reverses the
+//! last run in every account it changed. The local index is updated at once, so the
+//! next search already agrees.
 //! Unsubscribing uses the RFC 8058 one-click POST only. A `mailto:` link is printed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 
@@ -70,17 +71,178 @@ pub fn log_path() -> PathBuf {
     crate::db_path().with_file_name("actions.jsonl")
 }
 
-pub(crate) fn log(entry: &Value) -> Result<()> {
-    let path = log_path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+/// The log of every change, one JSON object a line. A command opens one, and everything it
+/// changes, in however many accounts, carries its run id and is undone together.
+///
+/// A run writes what it is about to change (`intended`) before the first call, then the `ids`
+/// that did change as they do, so a run that was cut off is still undone. `missing` are the
+/// letters the mailbox no longer has. An `undo` line names what it `undoes` and the ids it
+/// brought back. Entries from before run ids stand alone, one an account.
+pub struct Journal {
+    path: PathBuf,
+    run: String,
+}
+
+/// What one run did with one action in one account, as far as it is not undone.
+#[derive(Debug, Clone)]
+pub struct Change {
+    pub at: String,
+    pub action: Action,
+    pub account: String,
+    /// Changed, and not restored since.
+    pub ids: Vec<String>,
+    /// Meant to change, and nothing says whether they did: the run was cut off.
+    pub unrecorded: BTreeSet<String>,
+    /// The run id, or the time of an entry without one.
+    key: String,
+    line: usize,
+    /// Some letter was changed, or an undo has dealt with this change.
+    settled: bool,
+}
+
+impl Change {
+    fn open(&self) -> bool {
+        !self.ids.is_empty() || !self.settled && !self.unrecorded.is_empty()
     }
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    writeln!(f, "{entry}")?;
-    Ok(())
+}
+
+fn strings(v: &Value) -> impl Iterator<Item = String> + '_ {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+}
+
+impl Journal {
+    pub fn here() -> Self {
+        Self::at(log_path())
+    }
+
+    pub fn at(path: PathBuf) -> Self {
+        let run = crate::google::random_state();
+        Self { path, run }
+    }
+
+    /// Append one entry. The line goes out in one write, so that two processes never mix
+    /// theirs and a kill leaves a whole line or none.
+    pub fn log(&self, entry: &Value) -> Result<()> {
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("opening {}", self.path.display()))?;
+        f.write_all(format!("{entry}\n").as_bytes())
+            .with_context(|| format!("writing {}", self.path.display()))
+    }
+
+    /// One line of this run about `action` in `account`.
+    fn change(&self, action: Action, account: &str, what: Value) -> Result<()> {
+        let mut entry = json!({"at": chrono::Utc::now().to_rfc3339(), "run": self.run,
+            "action": action.name(), "account": account});
+        for (k, v) in what.as_object().into_iter().flatten() {
+            entry[k] = v.clone();
+        }
+        self.log(&entry)
+    }
+
+    /// Every entry with its line number, and the numbers of the lines that are damaged.
+    fn entries(&self) -> Result<(Vec<(usize, Value)>, Vec<usize>)> {
+        let text = match std::fs::read(&self.path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
+        };
+        let (mut entries, mut damaged) = (Vec::new(), Vec::new());
+        for (n, line) in (1..).zip(text.lines()) {
+            match serde_json::from_str::<Value>(line) {
+                Ok(e) if e.is_object() => entries.push((n, e)),
+                _ if line.trim().is_empty() => {}
+                _ => damaged.push(n),
+            }
+        }
+        Ok((entries, damaged))
+    }
+
+    /// The newest run with something left to undo, one change per account and action; empty
+    /// when there is none. A damaged line newer than that run is an error: it may be the
+    /// change the owner means.
+    pub fn last_run(&self) -> Result<Vec<Change>> {
+        let (entries, damaged) = self.entries()?;
+        let mut run = changes(&entries);
+        run.retain(Change::open);
+        if let Some(key) = run.last().map(|c| c.key.clone()) {
+            run.retain(|c| c.key == key);
+        }
+        let since = run.first().map_or(0, |c| c.line);
+        for n in damaged {
+            let at = format!("line {n} of {}", self.path.display());
+            if n > since {
+                bail!(
+                    "{at} is damaged and newer than the last change that can be read: \
+                     look at that line and delete it, then undo again"
+                );
+            }
+            crate::approve::note(&format!("Warning: {at} is damaged, skipped"));
+        }
+        Ok(run)
+    }
+}
+
+/// The archives and trashes of the log in order, less what was undone.
+fn changes(entries: &[(usize, Value)]) -> Vec<Change> {
+    let mut out: Vec<Change> = Vec::new();
+    let mut known: HashMap<(String, String, &str), usize> = HashMap::new();
+    for (line, e) in entries {
+        let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
+        if e["action"] == "undo" {
+            // without a list of the missing, an undo from before run ids: it closed the entry
+            let whole = e["missing"].is_null();
+            let back: HashSet<String> = strings(&e["ids"]).chain(strings(&e["missing"])).collect();
+            for c in out.iter_mut().filter(|c| e["undoes"] == *c.key) {
+                if whole || e["account"] == *c.account && e["of"] == c.action.name() {
+                    c.ids.retain(|id| !whole && !back.contains(id));
+                    c.settled = true;
+                }
+            }
+            continue;
+        }
+        let action = match e["action"].as_str() {
+            Some("archive") => Action::Archive,
+            Some("trash") => Action::Trash,
+            _ => continue,
+        };
+        let (at, account) = (s("at"), s("account"));
+        let key = e["run"].as_str().map_or(at.clone(), String::from);
+        let i = *known
+            .entry((key.clone(), account.clone(), action.name()))
+            .or_insert(out.len());
+        if i == out.len() {
+            out.push(Change {
+                at,
+                action,
+                account,
+                ids: Vec::new(),
+                unrecorded: BTreeSet::new(),
+                key,
+                line: *line,
+                settled: false,
+            });
+        }
+        let c = &mut out[i];
+        c.unrecorded.extend(strings(&e["intended"]));
+        for id in strings(&e["missing"]) {
+            c.unrecorded.remove(&id);
+        }
+        for id in strings(&e["ids"]) {
+            c.unrecorded.remove(&id);
+            c.ids.push(id);
+            c.settled = true;
+        }
+    }
+    out
 }
 
 fn raw_labels(db: &Connection, account: &str, id: &str) -> Result<Option<Vec<String>>> {
@@ -122,105 +284,180 @@ fn by_account(picks: &[Pick]) -> BTreeMap<String, Vec<String>> {
     m
 }
 
-/// Apply `action` to `picks` through `api(account)`. Returns how many changed.
+/// What `apply` came to.
+#[derive(Debug, Default)]
+pub struct Applied {
+    pub changed: usize,
+    /// Letters the mailbox no longer has.
+    pub missing: Vec<String>,
+    /// Accounts it stopped in, and why.
+    pub failed: Vec<(String, anyhow::Error)>,
+}
+
+impl Applied {
+    /// How many letters changed, or an error when an account failed.
+    pub fn whole(&self) -> Result<usize> {
+        if self.failed.is_empty() {
+            return Ok(self.changed);
+        }
+        let why: Vec<String> = self
+            .failed
+            .iter()
+            .map(|(account, e)| format!("{account}: {e:#}"))
+            .collect();
+        bail!("{}", why.join("; "))
+    }
+}
+
+/// Apply `action` to `picks` through `api(account)`, writing each change to the journal as it
+/// happens.
 pub fn apply(
+    journal: &Journal,
     store: &mut Store,
     picks: &[Pick],
     action: Action,
     api: &dyn Fn(&str) -> Result<Box<dyn GmailWrite>>,
-) -> Result<usize> {
-    let mut done = 0;
+) -> Applied {
+    let mut out = Applied::default();
     for (account, ids) in by_account(picks) {
-        let g = api(&account)?;
-        let changed: Vec<String> = match action {
-            Action::Archive => {
-                g.modify(&ids, &[], &["INBOX"])?;
-                for id in &ids {
-                    relabel_local(&store.db, &account, id, &[], &["INBOX"])?;
-                }
-                ids
-            }
-            Action::Trash => {
-                let mut ok = Vec::new();
-                for id in &ids {
-                    if g.trash(id)? {
-                        store::delete(&store.db, &account, id)?;
-                        ok.push(id.clone());
-                    }
-                }
-                ok
-            }
-        };
-        done += changed.len();
-        log(
-            &json!({"at": chrono::Utc::now().to_rfc3339(), "action": action.name(),
-                    "account": account, "ids": changed}),
-        )?;
+        if let Err(e) = apply_to(journal, store, &account, &ids, action, api, &mut out) {
+            out.failed.push((account, e));
+            break;
+        }
     }
-    Ok(done)
+    out
 }
 
-/// The last change not yet undone, as written to the log.
-pub fn last_action() -> Result<Option<Value>> {
-    let Ok(text) = std::fs::read_to_string(log_path()) else {
-        return Ok(None);
-    };
-    let entries: Vec<Value> = text
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
-    let undone: Vec<&str> = entries
-        .iter()
-        .filter_map(|e| e["undoes"].as_str())
-        .collect();
-    Ok(entries
-        .iter()
-        .rev()
-        .find(|e| {
-            e["undoes"].is_null()
-                && ["archive", "trash"].contains(&e["action"].as_str().unwrap_or(""))
-                && !undone.contains(&e["at"].as_str().unwrap_or(""))
-        })
-        .cloned())
+fn apply_to(
+    journal: &Journal,
+    store: &mut Store,
+    account: &str,
+    ids: &[String],
+    action: Action,
+    api: &dyn Fn(&str) -> Result<Box<dyn GmailWrite>>,
+    out: &mut Applied,
+) -> Result<()> {
+    let g = api(account)?;
+    journal
+        .change(action, account, json!({"intended": ids}))
+        .context("nothing changed")?;
+    match action {
+        Action::Archive => {
+            g.modify(ids, &[], &["INBOX"])?;
+            out.changed += ids.len();
+            journal.change(action, account, json!({"ids": ids}))?;
+            for id in ids {
+                relabel_local(&store.db, account, id, &[], &["INBOX"])?;
+            }
+        }
+        Action::Trash => {
+            for id in ids {
+                if g.trash(id)? {
+                    out.changed += 1;
+                    journal
+                        .change(action, account, json!({"ids": [id]}))
+                        .with_context(|| format!("{id} is in the trash and not in the log"))?;
+                    store::delete(&store.db, account, id)?;
+                } else {
+                    out.missing.push(id.clone());
+                    journal.change(action, account, json!({"ids": [], "missing": [id]}))?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
-/// Reverse a logged change: back into the inbox, or out of the trash (and
-/// queued, so the next sync puts it back in the index).
-pub fn undo(store: &mut Store, entry: &Value, api: &dyn GmailWrite) -> Result<usize> {
-    let account = entry["account"]
-        .as_str()
-        .context("log entry without account")?;
-    let ids: Vec<String> = entry["ids"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(String::from))
-        .collect();
-    let n = match entry["action"].as_str() {
-        Some("archive") => {
-            api.modify(&ids, &["INBOX"], &[])?;
-            for id in &ids {
+/// What undoing one change came to.
+#[derive(Debug)]
+pub struct Undone {
+    pub change: Change,
+    pub back: Vec<String>,
+    /// Letters the mailbox no longer has: they are not tried again.
+    pub missing: Vec<String>,
+    /// Why the rest is still to be undone.
+    pub failed: Option<anyhow::Error>,
+}
+
+/// Reverse a run in every account it changed: back into the inbox, or out of the trash (and
+/// queued, so the next sync puts it back in the index). An account that fails does not stop
+/// the others, and what it did not restore stays to be undone. Letters nothing is recorded
+/// about are left alone.
+pub fn undo(
+    journal: &Journal,
+    store: &mut Store,
+    run: &[Change],
+    api: &dyn Fn(&str) -> Result<Box<dyn GmailWrite>>,
+) -> Vec<Undone> {
+    let mut out = Vec::new();
+    for change in run {
+        let mut u = Undone {
+            change: change.clone(),
+            back: Vec::new(),
+            missing: Vec::new(),
+            failed: None,
+        };
+        let restored = restore(store, api, &mut u);
+        let marked = if restored.is_ok() || !u.back.is_empty() || !u.missing.is_empty() {
+            journal.log(
+                &json!({"at": chrono::Utc::now().to_rfc3339(), "action": "undo",
+                "undoes": change.key, "of": change.action.name(), "account": change.account,
+                "ids": u.back, "missing": u.missing}),
+            )
+        } else {
+            Ok(())
+        };
+        u.failed = restored.and(marked).err();
+        out.push(u);
+    }
+    out
+}
+
+/// The errors in a row after which `restore` gives an account up.
+const GIVE_UP: usize = 3;
+
+fn restore(
+    store: &Store,
+    api: &dyn Fn(&str) -> Result<Box<dyn GmailWrite>>,
+    u: &mut Undone,
+) -> Result<()> {
+    let (account, ids) = (&u.change.account, &u.change.ids);
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let g = api(account)?;
+    let mut failed = Ok(());
+    match u.change.action {
+        Action::Archive => {
+            g.modify(ids, &["INBOX"], &[])?;
+            u.back = ids.clone();
+            for id in ids {
                 relabel_local(&store.db, account, id, &["INBOX"], &[])?;
             }
-            ids.len()
         }
-        Some("trash") => {
-            let mut n = 0;
-            for id in &ids {
-                if api.untrash(id)? {
-                    store::queue(&store.db, account, id, false)?;
-                    n += 1;
+        Action::Trash => {
+            let mut in_a_row = 0;
+            for id in ids {
+                match g.untrash(id) {
+                    Ok(true) => {
+                        u.back.push(id.clone());
+                        store::queue(&store.db, account, id, false)?;
+                    }
+                    Ok(false) => u.missing.push(id.clone()),
+                    Err(e) => {
+                        failed = Err(e.context(id.clone()));
+                        in_a_row += 1;
+                        if in_a_row == GIVE_UP {
+                            break;
+                        }
+                        continue;
+                    }
                 }
+                in_a_row = 0;
             }
-            n
         }
-        other => bail!("cannot undo {other:?}"),
-    };
-    log(
-        &json!({"at": chrono::Utc::now().to_rfc3339(), "action": "undo",
-                "undoes": entry["at"], "account": account, "ids": ids}),
-    )?;
-    Ok(n)
+    }
+    failed
 }
 
 // ---- Unsubscribe -------------------------------------------------------------------
@@ -332,9 +569,12 @@ pub fn one_click(url: &str) -> Result<u16> {
     Ok(resp.status().as_u16())
 }
 
-pub fn log_unsubscribe(sender: &str, url: &str, status: u16) -> Result<()> {
-    log(
+pub fn log_unsubscribe(journal: &Journal, sender: &str, url: &str, status: u16) -> Result<()> {
+    journal.log(
         &json!({"at": chrono::Utc::now().to_rfc3339(), "action": "unsubscribe",
                 "sender": sender, "url_host": url.split('/').nth(2).unwrap_or(""), "status": status}),
     )
 }
+
+#[cfg(test)]
+mod tests;
