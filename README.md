@@ -11,11 +11,13 @@ your domains is hard to forge.
 
 **Sending requires `--yes`.** Without it, `solomail send` saves a Gmail draft and inbox
 actions show a preview. Changes are logged. Trash keeps mail for 30 days, and
-`solomail undo` reverses the last archive or trash. The MCP tools only read.
+`solomail undo` reverses the last command that archived or trashed. The MCP tools only read.
 
 If `~/.solo/bin/approve` is installed, `send`, `trash` and `unsubscribe` with `--yes`
 open an approval window by default. An explicit `window` list under `[approve]` in
-`accounts.toml` replaces these defaults. Drafts never open the window.
+`accounts.toml` replaces these defaults (add `"archive"` to be asked for it too). Drafts never
+open the window. Never installed: `--yes` goes ahead with a warning. Named in the config or in
+`SOLOMAIL_APPROVE` and missing: an error. `SOLOMAIL_APPROVE=off` works without a window.
 
 ```
 $ solomail search "invoice from:stripe newer_than:60d" -n 1
@@ -120,9 +122,10 @@ reply lands in the thread of what it answers (the root of References).
 
 `archive`, `trash`, `undo`, `apply` and `unsubscribe` work on it as on Gmail, behind `--yes`:
 archive moves to the Archive folder, trash to the server's trash (iCloud keeps it 30 days),
-undo moves back to INBOX. A move is UID COPY, `\Deleted` and UID EXPUNGE of those UIDs only
-(iCloud has no MOVE), and the new UIDs from UIDPLUS keep each message's id, so the next sync
-fetches nothing again. Unsubscribe reads List-Unsubscribe over IMAP.
+undo moves each letter back to the folder it was in (to INBOX, saying so, when that folder is
+gone). A move is UID COPY, `\Deleted` and UID EXPUNGE of those UIDs only (iCloud has no MOVE), and
+the new UIDs from UIDPLUS keep each message's id, so the next sync fetches nothing again. A server
+without UIDPLUS is only read: moves are refused. Unsubscribe reads List-Unsubscribe over IMAP.
 
 ### A Mailroom inbox
 
@@ -138,11 +141,12 @@ mailroom = "https://mail.example.com"
 
 ```bash
 pbpaste | solomail login --account mailroom   # a full-access API key, checked with one read
-solomail sync --account mailroom              # newest first, stops at the first known email
+solomail sync --account mailroom              # one full pass, then only what is new
 ```
 
 Its mail is labelled INBOX, so search, people and the inbox view see it beside Gmail.
-`archive`, `trash` and `unsubscribe` refuse the account: nothing is ever written to Mailroom.
+Nothing is ever written to Mailroom: `archive`, `trash`, `apply`, `keep` and `unsubscribe` leave
+its mail out, and naming the account with `--account` is an error.
 
 ## Sending
 
@@ -165,8 +169,32 @@ optional `--cc`. For a reply, add `--reply-to-thread ID` and match the thread's 
 Solomail gets the reply headers from the last message in Gmail.
 
 The command prints the draft ID and a Gmail link. **Only after the human approves the
-text and From**, run the same command with `--yes` to send. This sends a fresh message
-from the file and leaves the review draft in Gmail. Edits made in Gmail stay in the draft.
+text and From**, send that draft:
+
+```bash
+solomail send --account work --draft DRAFT_ID --yes
+```
+
+It sends the draft as Gmail holds it, with the human's edits, and exactly the text the approval
+window showed: a draft changed while the window was open is not sent. Gmail then removes it from
+Drafts. The first command with `--yes` sends the file at once, without a draft.
+
+What `--yes` checks before anything leaves:
+
+- The account needs `email` in `accounts.toml`, and Gmail must be signed in as that address.
+- The same letter is not sent twice within 7 days, and not at all while an earlier attempt has no
+  known result: look in Gmail's Sent, then `--again`.
+- A reply goes to somebody who took part in the thread; `--handover` is for answering somebody else.
+
+| Exit code of `send` | |
+|---|---|
+| 1 | not sent |
+| 2 | `--from` is not an address this box may send as |
+| 3 | not known whether Gmail took it: look in Sent |
+| 4 | the owner declined in the window |
+| 5 | nobody answered the window, or it did not open |
+
+`archive`, `trash`, `apply`, `keep` and `unsubscribe` end with 4 and 5 for the same reasons.
 
 Drafts and delivery both require `gmail.modify`. Upgrade a read-only token with
 `solomail login --account work --write`, or use `--from-gws` if gws has that grant.
@@ -183,9 +211,9 @@ Inbox, last 3 day(s): 98 new, 8 that matter
 The rest:
   notifications   47  archive
     Meta for Business (10), OpenReview (3), Discord (3), ORCID (3)
-    → solomail apply notifications --yes
+    → solomail apply notifications --plan 9b8f203c97be --yes
   unsubscribe     39  unsubscribe the sender, archive
-    → solomail apply unsubscribe --yes
+    → solomail apply unsubscribe --plan 9b8f203c97be --yes
 Mail auth of your domains: ok
 ```
 
@@ -193,11 +221,16 @@ A message matters when it comes from someone you write to, sits in a thread you 
 carries a label you listed as important, or Gmail marks it important; promotions, social,
 forums and no-reply senders count against it. Production alerts (monitoring senders such as
 SNS, CloudWatch or UptimeRobot, `ALARM:` and `[FIRING]` subjects, failing webhooks) get their own
-group, archived once resolved and never offered for unsubscribing. Mail that matters is listed by
+group, archived once resolved and never offered for unsubscribing. One that no recovery has closed
+is an open alert: it is listed under "Alerts still firing" and stays in the inbox until its
+recovery arrives or you archive it. "Waiting for your reply" and "Important, older" list mail of
+any age that is in none of the groups. Mail that matters is listed by
 tier: a colleague (a person on the account's own, non-free-mail domain) with you in To, then a
 colleague via Cc or a list, then someone you wrote to with you in To, then the rest, machine mail
-last; every search hit carries the same `tier`, `sender.kind` and `sender.addressed`. The view saves its plan, and `apply` does
-exactly what was shown (a plan older than a day is refused).
+last; every search hit carries the same `tier`, `sender.kind` and `sender.addressed`. The view saves its plan under an id, and
+`apply GROUP --plan ID` does exactly what was shown (a plan older than a day is refused). Without
+`--plan` it does your own last view; after a view made for a script or an agent (`--json`, the
+MCP tool) it refuses, because you have not read that one.
 
 ```toml
 # accounts.toml: your labels (by name; a prefix matches its children)
@@ -213,9 +246,25 @@ gws's grant has it).
 solomail archive "in:inbox from:shop.example" --yes
 solomail trash "older_than:2y from:alerts.example" --yes
 solomail undo --yes
+solomail keep                             # hold each inbox to 10 messages that need you (-n)
 solomail unsubscribe                      # senders you never wrote to, most unread first
 solomail unsubscribe news@x.example --yes # RFC 8058 one-click; a mailto: link is only printed
 ```
+
+- `--account A` limits any of them to one box.
+- `archive` takes only mail that is in the inbox. `archive` and `trash` take at most 500 messages
+  (`-n`) and say when more matched.
+- Their query is read strictly. Search forgives an unknown operator or label; here a condition that
+  cannot be applied stops the command, so that a typo never takes more mail: a label, account or
+  thread that is not there, an operator solomail does not know, a quote left open, a name only
+  parts of which match, `me` in a box whose address is not known.
+- One account or sender that fails does not stop the others: the command names it and exits
+  non-zero.
+- `undo` reverses the last run in every account it changed and puts each letter back where it was. A
+  run that was cut off is undone as far as `actions.jsonl` recorded it, and the rest is named. A
+  change the mailbox refused is not a run to undo.
+- `unsubscribe --yes` takes a whole address and follows no redirect; only a 2xx answer counts. A
+  frequent sender who is a person is no candidate.
 
 ### A decision model, optional
 
@@ -264,15 +313,18 @@ solomail path bob@x.example                         # the chain of people from y
 solomail status
 ```
 
-Every command takes `--json`. Search operators: `from:` `to:` `cc:` `label:` (system id or
+Every command that reads mail takes `--json`. Search operators: `from:` `to:` `cc:` `label:` (system id or
 your label's name) `in:` `is:` `has:attachment` `after:` `before:` `newer_than:` `older_than:`
-`account:` `thread:`, each negated by a leading `-` (`-from:noreply`, `-newsletter`). Words are BM25 over English and Russian stems; every word is required
-first, any word if that finds nothing.
+`account:` `thread:`, each negated by a leading `-` (`-from:noreply`, `-newsletter`). `from:` and
+`to:` take a whole address, a domain with its subdomains (`x.com` is not `fedex.com`), the part
+before the @, whole words of a name, or `me`. Words are BM25 over English and Russian stems; every
+word is required first, any word if that finds nothing. A quoted phrase is searched as its words;
+only `archive` and `trash` hold it together.
 
 MCP (`solomail mcp`, stdio only): `mail_search` (query, account, thread_id,
 n_results), `mail_people` (filter, account, n_results), `mail_graph` (person, path_to) and
 `mail_inbox` (days) read the local index; `mail_attachment` (message_id, index, name, account,
-out, full) fetches a file, see below.
+full) fetches a file into the cache, see below.
 
 ## Attachments
 
@@ -285,8 +337,10 @@ solomail attachment 1a1f047acb5186fc --name invoice --out ./files --full
 Fetched through the Gmail API with the existing token (no `--write` needed). The original is
 saved untouched to the cache, `~/Library/Caches/solomail/attachments/<account>/<message_id>/`
 (`~/.cache/...` off macOS, `SOLOMAIL_ATTACHMENTS` to move it, `--out` to keep a file elsewhere), never over
-a different file. Next to it: an image gets a preview of at most 1200 px on the long side (PNG
-stays PNG, JPEG becomes q80 JPEG); a PDF gets its text (`pdftotext`, saved as `.txt`, about
+a different file. The cache is swept: a message's folder goes 14 days after it was last written,
+and in a folder you named only what solomail made (it leaves a `.solomail-cache` mark there). Next to
+the original: an image gets a preview of at most 1200 px on the long side (PNG
+stays PNG, JPEG becomes q80 JPEG); a PDF gets its text (`pdftotext`, saved as `<file>.pdf.txt`, about
 4000 characters returned) and, for pages with no text layer, a rendered page preview
 (`pdftoppm` or `mutool`; skipped if neither is installed). The MCP tool answers with the paths
 and one image block of the preview, never the raw bytes: a 1440x780 screenshot costs about
@@ -305,8 +359,21 @@ original image or the whole PDF text.
   drop what is gone, fetch what is new, refresh labels of the rest with a cheap
   `format=minimal` get.
 - **What is stored.** Headers, labels, addresses (the contact graph behind `people`), and the
-  plain-text body: HTML turned to text, quoted `>` lines dropped, capped at 64 KB, secrets
+  plain-text body: HTML turned to text, text the sender hid from the reader dropped, the quoted
+  original of a reply cut (`[>…]` marks the place; a forward keeps it), capped at 64 KB, secrets
   (API keys, tokens, passwords) redacted. Spam and trash are left out.
+- **What is shown.** Login codes and login links are masked wherever mail is listed or read, also
+  where only the rest of the letter says that a number is a code. `[secrets] reveal_codes_minutes`
+  in `accounts.toml` lets an agent read those of the last minutes. Nothing of a thread goes to a
+  model; `SOLOMAIL_GUARD_MODEL=on` has the decision model look for instructions to an agent in
+  letters from people you never wrote to.
+- **One sync at a time.** A second one skips an account the first still holds. An account held for
+  over an hour makes the run fail, unless it is a first import.
+- **Doubt stops a sync.** An answer that is no listing, a page that comes back or a run of failed
+  fetches is an error, and nothing is deleted from the index.
+- **After an upgrade.** Indexed mail is not read again, so a better reading of bodies applies to new
+  mail only. To have it for all: move `~/.solo/mail/mail.db` away and run `solomail sync` (a full
+  import; the decision model's verdicts are lost).
 - **Rate.** Fetches back off on 429, 5xx and 403 rate-limit answers; `rate` paces them so a
   small per-user quota keeps room for the other tools that share it.
 

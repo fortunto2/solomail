@@ -17,11 +17,19 @@ thread lives in unless that note says otherwise.
 
 **Sending** — List identities with `solomail identities --account A`. Draft first with
 `solomail send --account A --from EMAIL --to EMAIL --subject S --body-file F` (add
-`--reply-to-thread ID` for replies). Show the draft and From to the human. Add `--yes`
-only after they approve both the exact text and the From identity, re-running the identical command and an unchanged body file (`--yes` sends a fresh message, not the reviewed draft).
+`--reply-to-thread ID` for replies). Show the draft and From to the human. Only after they approve
+both the exact text and the From identity, send that draft:
+`solomail send --account A --draft DRAFT_ID --yes`. It goes as Gmail holds it, with their edits.
 
 When installed, the approval window opens by default for `send`, `trash` and
-`unsubscribe` with `--yes`. Drafts never ask. If the owner declines, stop.
+`unsubscribe` with `--yes`. Drafts never ask. Read the exit code:
+
+- 1: not sent. 2: `--from` is not an address of this box. The message says why.
+- 3: nobody knows whether Gmail took the letter. Do not send again: look in Gmail's Sent.
+- 4: the owner declined. Stop. 5: nobody answered the window. Ask the owner, do not repeat.
+
+`--again` (the same letter once more) and `--handover` (a reply to somebody outside the thread)
+override a refusal: use them only when the owner said so.
 
 ## Search
 
@@ -34,7 +42,10 @@ solomail status                                              # accounts, counts,
 ```
 
 - Words are stemmed (English and Russian); every word is required first, any word if that
-  finds nothing. Quote a phrase or an address with commas: `from:"Doe, Jane"`.
+  finds nothing. A quoted phrase is searched as its words. Quote a value with spaces or commas:
+  `from:"Doe, Jane"`.
+- `from:` and `to:` take a whole address, a domain with its subdomains, the part before the @,
+  whole words of a name, or `me`. Part of a word finds nobody.
 - Operators: `from:` `to:` `cc:` `label:` (system id or your label's name) `in:` `is:unread`
   `is:starred` `has:attachment` `after:YYYY-MM-DD` `before:` `newer_than:7d` `older_than:1y`
   `account:<name>` `thread:<id>`. An unknown operator is searched as a word. A leading `-`
@@ -59,9 +70,9 @@ saved `path` only if the preview is not enough; `--full` (`full: true`) returns 
 
 ```bash
 solomail --json                     # MCP: mail_inbox. What matters (last 3 days), then groups
-solomail apply notifications        # what it would do; add --yes to do it
+solomail apply notifications --plan ID   # `plan` of that JSON; add --yes to do it
 solomail archive "in:inbox from:shop.example"   # likewise, --yes to do it
-solomail undo                       # the last archive or trash; --yes to do it
+solomail undo                       # the last run that archived or trashed; --yes to do it
 solomail keep                       # hold each inbox to 10 conversations that need you (-n N);
                                     # --yes archives the rest and saves keep-last.json, whose
                                     # important_archived lists important mail past the cap
@@ -69,8 +80,16 @@ solomail unsubscribe [sender]       # candidates, or one sender's one-click unsu
 solomail --judge                    # first ask the decision model (sends mail text to it)
 ```
 
-Show the user the list and get a yes before any `--yes`. Trash is reversible for 30 days; a
-`mailto:` unsubscribe is printed, never sent. A 403 "insufficient" means the token is read-only:
+Show the user the list and get a yes before any `--yes`. `apply` without `--plan` is refused after
+your view: the plan has to be the one the user saw. `open_alerts` are alarms with no recovery yet;
+`awaiting_reply` and `important_older` are in no group, so report them too.
+
+`archive` and `trash` read their query strictly: an unknown label or operator, or a name that only
+partly matches, is an error, not a wider search. Fix the query; do not drop the condition. `more`
+in the JSON means the limit (`-n`, 500) left mail out.
+
+A non-zero exit after `--yes` names what was not done; the rest was. Codes 4 and 5 are as for `send`.
+Trash is reversible for 30 days; a `mailto:` unsubscribe is printed, never sent. A 403 "insufficient" means the token is read-only:
 the user runs `solomail login --account A --write`.
 
 ### Tuning what matters: `rules.toml`
@@ -129,7 +148,10 @@ box takes hours; it resumes where it stopped.
 ## Gotchas
 
 - Spam and trash are not indexed.
-- Quoted reply lines (`> ...`) are not indexed, so a phrase is found in the message that said it.
+- The quoted original of a reply is not indexed, so a phrase is found in the message that said it;
+  `[>…]` marks where it was cut. A forward keeps its text.
 - Bodies are capped at 64 KB; secrets (API keys, tokens, passwords) are redacted before indexing.
+- Login codes and links show as `[redacted:login-code]` and the like. Do not look for a way around it:
+  ask the owner.
 - A Gmail project with a small per-user quota makes the first import slow; `rate = 2.5` in the
   account's table leaves room for other tools that share it.

@@ -34,6 +34,11 @@ pub const USAGE: &str =
   solomail send --account A --from EMAIL --to EMAIL[,..] [--cc EMAIL[,..]]
       --subject S --body-file F [--name NAME] [--reply-to-thread ID] [--yes]
                                           create a Gmail draft, or send with --yes
+  solomail send --account A --draft ID --yes
+                                          send that draft as Gmail holds it; --yes needs the
+                                          account's email in the config. --again: an identical
+                                          letter once more; --handover: a reply to somebody
+                                          who is not in the thread
   solomail auth [DOMAIN..] [--contacts N] SPF, DMARC and DKIM key sizes of your domains
       [--selectors a,b] [--headers FILE]  also try these DKIM selectors / the s= a raw mail signed with
                                           (or of your N top correspondents' domains)
@@ -63,14 +68,15 @@ pub const USAGE: &str =
   solomail status                         accounts, tokens, counts, cursors
   solomail rules                          inbox weights and rules in force (rules.toml), checked
   solomail mcp                            MCP server on stdio (read-only): mail_search,
-                                          mail_people, mail_graph, mail_inbox
+                                          mail_people, mail_graph, mail_inbox, mail_attachment
 
-Every command takes --json. Without --yes, send saves a draft and inbox actions
+Every command that reads mail takes --json. Without --yes, send saves a draft and inbox actions
 print a preview. Every change is logged (~/.solo/mail/actions.jsonl).
 By default, send, trash and unsubscribe with --yes open an approval window when
 ~/.solo/bin/approve is installed (Touch ID or password). SOLOMAIL_APPROVE=off or
 [approve] window = [] disables it. Add \"archive\" to the defaults to ask for it too.
-Exit codes: 4 the owner declined in the window, 5 nobody answered it or it did not open.
+Exit codes: 4 the owner declined in the window, 5 nobody answered it or it did not open;
+send also: 1 not sent, 2 a wrong --from, 3 not known whether Gmail took it (look in Sent).
 
 Accounts: ~/.solo/mail/accounts.toml (SOLOMAIL_ACCOUNTS), one table per box:
   [accounts.work]
