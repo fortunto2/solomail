@@ -79,3 +79,31 @@ fn a_period_that_is_not_one_is_an_error() {
     }
     assert_eq!(ix.find("older_than:0d newer_than:100y"), ["m1"]);
 }
+
+#[test]
+fn names_and_labels_match_in_any_case_of_any_script() {
+    let ix = Index::new(&[
+        (
+            "m1",
+            "Иван Петров <ip@x.com>",
+            "me@x.com",
+            "One",
+            &["INBOX", "Label_1"],
+        ),
+        ("m2", "ann@y.org", "Фёдор <f@x.com>", "Two", &["INBOX"]),
+    ]);
+    let labels = [("Label_1".to_string(), "Клиенты".to_string())];
+    ix.store().put_labels("rs", &labels).unwrap();
+    for q in [
+        "from:Иван",
+        "from:иван",
+        "from:ИВАН",
+        "label:Клиенты",
+        "label:КЛИЕНТЫ",
+    ] {
+        assert_eq!(ix.find(q), ["m1"], "{q}");
+    }
+    assert_eq!(ix.find("to:ФЕДОР"), ["m2"], "ё and е are one letter");
+    assert_eq!(ix.find("-from:Иван"), ["m2"]);
+    assert_eq!(ix.find("-label:Клиенты"), ["m2"]);
+}

@@ -15,6 +15,12 @@ pub fn fold(text: &str) -> String {
     text.replace('ё', "е").replace('Ё', "Е")
 }
 
+/// Lowercase in every script, ё as е: how two names are compared. SQLite's own
+/// `lower()` and LIKE fold ASCII only.
+pub fn folded(text: &str) -> String {
+    fold(&text.to_lowercase())
+}
+
 /// Any of the words: an FTS5 OR-query. BM25 ranks more and rarer matches higher.
 pub fn match_expression(query: &str) -> String {
     unique_terms(query).join(" OR ")
@@ -26,7 +32,7 @@ pub fn all_terms(text: &str) -> String {
 }
 
 fn unique_terms(text: &str) -> Vec<String> {
-    let folded = fold(&text.to_lowercase());
+    let folded = folded(text);
     let mut terms: Vec<String> = Vec::new();
     for m in WORD.find_iter(&folded) {
         let t = term(m.as_str());

@@ -11,13 +11,36 @@ use rusqlite::{Connection, types::Value as Sql};
 use serde_json::Value;
 
 use super::store::search_rows;
-use crate::text::{all_terms, match_expression};
+use crate::text::{all_terms, folded, match_expression};
+
+/// What one `?` of the filters binds. Names are compared here and not in SQL, which
+/// folds the case of ASCII letters only: those are looked up when the query runs.
+#[derive(Debug)]
+enum Arg {
+    Value(Sql),
+    /// The messages with this person in one of the roles, as a JSON list of rowids.
+    People(&'static [&'static str], String),
+    /// The user labels with this name, as a JSON list of rowids.
+    Labels(String),
+}
+
+impl From<String> for Arg {
+    fn from(s: String) -> Self {
+        Self::Value(s.into())
+    }
+}
+
+impl From<i64> for Arg {
+    fn from(n: i64) -> Self {
+        Self::Value(n.into())
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct Query {
     pub words: Vec<String>,
     filters: String,
-    args: Vec<Sql>,
+    args: Vec<Arg>,
     /// The token being parsed had a leading `-`.
     neg: bool,
 }
@@ -90,18 +113,9 @@ impl Query {
                 out.word(t);
                 continue;
             };
-            let like = format!("%{}%", v.to_lowercase());
             match op.to_lowercase().as_str() {
-                "from" => out.filter(
-                    " AND EXISTS (SELECT 1 FROM addrs a WHERE a.msg = m.rowid AND a.role = 'from' \
-                     AND (lower(a.email) LIKE ? OR lower(a.name) LIKE ?))",
-                    [like.clone().into(), like.into()],
-                ),
-                "to" | "cc" => out.filter(
-                    " AND EXISTS (SELECT 1 FROM addrs a WHERE a.msg = m.rowid AND a.role IN ('to', 'cc') \
-                     AND (lower(a.email) LIKE ? OR lower(a.name) LIKE ?))",
-                    [like.clone().into(), like.into()],
-                ),
+                "from" => out.people(&["from"], v),
+                "to" | "cc" => out.people(&["to", "cc"], v),
                 "label" | "in" | "is" => out.label(v),
                 "has" if v.eq_ignore_ascii_case("attachment") => {
                     out.filter(" AND m.attachments != ''", []);
@@ -120,7 +134,7 @@ impl Query {
     }
 
     /// One condition, `sql` starting with " AND "; negated when the token was.
-    fn filter<const N: usize>(&mut self, sql: &str, args: [Sql; N]) {
+    fn filter<const N: usize>(&mut self, sql: &str, args: [Arg; N]) {
         let cond = sql.strip_prefix(" AND ").unwrap_or(sql);
         let not = if self.neg { "NOT " } else { "" };
         self.filters.push_str(&format!(" AND {not}({cond})"));
@@ -143,6 +157,14 @@ impl Query {
         }
     }
 
+    /// `from:jane`, `to:acme.com`: part of an address or of a name, any case.
+    fn people(&mut self, roles: &'static [&'static str], who: &str) {
+        self.filter(
+            " AND m.rowid IN (SELECT value FROM json_each(?))",
+            [Arg::People(roles, folded(who))],
+        );
+    }
+
     /// `label:Clients`, `in:inbox`, `is:unread`: a system label by id, a user label
     /// by name or id, any case. `in:anywhere` is no filter.
     fn label(&mut self, v: &str) {
@@ -160,22 +182,60 @@ impl Query {
         }
         self.filter(
             " AND (m.labels LIKE ? OR EXISTS (SELECT 1 FROM labels l WHERE l.account = m.account \
-             AND lower(l.name) = ? AND m.labels LIKE '% ' || l.id || ' %'))",
-            [format!("% {up} %").into(), v.to_lowercase().into()],
+             AND l.rowid IN (SELECT value FROM json_each(?)) AND m.labels LIKE '% ' || l.id || ' %'))",
+            [format!("% {up} %").into(), Arg::Labels(folded(v))],
         );
     }
 
     pub fn run(&self, db: &Connection, n: usize) -> Result<Vec<Value>> {
+        let args: Vec<Sql> = self
+            .args
+            .iter()
+            .map(|a| match a {
+                Arg::Value(v) => Ok(v.clone()),
+                Arg::People(roles, who) => messages_with(db, roles, who),
+                Arg::Labels(name) => labels_named(db, name),
+            })
+            .collect::<Result<_>>()?;
         let text = self.words.join(" ");
         let strict = all_terms(&text);
         if strict.is_empty() {
-            return search_rows(db, None, &self.filters, &self.args, n);
+            return search_rows(db, None, &self.filters, &args, n);
         }
-        let hits = search_rows(db, Some(&strict), &self.filters, &self.args, n)?;
+        let hits = search_rows(db, Some(&strict), &self.filters, &args, n)?;
         let loose = match_expression(&text);
         if !hits.is_empty() || loose == strict {
             return Ok(hits);
         }
-        search_rows(db, Some(&loose), &self.filters, &self.args, n)
+        search_rows(db, Some(&loose), &self.filters, &args, n)
     }
+}
+
+/// The messages that have `who` (folded) in one of the roles.
+fn messages_with(db: &Connection, roles: &[&str], who: &str) -> Result<Sql> {
+    let mut found = Vec::new();
+    for role in roles {
+        let mut st = db.prepare("SELECT msg, email, ifnull(name, '') FROM addrs WHERE role = ?")?;
+        let mut rows = st.query([role])?;
+        while let Some(r) = rows.next()? {
+            let (email, name) = (r.get_ref(1)?.as_str()?, r.get_ref(2)?.as_str()?);
+            if folded(email).contains(who) || folded(name).contains(who) {
+                found.push(r.get::<_, i64>(0)?);
+            }
+        }
+    }
+    Ok(serde_json::to_string(&found)?.into())
+}
+
+/// The user labels called `name` (folded), in any account.
+fn labels_named(db: &Connection, name: &str) -> Result<Sql> {
+    let mut st = db.prepare("SELECT rowid, name FROM labels")?;
+    let mut rows = st.query([])?;
+    let mut found = Vec::new();
+    while let Some(r) = rows.next()? {
+        if folded(r.get_ref(1)?.as_str()?) == name {
+            found.push(r.get::<_, i64>(0)?);
+        }
+    }
+    Ok(serde_json::to_string(&found)?.into())
 }
