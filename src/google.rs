@@ -295,6 +295,36 @@ pub struct Google {
     /// The scope access tokens are narrowed to: SCOPE, or MODIFY once Google
     /// answered invalid_scope for SCOPE.
     scope: Mutex<&'static str>,
+    /// Where the API is: `API`, or a test's server.
+    api: String,
+}
+
+/// On the error of a submission Gmail may have taken: it left here, and no answer to trust
+/// came back. An error without this mark means Gmail did not take it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MaybeSubmitted;
+
+impl std::fmt::Display for MaybeSubmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gmail may have taken the submission")
+    }
+}
+
+/// Whether a request failed before a connection existed, so nothing of it left.
+fn never_left(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::{
+        AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkUnreachable,
+    };
+    match e {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
+        ureq::Error::Io(e) => matches!(
+            e.kind(),
+            ConnectionRefused | HostUnreachable | NetworkUnreachable | AddrNotAvailable
+        ),
+        _ => false,
+    }
 }
 
 impl Google {
@@ -309,6 +339,7 @@ impl Google {
             query: None,
             access: Mutex::new(None),
             scope: Mutex::new(SCOPE),
+            api: API.into(),
         }
     }
 
@@ -421,10 +452,17 @@ impl Google {
         // A timeout or 5xx can follow a successful submission. Replaying it
         // could deliver the same mail twice or create a second draft.
         let replayable = !matches!(path, "messages/send" | "drafts");
+        let unsure = |e: anyhow::Error| {
+            if replayable {
+                e
+            } else {
+                e.context(MaybeSubmitted)
+            }
+        };
         let mut force = false;
         for attempt in 0..6u32 {
             let token = self.token(force)?;
-            let url = format!("{API}/{path}");
+            let url = format!("{}/{path}", self.api);
             let sent = match body {
                 None => {
                     let mut req = self
@@ -440,6 +478,10 @@ impl Google {
                     let req = self
                         .agent
                         .post(&url)
+                        .config()
+                        // Below the whole limit, so a connection never made reads as one.
+                        .timeout_connect(Some(Duration::from_secs(30)))
+                        .build()
                         .header("Authorization", format!("Bearer {token}"));
                     if b.is_null() {
                         req.send_empty()
@@ -455,7 +497,8 @@ impl Google {
                     std::thread::sleep(Duration::from_millis(500 << attempt));
                     continue;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) if never_left(&e) => return Err(e.into()),
+                Err(e) => return Err(unsure(e.into())),
             };
             let status = resp.status().as_u16();
             match status {
@@ -464,11 +507,12 @@ impl Google {
                         .body_mut()
                         .with_config()
                         .limit(64 * 1024 * 1024)
-                        .read_to_string()?;
+                        .read_to_string()
+                        .map_err(|e| unsure(e.into()))?;
                     return Ok(Some(if text.trim().is_empty() {
                         Value::Null
                     } else {
-                        serde_json::from_str(&text)?
+                        serde_json::from_str(&text).map_err(|e| unsure(e.into()))?
                     }));
                 }
                 404 => return Ok(None),
@@ -490,7 +534,13 @@ impl Google {
                 continue;
             }
             let short: String = text.chars().take(300).collect();
-            bail!("Gmail API {path}: HTTP {status}: {short}");
+            let e = anyhow::anyhow!("Gmail API {path}: HTTP {status}: {short}");
+            // A 4xx is Gmail's no. After anything else the submission may have gone through.
+            return Err(if (400..500).contains(&status) {
+                e
+            } else {
+                unsure(e)
+            });
         }
         bail!("Gmail API {path}: gave up after retries")
     }
@@ -535,10 +585,20 @@ impl Google {
         crate::attach::decode_b64(v["data"].as_str().unwrap_or(""))
     }
 
+    /// Send `message` or save it as a draft; the answer has an id. See `MaybeSubmitted`.
     pub(crate) fn submit(&self, message: Value, send: bool) -> Result<Value> {
         let (path, body) = submission(message, send);
-        self.post_json(path, &body)?
-            .with_context(|| format!("Gmail API {path}: 404"))
+        self.accepted(path, &body)
+    }
+
+    fn accepted(&self, path: &str, body: &Value) -> Result<Value> {
+        let answer = self
+            .post_json(path, body)?
+            .with_context(|| format!("Gmail API {path}: 404"))?;
+        if answer["id"].as_str().is_none_or(str::is_empty) {
+            return Err(anyhow::anyhow!("Gmail returned no id").context(MaybeSubmitted));
+        }
+        Ok(answer)
     }
 }
 
@@ -629,9 +689,138 @@ impl crate::act::GmailWrite for Google {
     }
 }
 
+/// Gmail on a local port, for tests: each request goes to a closure that answers with a
+/// status and a body, or None to hang up without an answer.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+
+    use super::{Google, MODIFY};
+
+    pub(crate) type Answer = Option<(u16, Value)>;
+    pub(crate) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// An API client for a server that answers with `on("POST messages/send", body)`, and the
+    /// requests it got. A 404 for "POST token" stands for a token as usual.
+    pub(crate) fn gmail(
+        on: impl Fn(&str, &Value) -> Answer + Send + Sync + 'static,
+    ) -> (Google, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Seen::default();
+        let (log, on) = (seen.clone(), Arc::new(on));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (log, on) = (log.clone(), on.clone());
+                std::thread::spawn(move || serve(stream, &log, &*on));
+            }
+        });
+        let client = super::Client {
+            id: "id".into(),
+            secret: "secret".into(),
+            auth_uri: String::new(),
+            token_uri: format!("{base}/token"),
+        };
+        let mut api = Google::new(&client, "refresh".into(), "work");
+        api.api = base;
+        *api.scope.lock().unwrap() = MODIFY;
+        (api, seen)
+    }
+
+    fn serve(mut stream: TcpStream, log: &Seen, on: &dyn Fn(&str, &Value) -> Answer) {
+        let mut read = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        read.read_line(&mut line).unwrap();
+        let mut words = line.split_whitespace();
+        let method = words.next().unwrap_or("").to_string();
+        let path = words.next().unwrap_or("").trim_start_matches('/');
+        let what = format!("{method} {}", path.split('?').next().unwrap_or(""));
+        let mut length = 0;
+        loop {
+            let mut h = String::new();
+            read.read_line(&mut h).unwrap();
+            let h = h.trim().to_ascii_lowercase();
+            if h.is_empty() {
+                break;
+            }
+            if let Some(n) = h.strip_prefix("content-length:") {
+                length = n.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        read.read_exact(&mut body).unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let mut answer = on(&what, &body);
+        if what == "POST token" && answer.as_ref().is_some_and(|a| a.0 == 404) {
+            answer = Some((
+                200,
+                json!({"access_token":"t","expires_in":3600,"scope":MODIFY}),
+            ));
+        } else {
+            log.lock().unwrap().push((what, body));
+        }
+        if let Some((status, body)) = answer {
+            let body = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_submission_gmail_may_have_taken_is_marked() {
+        let mark = |on: fn(&str, &Value) -> Option<(u16, Value)>, send: bool| {
+            let (api, _) = fake::gmail(on);
+            let e = api
+                .submit(serde_json::json!({"raw":"x"}), send)
+                .unwrap_err();
+            e.is::<MaybeSubmitted>()
+        };
+        for send in [true, false] {
+            // Gmail's no, or no request at all.
+            assert!(!mark(
+                |w, _| Some((if w == "POST token" { 404 } else { 429 }, Value::Null)),
+                send
+            ));
+            assert!(!mark(
+                |w, _| Some((if w == "POST token" { 400 } else { 200 }, Value::Null)),
+                send
+            ));
+            // It left, and no answer to trust came back.
+            assert!(mark(
+                |w, _| (w == "POST token").then_some((404, Value::Null)),
+                send
+            ));
+            assert!(mark(
+                |w, _| Some((if w == "POST token" { 404 } else { 503 }, Value::Null)),
+                send
+            ));
+            assert!(mark(
+                |w, _| Some((if w == "POST token" { 404 } else { 200 }, Value::Null)),
+                send
+            ));
+        }
+        let (mut api, _) = fake::gmail(|_, _| Some((404, Value::Null)));
+        api.token(false).unwrap();
+        // Nothing listens there: the request never left.
+        api.api = "http://127.0.0.1:1".into();
+        assert!(
+            !api.submit(Value::Null, true)
+                .unwrap_err()
+                .is::<MaybeSubmitted>()
+        );
+    }
 
     #[test]
     fn only_explicit_yes_delivers_the_message() {

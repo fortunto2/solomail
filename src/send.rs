@@ -4,7 +4,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -12,10 +12,10 @@ use base64::{
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::approve::Reply;
+use crate::approve::{Answer, Reply, note};
 use crate::args::Args;
 use crate::cli::{pretty, s};
-use crate::google::{Google, pct};
+use crate::google::{Google, MaybeSubmitted, pct};
 use crate::parse::header;
 
 // A verified alias can belong to more than one mailbox. Check the token's
@@ -105,7 +105,50 @@ fn sender<'a>(aliases: &'a [Value], from: &str) -> Result<&'a Value> {
     Ok(alias)
 }
 
+/// How a send ended short of a delivery: what decides whether to try again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stopped {
+    NotSent,
+    Unknown,
+    Declined,
+    NoAnswer,
+}
+
+impl Stopped {
+    /// The exit code. 2 is `InvalidFrom`.
+    fn code(self) -> i32 {
+        match self {
+            Stopped::NotSent => 1,
+            Stopped::Unknown => 3,
+            Stopped::Declined => 4,
+            Stopped::NoAnswer => 5,
+        }
+    }
+}
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Stopped::NotSent => "Nothing was sent",
+            Stopped::Unknown => "It may have gone through. Check Gmail before trying again",
+            Stopped::Declined => "Delivery was declined. Nothing was sent",
+            Stopped::NoAnswer => "Delivery was not approved. Nothing was sent",
+        })
+    }
+}
+
 pub(crate) fn send(a: &Args) -> Result<()> {
+    let Err(e) = run(a) else { return Ok(()) };
+    match e.downcast_ref::<Stopped>() {
+        Some(stopped) if !e.is::<InvalidFrom>() => {
+            note(&format!("Error: {e:#}"));
+            std::process::exit(stopped.code())
+        }
+        _ => Err(e),
+    }
+}
+
+fn run(a: &Args) -> Result<()> {
     let required = |key: &str| a.val(key).with_context(|| format!("send needs --{key}"));
     let account = required("account")?;
     let from = required("from")?;
@@ -157,12 +200,12 @@ pub(crate) fn send(a: &Args) -> Result<()> {
     let request = message.request(thread.as_ref())?;
     let send = a.on("yes");
     message.confirm_send(send, crate::approve::decide)?;
-    let response = api
-        .submit(request, send)
-        .context("Check Gmail before retrying this submission")?;
-    let id = response["id"]
-        .as_str()
-        .context("Gmail returned no id. Check Gmail before retrying")?;
+    let response = api.submit(request, send).map_err(|e| {
+        let stopped = stopped(&e);
+        e.context(format!("to {to}, \"{subject}\""))
+            .context(stopped)
+    })?;
+    let id = s(&response, "id");
     let action = if send { "send" } else { "draft" };
     let url = gmail_url(primary.unwrap_or("0"), &response, send);
     if let Err(e) = crate::act::log(
@@ -183,6 +226,15 @@ pub(crate) fn send(a: &Args) -> Result<()> {
     };
     report_success(io::stdout().lock(), &output);
     Ok(())
+}
+
+/// What a failed submission leaves behind.
+fn stopped(e: &anyhow::Error) -> Stopped {
+    if e.is::<MaybeSubmitted>() {
+        Stopped::Unknown
+    } else {
+        Stopped::NotSent
+    }
 }
 
 // Gmail has accepted the submission. A failed write must never trigger a retry.
@@ -239,8 +291,12 @@ impl Mail<'_> {
             self.body
         );
         let title = format!("Send this email to {}?", self.to);
-        if let Some(why) = confirm("send", &title, &preview)?.refusal() {
-            bail!("Nothing was sent: {why}");
+        let reply = confirm("send", &title, &preview)?;
+        if let Some(why) = reply.refusal() {
+            return Err(anyhow!(why).context(match reply.answer {
+                Answer::Refused => Stopped::Declined,
+                _ => Stopped::NoAnswer,
+            }));
         }
         Ok(())
     }
@@ -439,7 +495,6 @@ fn reply_headers(thread: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::approve::Answer;
     use mail_parser::MessageParser;
 
     fn mail() -> Mail<'static> {
@@ -490,9 +545,13 @@ mod tests {
             );
             Ok(Answer::Refused.into())
         });
-        assert!(declined.unwrap_err().to_string().contains("declined"));
+        let e = declined.unwrap_err();
+        assert!(format!("{e:#}").contains("declined"));
+        assert_eq!(e.downcast_ref(), Some(&Stopped::Declined));
         let silent = m.confirm_send(true, |_, _, _| Ok(Answer::TimedOut.into()));
-        assert!(silent.unwrap_err().to_string().contains("nobody answered"));
+        let e = silent.unwrap_err();
+        assert!(format!("{e:#}").contains("nobody answered"));
+        assert_eq!(e.downcast_ref(), Some(&Stopped::NoAnswer));
         m.confirm_send(true, |_, _, _| Ok(Answer::Approved.into()))
             .unwrap();
     }
