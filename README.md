@@ -235,14 +235,14 @@ $ solomail auth
 example.com
   MX     aspmx.l.google.com | alt1.aspmx.l.google.com
   SPF    v=spf1 include:_spf.google.com ~all
-  DMARC  v=DMARC1; p=none; rua=mailto:dmarc@example.com
+  DMARC  v=DMARC1; p=reject; rua=mailto:dmarc@example.com
   DKIM   google:2048
   ok: nothing to fix
 ```
 
 The lookups a receiving server makes, over DNS-over-HTTPS: one SPF record and no `+all`, a
-DMARC record with a report address, and the DKIM keys under 58 common selectors, with their
-sizes (a selector cannot be listed, only guessed; a `*._domainkey` wildcard is detected and
+DMARC record with a report address, and the DKIM keys under 70+ common selectors (`SELECTORS` in
+`src/auth.rs`), with their sizes (a selector cannot be listed, only guessed; a `*._domainkey` wildcard is detected and
 ignored). RSA under 1024 bits can be factored for about a hundred dollars of cloud time; 1024
 has been below RFC 8301's floor since 2018. Your own domains are checked by default (freemail is
 the provider's business); `--contacts 25` checks your top correspondents', `solomail auth
