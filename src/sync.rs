@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use rusqlite::TransactionBehavior;
 use serde_json::Value;
 
@@ -73,6 +73,8 @@ pub struct Report {
 }
 
 const BATCH: usize = 200;
+/// This many gets failing together, none answered, is an outage, not a few bad letters.
+const OUTAGE: usize = 20;
 
 // Write transactions are IMMEDIATE: take the write lock up front. A deferred transaction that reads
 // and then writes gets SQLITE_BUSY at once, busy_timeout or not, when another
@@ -139,7 +141,9 @@ fn full(store: &mut Store, account: &str, api: &dyn Gmail, opt: &Options) -> Res
     }
     drain(store, account, api, opt, &mut r)?;
     r.pending = store.pending_count(account)?;
-    if r.pending == 0 {
+    // What failed stays queued and is tried again by every later run; it does not hold the
+    // import open. Only what `limit` left untried does.
+    if r.pending as usize <= r.failed {
         st.history_id = st.full_hid.take();
         st.full_done = true;
     }
@@ -282,11 +286,10 @@ fn incremental(
     drain(store, account, api, opt, &mut r)?;
     r.pending = store.pending_count(account)?;
     let mut st = store.state(account)?;
-    // The cursor moves only once the queue is empty: a run cut short replays
-    // the same history next time, and every step of it is idempotent.
-    if r.pending == 0 {
-        st.history_id = Some(ch.latest);
-    }
+    // Everything this history named is applied or in the queue, which outlives the run, so a
+    // letter Gmail keeps failing to return cannot hold the cursor. A run cut short before
+    // this line replays the same history, and every step of it is idempotent.
+    st.history_id = Some(ch.latest);
     store.set_state(account, &st)?;
     r.history_id = st.history_id;
     Ok(Some(r))
@@ -294,7 +297,8 @@ fn incremental(
 
 type Fetched = (String, bool, Result<Option<Value>>);
 
-/// Fetch the queue `opt.workers` at a time, writing each batch in one transaction.
+/// Fetch the queue `opt.workers` at a time, writing each batch in one transaction. Each id is
+/// tried once a run; one that fails stays queued for the next.
 fn drain(
     store: &mut Store,
     account: &str,
@@ -304,6 +308,7 @@ fn drain(
 ) -> Result<()> {
     let total = store.pending_count(account)?;
     let mut done = 0usize;
+    let mut failed: HashSet<String> = HashSet::new();
     loop {
         let room = opt
             .limit
@@ -311,11 +316,16 @@ fn drain(
         if room == 0 {
             return Ok(());
         }
-        let batch = store.pending_batch(account, room)?;
+        // What failed earlier in this run is still queued: read past it.
+        let mut batch = store.pending_batch(account, room + failed.len())?;
+        batch.retain(|(id, _)| !failed.contains(id));
+        batch.truncate(room);
         if batch.is_empty() {
             return Ok(());
         }
         let got = fetch(api, &batch, opt.workers.max(1), opt.rate);
+        // Failed until it is written: a get whose worker died is not in `got`.
+        failed.extend(batch.iter().map(|(id, _)| id.clone()));
         let tx = store
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -337,21 +347,26 @@ fn drain(
                 }
                 Ok(None) => r.deleted += store::delete(&tx, account, &id)? as usize,
                 Err(e) => {
-                    r.failed += 1;
                     first_err.get_or_insert(e);
                     continue;
                 }
             }
             unqueue(&tx, account, &id)?;
+            failed.remove(&id);
             ok += 1;
         }
         tx.commit()?;
         done += batch.len();
-        if let Some(e) = first_err
-            && ok == 0
-        {
-            // A whole batch failing is not a flaky message: stop, keep the queue.
-            return Err(e.context(format!("{account}: every fetch in a batch failed")));
+        r.failed = failed.len();
+        if ok < batch.len() {
+            let e = first_err.unwrap_or_else(|| anyhow!("a fetch worker stopped"));
+            if ok == 0 && batch.len() >= OUTAGE {
+                return Err(e.context(format!("{account}: every fetch in a batch failed")));
+            }
+            eprintln!(
+                "{account}: {} not fetched, still queued: {e:#}",
+                batch.len() - ok
+            );
         }
         if opt.progress {
             eprint!("\r  {account}: {done}/{total} fetched");
@@ -407,4 +422,111 @@ fn fetch(
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    /// A mailbox of `ids`; a get of one in `bad` fails, as Gmail does for some letters.
+    #[derive(Default)]
+    struct Fake {
+        ids: Mutex<Vec<String>>,
+        bad: Vec<String>,
+        names: Mutex<Vec<(String, String)>>,
+    }
+
+    impl Fake {
+        fn new(ids: &[&str], bad: &[&str]) -> Self {
+            let own = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            Self {
+                ids: Mutex::new(own(ids)),
+                bad: own(bad),
+                names: Mutex::default(),
+            }
+        }
+        fn at(&self) -> String {
+            (100 + self.ids.lock().unwrap().len()).to_string()
+        }
+    }
+
+    impl Gmail for Fake {
+        fn profile(&self) -> Result<Value> {
+            Ok(json!({"emailAddress": "me@example.com", "historyId": self.at()}))
+        }
+        fn labels(&self) -> Result<Value> {
+            let names = self.names.lock().unwrap();
+            let l: Vec<Value> = names
+                .iter()
+                .map(|(id, name)| json!({"id": id, "name": name}))
+                .collect();
+            Ok(json!({"labels": l}))
+        }
+        fn list(&self, _: Option<&str>) -> Result<Value> {
+            let ids = self.ids.lock().unwrap();
+            let m: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
+            Ok(json!({"messages": m}))
+        }
+        fn get(&self, id: &str, _: bool) -> Result<Option<Value>> {
+            if self.bad.iter().any(|b| b == id) {
+                return Err(anyhow!("HTTP 500"));
+            }
+            Ok(Some(
+                json!({"id": id, "threadId": id, "internalDate": "1000",
+                "labelIds": ["INBOX", "Label_9"], "payload": {"headers": []}}),
+            ))
+        }
+        /// Every letter past the first `start - 100`, as added since.
+        fn history(&self, start: u64, _: Option<&str>) -> Result<Option<Value>> {
+            let ids = self.ids.lock().unwrap();
+            let added: Vec<Value> = ids
+                .iter()
+                .skip(start as usize - 100)
+                .map(
+                    |id| json!({"messagesAdded": [{"message": {"id": id, "labelIds": ["INBOX"]}}]}),
+                )
+                .collect();
+            Ok(Some(
+                json!({"history": added, "historyId": (100 + ids.len()).to_string()}),
+            ))
+        }
+    }
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("mail.db")).unwrap();
+        (dir, s)
+    }
+
+    #[test]
+    fn a_letter_gmail_never_returns_does_not_hold_the_cursor() {
+        let (_d, mut s) = store();
+        let api = Fake::new(&["a", "b", "stuck"], &["stuck"]);
+        let opt = Options::default();
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.fetched, r.failed, r.pending), (2, 1, 1));
+        assert!(s.state("rs").unwrap().full_done, "the import is over");
+        // New mail comes in, and the next run has only the bad letter to fetch.
+        api.ids.lock().unwrap().push("new".into());
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.mode, r.fetched, r.failed), ("incremental", 1, 1));
+        assert_eq!(r.history_id, Some(104));
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.fetched, r.failed, r.pending), (0, 1, 1), "still queued");
+    }
+
+    #[test]
+    fn an_outage_stops_the_run_and_keeps_the_queue() {
+        let (_d, mut s) = store();
+        let ids: Vec<String> = (0..OUTAGE).map(|i| format!("m{i}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let api = Fake::new(&ids, &ids);
+        let e = sync(&mut s, "rs", &api, &Options::default()).unwrap_err();
+        assert!(format!("{e:#}").contains("every fetch in a batch failed: HTTP 500"));
+        assert_eq!(s.pending_count("rs").unwrap(), OUTAGE as i64);
+        assert!(!s.state("rs").unwrap().full_done);
+    }
 }
