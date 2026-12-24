@@ -416,6 +416,20 @@ fn a_silent_gmail_is_given_up_before_the_window() {
 }
 
 #[test]
+fn a_gmail_that_keeps_refusing_the_reads_is_quoted() {
+    let w = world(|what| match what {
+        "GET settings/sendAs" => Some((503, json!({"error":"backendError"}))),
+        _ => NOT_HERE,
+    });
+    let (stopped, said) = why(w.send(&letter("Hello"), &yes));
+    assert_eq!(stopped, Stopped::NotSent);
+    assert!(
+        said.contains("HTTP 503") && said.contains("backendError"),
+        "{said}"
+    );
+}
+
+#[test]
 fn a_sent_letter_is_queued_for_the_index() {
     let d = tempfile::tempdir().unwrap();
     let db = d.path().join("mail.db");

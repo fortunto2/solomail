@@ -367,10 +367,14 @@ impl Google {
         Ok(left.min(REQUEST))
     }
 
-    /// Wait before a retry, never past the deadline.
-    fn pause(&self, millis: u64) -> Result<()> {
-        std::thread::sleep(Duration::from_millis(millis).min(self.left()?));
-        Ok(())
+    /// Wait before a retry. False, at once, when the deadline would leave it no time.
+    fn pause(&self, millis: u64) -> bool {
+        let wait = Duration::from_millis(millis);
+        let fits = self.left().is_ok_and(|left| left > wait);
+        if fits {
+            std::thread::sleep(wait);
+        }
+        fits
     }
 
     /// Have an access token in hand, so that a submission starts with the submission.
@@ -496,10 +500,19 @@ impl Google {
             }
         };
         let mut force = false;
+        // Gmail's last answer that led to a retry: a later timeout alone would hide it.
+        let mut refused = None;
+        let after = |e: anyhow::Error, refused: Option<anyhow::Error>| match refused {
+            Some(said) => e.context(said),
+            None => e,
+        };
         for attempt in 0..6u32 {
-            let token = self.token(force)?;
             let url = format!("{}/{path}", self.api);
-            let left = self.left()?;
+            let ready = self.token(force).and_then(|t| Ok((t, self.left()?)));
+            let (token, left) = match ready {
+                Ok(ready) => ready,
+                Err(e) => return Err(after(e, refused)),
+            };
             let sent = match body {
                 None => {
                     let mut req = self
@@ -534,9 +547,12 @@ impl Google {
             let mut resp = match sent {
                 Ok(r) => r,
                 // A dropped connection or a timeout: the same backoff as a 5xx.
-                Err(_) if replayable && attempt < 5 => {
-                    self.pause(500 << attempt)?;
-                    continue;
+                Err(e) if replayable => {
+                    if attempt < 5 && self.pause(500 << attempt) {
+                        continue;
+                    }
+                    let e = self.left().err().unwrap_or_else(|| e.into());
+                    return Err(after(e, refused));
                 }
                 Err(e) if never_left(&e) => return Err(e.into()),
                 Err(e) => return Err(unsure(e.into())),
@@ -570,12 +586,12 @@ impl Google {
             let retry = status == 429
                 || status >= 500
                 || (status == 403 && text.to_lowercase().contains("ratelimit"));
-            if replayable && retry && attempt < 5 {
-                self.pause(1000 << attempt)?;
-                continue;
-            }
             let short: String = text.chars().take(300).collect();
             let e = anyhow::anyhow!("Gmail API {path}: HTTP {status}: {short}");
+            if replayable && retry && attempt < 5 && self.pause(1000 << attempt) {
+                refused = Some(e);
+                continue;
+            }
             // A 4xx is Gmail's no. After anything else the submission may have gone through.
             return Err(if (400..500).contains(&status) {
                 e
@@ -898,6 +914,44 @@ mod tests {
         // A new allowance starts afresh.
         api.finish_within(Duration::from_secs(60));
         assert!(api.left().unwrap() > Duration::from_secs(50));
+    }
+
+    #[test]
+    fn out_of_time_still_says_what_gmail_answered() {
+        for (status, body) in [
+            (503, "backendError"),
+            (429, "slow down"),
+            (403, "rateLimitExceeded"),
+        ] {
+            let (api, _) = fake::gmail(move |w, _| match w {
+                "POST token" => Some((404, Value::Null)),
+                _ => Some((status, body.into())),
+            });
+            api.finish_within(Duration::from_millis(700));
+            let said = format!("{:#}", api.send_as().unwrap_err());
+            assert!(
+                said.contains(&format!("HTTP {status}")) && said.contains(body),
+                "{said}"
+            );
+        }
+        // One answer, then silence until the end.
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let (api, seen) = fake::gmail(move |w, _| {
+            if w == "POST token" {
+                return Some((404, Value::Null));
+            }
+            if asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            Some((503, "backendError".into()))
+        });
+        api.finish_within(Duration::from_secs(3));
+        let said = format!("{:#}", api.send_as().unwrap_err());
+        assert!(
+            said.contains("HTTP 503") && said.contains("in the time allowed"),
+            "{said}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "the second got no answer");
     }
 
     #[test]
