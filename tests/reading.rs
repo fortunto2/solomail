@@ -146,3 +146,38 @@ fn a_dead_dns_host_costs_three_lookups_and_forgets_no_key() {
     let key: String = store.db.query_row(sql, [], |r| r.get(0)).unwrap();
     assert_eq!(key, weak);
 }
+
+#[cfg(unix)]
+#[test]
+fn only_the_owner_can_read_the_index_new_or_old() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let mode = |name: &str| {
+        let m = std::fs::metadata(dir.path().join(name)).unwrap();
+        m.permissions().mode() & 0o777
+    };
+    let store = Store::open(&path).unwrap();
+    for f in ["mail.db", "mail.db-wal", "mail.db-shm"] {
+        assert_eq!(mode(f), 0o600, "{f}");
+    }
+    drop(store);
+    // an index made before this was fixed
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _store = Store::open(&path).unwrap();
+    assert_eq!(mode("mail.db"), 0o600);
+}
+
+#[test]
+fn a_search_hit_carries_the_tier_the_owners_rules_set() {
+    let dir = tempfile::tempdir().unwrap();
+    index(
+        dir.path(),
+        &[letter("m1", "tax@office.example", "Notice", "Please pay the levy.")],
+    );
+    let tier = || solomail(dir.path(), &["search", "levy"], &[])[0]["tier"].clone();
+    assert_eq!(tier(), 4);
+    let rule = "[[rule]]\nfrom = \"office.example\"\ntier = 1\n";
+    std::fs::write(dir.path().join("rules.toml"), rule).unwrap();
+    assert_eq!(tier(), 1);
+}

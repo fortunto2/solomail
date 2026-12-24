@@ -256,6 +256,25 @@ pub(crate) fn reveal_once() -> i64 {
     *R.get_or_init(reveal_minutes)
 }
 
+/// Make a SQLite file, and the two that ride beside it, readable by the owner alone: it holds
+/// the text of every letter. Created here when missing, since SQLite would use the umask and
+/// gives the side files the mode of the main one. A file system without modes is left as it is.
+pub fn owner_only(db: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut new = std::fs::OpenOptions::new();
+        let _ = new.write(true).create_new(true).mode(0o600).open(db);
+        for side in ["", "-wal", "-shm"] {
+            let mut file = db.as_os_str().to_owned();
+            file.push(side);
+            let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db;
+}
+
 /// `redact`, leaving the rules in `keep` alone.
 pub fn redact_except<'a>(text: &'a str, keep: &[&str]) -> Cow<'a, str> {
     let mut hits: Vec<(&'static str, String)> = find(text)

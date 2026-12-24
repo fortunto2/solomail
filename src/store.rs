@@ -130,6 +130,7 @@ impl Store {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        crate::secrets::owner_only(path);
         let db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(30))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
@@ -844,7 +845,7 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
             if let Some((service, person)) = r.via {
                 card["via"] = json!(format!("{person} via {service}"));
             }
-            row["tier"] = json!(r.tier);
+            row["tier"] = json!(mine.iter().rev().find_map(|m| m.tier).unwrap_or(r.tier));
         }
         row["sender"] = card;
     }
