@@ -152,6 +152,8 @@ fn full(store: &mut Store, account: &str, api: &dyn Gmail, opt: &Options) -> Res
     Ok(r)
 }
 
+/// The names of the mailbox's labels, as they are now. No history record tells of a label made
+/// or renamed, so every run asks.
 fn put_labels(store: &Store, account: &str, api: &dyn Gmail) -> Result<()> {
     let v = api.labels()?;
     let labels: Vec<(String, String)> = v["labels"]
@@ -160,7 +162,10 @@ fn put_labels(store: &Store, account: &str, api: &dyn Gmail) -> Result<()> {
         .flatten()
         .filter_map(|l| Some((l["id"].as_str()?.into(), l["name"].as_str()?.into())))
         .collect();
-    store.put_labels(account, &labels)
+    // one commit, not one per label
+    let tx = store.db.unchecked_transaction()?;
+    store.put_labels(account, &labels)?;
+    Ok(tx.commit()?)
 }
 
 fn list_all(api: &dyn Gmail, progress: bool) -> Result<HashSet<String>> {
@@ -255,6 +260,7 @@ fn incremental(
             _ => break,
         }
     }
+    put_labels(store, account, api)?;
     let mut r = Report {
         mode: "incremental",
         ..Default::default()
@@ -516,6 +522,23 @@ mod tests {
         assert_eq!(r.history_id, Some(104));
         let r = sync(&mut s, "rs", &api, &opt).unwrap();
         assert_eq!((r.fetched, r.failed, r.pending), (0, 1, 1), "still queued");
+    }
+
+    #[test]
+    fn a_label_named_after_the_import_is_known_by_its_name() {
+        let (_d, mut s) = store();
+        let api = Fake::new(&["a"], &[]);
+        let name = |n: &str| *api.names.lock().unwrap() = vec![("Label_9".into(), n.into())];
+        let known = |s: &Store| -> String {
+            let sql = "SELECT name FROM labels WHERE account = 'rs' AND id = 'Label_9'";
+            s.db.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        name("Clients");
+        sync(&mut s, "rs", &api, &Options::default()).unwrap();
+        assert_eq!(known(&s), "Clients");
+        name("Clients/Acme");
+        sync(&mut s, "rs", &api, &Options::default()).unwrap();
+        assert_eq!(known(&s), "Clients/Acme");
     }
 
     #[test]
