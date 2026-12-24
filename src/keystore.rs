@@ -10,7 +10,8 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -40,6 +41,65 @@ pub fn backend() -> Result<Backend> {
     }
 }
 
+/// Long enough to type a password into the keystore's unlock prompt.
+const UNLOCK: Duration = Duration::from_secs(120);
+
+/// Run a keystore lookup, at most `limit`: a locked keystore puts up a prompt and waits.
+fn run(mut c: Command, limit: Duration) -> Result<Output> {
+    let tool = c.get_program().to_string_lossy().into_owned();
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("running {tool}"))?;
+    let start = Instant::now();
+    let mut told = false;
+    while child.try_wait()?.is_none() {
+        let waited = start.elapsed();
+        if waited >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "the keystore did not answer in {} s ({tool}): unlock it and run this again",
+                limit.as_secs()
+            );
+        }
+        if !told && waited >= Duration::from_secs(2) {
+            told = true;
+            crate::approve::note("Waiting for the keystore: it may be asking to be unlocked");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(child.wait_with_output()?)
+}
+
+/// The value a lookup printed, None when `missing` says there is none. Any other failure
+/// (locked, refused, broken) is an error: it does not mean there is no token.
+fn found(tool: &str, out: &Output, missing: impl Fn(&Output) -> bool) -> Result<Option<String>> {
+    if out.status.success() {
+        return Ok(trimmed(String::from_utf8_lossy(&out.stdout).into_owned()));
+    }
+    if missing(out) {
+        return Ok(None);
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    bail!(
+        "the keystore could not be read ({tool}, {}): {}",
+        out.status,
+        said.trim()
+    )
+}
+
+/// None when there is no such file; any other failure is an error.
+fn present<T>(r: std::io::Result<T>) -> Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("reading the file store"),
+    }
+}
+
 fn trimmed(v: String) -> Option<String> {
     Some(v.trim().to_string()).filter(|v| !v.is_empty())
 }
@@ -53,13 +113,14 @@ impl Backend {
         }
     }
 
-    /// The value, None when there is none. `account` None: any account.
+    /// The value, None when there is none. `account` None: any account. A keystore that
+    /// cannot be read is an error.
     pub fn get(&self, service: &str, account: Option<&str>) -> Result<Option<String>> {
-        let out = match self {
+        match self {
             Backend::File(dir) => {
                 let path = match account {
                     Some(a) => Some(dir.join(format!("{service}@{a}"))),
-                    None => std::fs::read_dir(dir)
+                    None => present(std::fs::read_dir(dir))?
                         .into_iter()
                         .flatten()
                         .flatten()
@@ -70,9 +131,8 @@ impl Backend {
                         })
                         .map(|e| e.path()),
                 };
-                return Ok(path
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .and_then(trimmed));
+                let Some(path) = path else { return Ok(None) };
+                Ok(present(std::fs::read_to_string(path))?.and_then(trimmed))
             }
             Backend::Keychain => {
                 let mut c = Command::new("security");
@@ -80,9 +140,10 @@ impl Backend {
                 if let Some(a) = account {
                     c.args(["-a", a]);
                 }
-                c.stderr(Stdio::null())
-                    .output()
-                    .context("running security(1)")?
+                // 44: errSecItemNotFound, the only "there is none".
+                found("security", &run(c, UNLOCK)?, |o| {
+                    o.status.code() == Some(44)
+                })
             }
             Backend::SecretTool => {
                 let mut c = Command::new("secret-tool");
@@ -90,15 +151,12 @@ impl Backend {
                 if let Some(a) = account {
                     c.args(["account", a]);
                 }
-                c.stderr(Stdio::null())
-                    .output()
-                    .context("running secret-tool")?
+                // It exits 1 either way, and says why only when something is wrong.
+                found("secret-tool", &run(c, UNLOCK)?, |o| {
+                    o.stderr.trim_ascii().is_empty()
+                })
             }
-        };
-        if !out.status.success() {
-            return Ok(None);
         }
-        Ok(trimmed(String::from_utf8_lossy(&out.stdout).into_owned()))
     }
 
     /// Store a value, replacing any. It goes on stdin (or into a 0600 file),
@@ -182,10 +240,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_missing_item_reads_as_no_token() {
+        let sh = |script: &str| {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", script]);
+            run(c, UNLOCK).unwrap()
+        };
+        let keychain = |o: &Output| found("security", o, |o| o.status.code() == Some(44));
+        assert_eq!(
+            keychain(&sh("echo token")).unwrap().as_deref(),
+            Some("token")
+        );
+        assert_eq!(keychain(&sh("exit 44")).unwrap(), None);
+        let locked = keychain(&sh("echo 'interaction not allowed' >&2; exit 36")).unwrap_err();
+        assert!(locked.to_string().contains("interaction not allowed"));
+    }
+
+    #[test]
+    fn a_keystore_that_never_answers_ends_at_the_limit() {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "exec sleep 30"]);
+        let start = Instant::now();
+        let e = run(c, Duration::from_millis(200)).unwrap_err();
+        assert!(e.to_string().contains("did not answer"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
     fn the_file_store_round_trips_privately_and_refuses_odd_names() {
         let d = tempfile::tempdir().unwrap();
         let b = Backend::File(d.path().join("store"));
         assert_eq!(b.get("solomail", Some("work")).unwrap(), None);
+        assert_eq!(b.get("solomail", None).unwrap(), None);
+        // A folder where the file should be: there, and not readable.
+        std::fs::create_dir_all(d.path().join("store/solomail@odd")).unwrap();
+        assert!(b.get("solomail", Some("odd")).is_err());
+        std::fs::remove_dir(d.path().join("store/solomail@odd")).unwrap();
         b.set("solomail", "work", "solomail work", "1//refresh-token_x")
             .unwrap();
         assert_eq!(
