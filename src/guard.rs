@@ -146,7 +146,8 @@ fn colour(v: &str) -> Option<(u8, u8, u8)> {
                     .collect::<Option<_>>()?;
                 Some((d[0], d[1], d[2]))
             }
-            6 => Some((hex(&h[0..2])?, hex(&h[2..4])?, hex(&h[4..6])?)),
+            // the length is in bytes: `#a€bc` is six of them and must not be sliced
+            6 if h.is_ascii() => Some((hex(&h[0..2])?, hex(&h[2..4])?, hex(&h[4..6])?)),
             _ => None,
         };
     }
@@ -331,4 +332,20 @@ pub fn pdf_active(bytes: &[u8]) -> Vec<&'static str> {
     .filter(|(n, _)| has(n))
     .map(|(_, what)| what)
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::readable;
+
+    /// `#a€bc` is six bytes and four characters: slicing it panicked, and one such letter
+    /// stopped every sync.
+    #[test]
+    fn a_colour_with_a_multibyte_character_does_not_panic() {
+        assert_eq!(colour("#a€bc"), None);
+        assert_eq!(colour("#€"), None);
+        let html = r##"<p style="color:#a€bc;background:#fff">Hello</p><p>Bye</p>"##;
+        assert_eq!(readable(html), "Hello\n\nBye");
+    }
 }
