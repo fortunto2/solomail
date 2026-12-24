@@ -3,15 +3,19 @@
 //! `newer_than:`/`older_than:` (7d, 2m, 1y), `account:`. Words go to FTS5 (BM25
 //! over stems, every word first, any word when that finds nothing); operators
 //! become SQL filters. Operators alone list the newest messages that pass.
+//! `from:`/`to:` take a whole address, a domain with its subdomains (`x.com` is not
+//! `fedex.com`), the part before the @, whole words of a name, or `me`.
 //! A leading `-` negates a word or an operator, as in Gmail: `-from:noreply`,
 //! `-in:inbox`, `-newsletter`.
+
+use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, types::Value as Sql};
 use serde_json::Value;
 
 use super::store::search_rows;
-use crate::text::{all_terms, folded, match_expression};
+use crate::text::{all_terms, folded, has_words, match_expression};
 
 /// What one `?` of the filters binds. Names are compared here and not in SQL, which
 /// folds the case of ASCII letters only: those are looked up when the query runs.
@@ -157,7 +161,7 @@ impl Query {
         }
     }
 
-    /// `from:jane`, `to:acme.com`: part of an address or of a name, any case.
+    /// `from:jane`, `to:acme.com`, `from:me` (see `is_person`), any case.
     fn people(&mut self, roles: &'static [&'static str], who: &str) {
         self.filter(
             " AND m.rowid IN (SELECT value FROM json_each(?))",
@@ -211,15 +215,52 @@ impl Query {
     }
 }
 
+/// Whether `who` names this address or its owner; all three folded. A domain takes its
+/// subdomains, a bare word a whole word of the address or the name: a part of a word
+/// never counts, so `x.com` leaves `fedex.com` alone.
+fn is_person(who: &str, email: &str, name: &str) -> bool {
+    if who.contains(char::is_whitespace) || !who.contains(['.', '@']) {
+        return has_words(email, who) || has_words(name, who);
+    }
+    if who.contains('@') {
+        return email == who || (who.starts_with('@') && email.ends_with(who));
+    }
+    let (local, domain) = email.rsplit_once('@').unwrap_or((email, ""));
+    local == who
+        || domain == who
+        || domain
+            .strip_suffix(who)
+            .is_some_and(|sub| sub.ends_with('.'))
+}
+
+/// The owner's own addresses, folded: the accounts', and those the graph saw mail sent from.
+fn own_addresses(db: &Connection) -> Result<HashSet<String>> {
+    let mut st = db.prepare(
+        "SELECT email FROM own UNION SELECT email FROM accounts WHERE email IS NOT NULL",
+    )?;
+    let all = st.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(all
+        .map(|e| e.map(|e| folded(&e)))
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// The messages that have `who` (folded) in one of the roles.
 fn messages_with(db: &Connection, roles: &[&str], who: &str) -> Result<Sql> {
+    let own = match who {
+        "me" => own_addresses(db)?,
+        _ => HashSet::new(),
+    };
     let mut found = Vec::new();
     for role in roles {
         let mut st = db.prepare("SELECT msg, email, ifnull(name, '') FROM addrs WHERE role = ?")?;
         let mut rows = st.query([role])?;
         while let Some(r) = rows.next()? {
-            let (email, name) = (r.get_ref(1)?.as_str()?, r.get_ref(2)?.as_str()?);
-            if folded(email).contains(who) || folded(name).contains(who) {
+            let (email, name) = (folded(r.get_ref(1)?.as_str()?), r.get_ref(2)?.as_str()?);
+            let hit = match who {
+                "me" => own.contains(&email),
+                _ => is_person(who, &email, &folded(name)),
+            };
+            if hit {
                 found.push(r.get::<_, i64>(0)?);
             }
         }

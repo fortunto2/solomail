@@ -107,3 +107,64 @@ fn names_and_labels_match_in_any_case_of_any_script() {
     assert_eq!(ix.find("-from:Иван"), ["m2"]);
     assert_eq!(ix.find("-label:Клиенты"), ["m2"]);
 }
+
+#[test]
+fn from_and_to_take_whole_addresses_domains_and_words() {
+    let ix = Index::new(&[
+        ("m1", "a@x.com", "me@mine.org", "One", &["INBOX"]),
+        (
+            "m2",
+            "Netflix.com <a@fedex.com>",
+            "james@mine.org",
+            "Two",
+            &["INBOX"],
+        ),
+        ("m3", "b@mail.x.com", "me@mine.org", "Three", &["INBOX"]),
+        (
+            "m4",
+            "billing@stripe.com",
+            "me@mine.org",
+            "Four",
+            &["INBOX"],
+        ),
+        (
+            "m5",
+            "\"Doe, Jane\" <jane.doe@acme-corp.com>",
+            "me@mine.org",
+            "Five",
+            &["INBOX"],
+        ),
+        (
+            "m6",
+            "Me <me@mine.org>",
+            "doe@acme-corp.com",
+            "Six",
+            &["SENT"],
+        ),
+    ]);
+    ix.store()
+        .db
+        .execute(
+            "INSERT INTO accounts(account, email) VALUES ('rs', 'Me@Mine.org')",
+            [],
+        )
+        .unwrap();
+    for (q, want) in [
+        ("from:x.com", &["m1", "m3"][..]),
+        ("from:@x.com", &["m1"]),
+        ("from:A@X.com", &["m1"]),
+        ("from:stripe", &["m4"]),
+        ("from:strip", &[]),
+        ("from:jane.doe", &["m5"]),
+        ("from:acme", &["m5"]),
+        ("from:\"Doe, Jane\"", &["m5"]),
+        ("from:doe@acme-corp.com", &[]),
+        ("from:me", &["m6"]),
+        ("to:me", &["m1", "m3", "m4", "m5"]),
+        ("from:%", &[]),
+        ("from:j_ne", &[]),
+        ("-from:x.com -from:me", &["m2", "m4", "m5"]),
+    ] {
+        assert_eq!(ix.find(q), want, "{q}");
+    }
+}

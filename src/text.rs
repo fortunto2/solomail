@@ -21,6 +21,18 @@ pub fn folded(text: &str) -> String {
     fold(&text.to_lowercase())
 }
 
+/// Whether `text` holds the words of `query` as whole words, side by side. False for a
+/// query without a letter or a digit.
+pub fn has_words(text: &str, query: &str) -> bool {
+    fn words(s: &str) -> Vec<&str> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect()
+    }
+    let query = words(query);
+    !query.is_empty() && words(text).windows(query.len()).any(|w| w == query)
+}
+
 /// Any of the words: an FTS5 OR-query. BM25 ranks more and rarer matches higher.
 pub fn match_expression(query: &str) -> String {
     unique_terms(query).join(" OR ")
