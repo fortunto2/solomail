@@ -552,9 +552,9 @@ impl Store {
             })?
             .collect::<rusqlite::Result<_>>()?;
         decorate(&self.db, &mut messages)?;
-        // the optional model layer: only for senders the owner never wrote to, and only when
-        // a key or local server is there; any failure leaves the base flags alone. Built on
-        // first need: it may read the keychain.
+        // the optional model layer, off unless SOLOMAIL_GUARD_MODEL=on: only for senders the owner
+        // never wrote to; any failure leaves the base flags alone. Built on first need: it may
+        // read the keychain.
         let mut judge: Option<Option<crate::judge::Judge>> = None;
         let mut seen = std::collections::HashSet::new();
         for m in &mut messages {
@@ -567,14 +567,10 @@ impl Store {
             if stranger
                 && crate::guard::only_low(&flags)
                 && let Some(j) = judge
-                    .get_or_insert_with(|| match std::env::var("SOLOMAIL_GUARD_MODEL").as_deref() {
-                        Ok("off") => None,
-                        _ if cfg!(test) => None,
-                        _ => crate::judge::Judge::from_env().ok().flatten(),
-                    })
+                    .get_or_insert_with(crate::judge::Judge::for_threads)
                     .as_ref()
             {
-                // a model server never gets a code, fresh or not
+                // masked before the cut: half a login link no longer looks like one
                 let cut: String = redact(&text).chars().take(4000).collect();
                 if let Ok(p) = j.injection(&cut)
                     && p > 0.5

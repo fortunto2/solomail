@@ -2,7 +2,8 @@
 //! server speaking its `/v1/systemone` wire format (Laya, run locally, keeps
 //! mail on the machine). Off unless asked (`--judge`): it sends the sender,
 //! subject and the first lines of a message to that server, secrets, login
-//! codes and login links masked (`Judge::ask`, the one way out).
+//! codes and login links masked (`Judge::ask`, the one way out). Reading a
+//! thread asks it only with SOLOMAIL_GUARD_MODEL=on (`Judge::for_threads`).
 //!
 //! Key: TYPESAFE_API_KEY, else the keystore item `typesafe-api-key` (any account).
 //! Server: TYPESAFE_BASE_URL (default https://api.typesafe.ai), model
@@ -93,6 +94,13 @@ impl Judge {
             model: std::env::var("TYPESAFE_MODEL").unwrap_or_else(|_| "jev-latest".into()),
             agent: crate::google::http(30),
         }))
+    }
+
+    /// The model for the injection check on a thread, only when the owner turned it on: reading
+    /// is offline by default, and a key stored for `--judge` is not a yes to this.
+    pub fn for_threads() -> Option<Self> {
+        let on = std::env::var("SOLOMAIL_GUARD_MODEL").is_ok_and(|v| v.eq_ignore_ascii_case("on"));
+        on.then(Self::from_env)?.ok().flatten()
     }
 
     pub fn model(&self) -> &str {
@@ -296,6 +304,8 @@ pub fn people(db: &Connection, judge: &Judge, n: usize) -> Result<(usize, usize)
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+
     use super::*;
     use crate::parse::{Addr, Message};
 
