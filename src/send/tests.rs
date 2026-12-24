@@ -340,6 +340,10 @@ fn a_draft_that_says_two_things_shows_both() {
     };
     let two = preview("Approved for $10,000, see here");
     assert!(two.contains("$100,") && two.contains("$10,000"), "{two}");
+    for other in ["$1,00", "-$100", "- $100", "€100"] {
+        let shown = preview(&format!("Approved for {other}, see here"));
+        assert!(shown.contains(other), "{shown}");
+    }
     // As Gmail writes the plain version of its own HTML.
     let one = preview("Approved for *$100*, see here <https://x.org/a>");
     assert_eq!(one.matches("Approved").count(), 1, "{one}");

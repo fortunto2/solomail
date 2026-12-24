@@ -507,13 +507,46 @@ fn what_the_server_moved_is_known_even_when_the_index_fails() {
 /// an error when it stays short.
 #[test]
 fn a_list_shorter_than_the_folder_drops_nothing() {
-    let (mut api, said) = scripted(|c| match c {
-        c if c.starts_with("EXAMINE") => INBOX_OPEN,
-        _ => "* 1 FETCH (UID 10 FLAGS ())\r\nTAG OK done\r\n",
+    const ONE: &str = "* 1 FETCH (UID 10 FLAGS ())\r\nTAG OK done\r\n";
+    const TWICE: &str =
+        "* 1 FETCH (UID 10 FLAGS ())\r\n* 1 FETCH (UID 10 FLAGS ())\r\nTAG OK done\r\n";
+    fn listed(c: &str, list: &'static str) -> &'static str {
+        if c.starts_with("EXAMINE") {
+            INBOX_OPEN
+        } else {
+            list
+        }
+    }
+    let short: [fn(&str) -> &'static str; 2] = [|c| listed(c, ONE), |c| listed(c, TWICE)];
+    for server in short {
+        let (mut api, said) = scripted(server);
+        let e = api.uids("INBOX").unwrap_err().to_string();
+        assert!(e.contains("1 of 2 letters"), "{e}");
+        assert_eq!(said.lock().unwrap().len(), 4, "asked twice");
+    }
+}
+
+/// Another run is writing the index: the letters stay until it can be told where they went.
+#[test]
+fn a_busy_index_moves_nothing() {
+    use crate::act::{GmailWrite, Refused};
+    let (d, w, said) = writer(|c| match c {
+        "SELECT \"INBOX\"" | "EXAMINE \"INBOX\"" => INBOX_OPEN,
+        "UID SEARCH UID 5,6" => "* SEARCH 5 6\r\nTAG OK done\r\n",
+        _ => "TAG OK done\r\n",
     });
-    let e = api.uids("INBOX").unwrap_err().to_string();
-    assert!(e.contains("1 of 2 letters"), "{e}");
-    assert_eq!(said.lock().unwrap().len(), 4, "asked twice");
+    let index = |sql: &str| w.inner.lock().unwrap().1.db.execute_batch(sql).unwrap();
+    index("PRAGMA busy_timeout = 0");
+    let other = Store::open(&d.path().join("m.db")).unwrap();
+    other.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let ids = ["five".to_string(), "six".to_string()];
+    let e = w.modify(&ids, &[], &["INBOX"]).unwrap_err();
+    assert!(
+        e.is::<Refused>() && format!("{e:#}").contains("busy"),
+        "{e:#}"
+    );
+    let said = said.lock().unwrap();
+    assert!(!said.iter().any(|c| c.starts_with("UID COPY")), "{said:?}");
 }
 
 /// `apply(Archive)` of `five` and `six` through `w`: its result, and the labels left in the index.

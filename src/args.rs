@@ -104,9 +104,13 @@ impl Args {
         Ok(a)
     }
 
-    /// Refuse an option `command` does not take. Left unread, `archive QUERY --plan ID` would
-    /// look limited to that plan and take everything the query finds.
-    pub fn only(&self, command: &str, takes: &[&str]) -> Result<()> {
+    /// Refuse an option `command` does not take, and a word past the `words` it reads. Left unread,
+    /// `archive QUERY --plan ID` would look limited to that plan and take everything the query
+    /// finds, and `keep account:work` would take every account.
+    pub fn only(&self, command: &str, takes: &[&str], words: usize) -> Result<()> {
+        if let Some(word) = self.pos.get(words) {
+            bail!("{command} does not read `{word}`; nothing was done");
+        }
         let mut given = self.vals.keys().chain(&self.switches);
         if let Some(name) = given.find(|name| !takes.contains(name)) {
             bail!("{command} takes no --{name}; nothing was done");

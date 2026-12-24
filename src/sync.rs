@@ -249,11 +249,24 @@ fn named(change: &Value) -> Result<(&Value, &str)> {
     ))
 }
 
+/// The changes of one kind in a record of the history: none when it has no such key.
+fn of_kind<'a>(rec: &'a Value, kind: &str) -> Result<&'a [Value]> {
+    let rec = rec
+        .as_object()
+        .context("Gmail's history has a record that is none")?;
+    match rec.get(kind) {
+        None => Ok(&[]),
+        Some(list) => Ok(list
+            .as_array()
+            .with_context(|| format!("Gmail's history has {kind} that is no list"))?),
+    }
+}
+
 impl Changes {
     fn read(&mut self, page: &Value) -> Result<()> {
         self.latest = self.latest.max(num(&page["historyId"]));
         for rec in rows(page, "history", "historyId")? {
-            for a in rec["messagesAdded"].as_array().into_iter().flatten() {
+            for a in of_kind(rec, "messagesAdded")? {
                 let (m, id) = named(a)?;
                 self.deleted.remove(id);
                 if excluded(&label_ids(&m["labelIds"])) {
@@ -262,14 +275,14 @@ impl Changes {
                     self.added.insert(id.to_string());
                 }
             }
-            for d in rec["messagesDeleted"].as_array().into_iter().flatten() {
+            for d in of_kind(rec, "messagesDeleted")? {
                 let (_, id) = named(d)?;
                 self.added.remove(id);
                 self.labels.remove(id);
                 self.deleted.insert(id.to_string());
             }
             for key in ["labelsAdded", "labelsRemoved"] {
-                for c in rec[key].as_array().into_iter().flatten() {
+                for c in of_kind(rec, key)? {
                     // The record carries the message's whole label set after the change.
                     let (m, id) = named(c)?;
                     self.labels
@@ -712,9 +725,11 @@ mod tests {
         sync(&mut s, "rs", &api, &opt).unwrap();
         api.ids.lock().unwrap().push("new".into());
         for key in ["messagesAdded", "messagesDeleted", "labelsAdded"] {
-            let page = json!({"historyId": "102", "history": [{key: [{"message": {}}]}]});
-            api.answer_first(&[page]);
-            assert!(sync(&mut s, "rs", &api, &opt).is_err(), "{key}");
+            for lost in [json!([{"message": {}}]), json!({"message": {"id": "new"}})] {
+                let page = json!({"historyId": "102", "history": [{key: lost}]});
+                api.answer_first(&[page]);
+                assert!(sync(&mut s, "rs", &api, &opt).is_err(), "{key}");
+            }
         }
         assert_eq!(sync(&mut s, "rs", &api, &opt).unwrap().fetched, 1, "new");
     }

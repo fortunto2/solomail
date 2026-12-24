@@ -528,10 +528,11 @@ impl Mailbox for Server {
             let out: Vec<(u32, Vec<String>)> = (fetches.iter())
                 .filter_map(|f| Some((f.uid?, flags(f))))
                 .collect();
-            if out.len() >= mb.exists as usize {
+            let listed: HashSet<u32> = out.iter().map(|(uid, _)| *uid).collect();
+            if listed.len() >= mb.exists as usize {
                 return Ok((validity, out));
             }
-            short = format!("{} of {} letters", out.len(), mb.exists);
+            short = format!("{} of {} letters", listed.len(), mb.exists);
         }
         bail!("the server listed {short}; nothing was dropped from the index")
     }
@@ -843,6 +844,11 @@ impl Writer {
     ) -> Result<()> {
         let now = s.select(folder).map_err(refused)?;
         still_numbered(folder, at.validity, &now).map_err(refused)?;
+        // The index is ours to write before a letter moves: one that moved and is not written down
+        // where it went cannot be brought back.
+        let write = rusqlite::TransactionBehavior::Immediate;
+        let tx = rusqlite::Transaction::new_unchecked(&store.db, write)
+            .map_err(|e| refused(anyhow::Error::from(e).context("the index is busy")))?;
         let copied = s.run(format!("UID COPY {} {}", at.set(), quoted(dest)));
         let (data, _) = copied.map_err(|e| match e {
             // the server's no: a COPY it does not take whole leaves nothing behind
@@ -877,11 +883,11 @@ impl Writer {
         moved.extend(pairs.iter().filter_map(|(from, _)| known(from)));
         for (from, to) in pairs {
             if let Some(id) = at.uids.get(&from) {
-                locate(&store.db, &self.account, id, dest, validity, to)?;
-                crate::act::relabel_local(&store.db, &self.account, id, &add, &remove)?;
+                locate(&tx, &self.account, id, dest, validity, to)?;
+                crate::act::relabel_local(&tx, &self.account, id, &add, &remove)?;
             }
         }
-        Ok(())
+        Ok(tx.commit()?)
     }
 
     /// Set or clear `\Seen`. Returns the ids the index knows a place for.

@@ -137,17 +137,30 @@ static COMMON_WORD: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static regex")
 });
 
-/// A subject that brings the reader a login code: named by its purpose or by its own word, or `your
-/// code` and nothing after it. `Your code review`, `Your discount code` and `Domain verification`
-/// bring none.
+/// A subject that brings the reader a login code, by its purpose or by its own word. `Domain
+/// verification` brings none.
 static CODE_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)\b",
         code_purpose!(),
         r"\s+(?:\S+\s+)?(?:codes?|kod\w*|pin)\b|\b(?:otp|passcode|bestätigungscode)\b",
-        r"|\b(?:your|tu|seu|dein|ihr)\s+(?:code|código|pin)(?:\W*$|\s+(?:for|from|to)\b)",
-        r"|код\w*\s+(?:для\s+)?(?:подтвержд|доступ|вход)\w*|ваш\w*\s+код\W*$"
+        r"|код\w*\s+(?:для\s+)?(?:подтвержд|доступ|вход)\w*"
     ))
+    .expect("static regex")
+});
+/// `Your code`, `Your Acme code`: a login code too, unless a word says it is another one. `Your
+/// code review` goes on after it and is none.
+static YOUR_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:your|tu|seu|dein|ihr)\s+(?:\S+\s+){0,2}(?:code|código|pin)(?:\W*$|\s+(?:for|from|to)\b)",
+        r"|ваш\w*\s+(?:\S+\s+)?код(?:\s+\S+)?\W*$"
+    ))
+    .expect("static regex")
+});
+static OTHER_CODE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:discount|promo\w*|coupon|voucher|referral|gift|reward|invit\w*|qr|bar|source|zip|postal|area|country|tax|order|booking|tracking|sample|first)\b|скидк|промо|купон|заказ|товар",
+    )
     .expect("static regex")
 });
 /// The number such a letter opens with.
@@ -329,7 +342,8 @@ impl Known {
         // the subject is the line above the body
         let mut found = secrets_in(&format!("{subject}\n{body}"), keep);
         if !keep.contains(&"login-code")
-            && CODE_SUBJECT.is_match(subject)
+            && (CODE_SUBJECT.is_match(subject)
+                || YOUR_CODE.is_match(subject) && !OTHER_CODE.is_match(subject))
             && let Some(c) = FIRST_NUMBER.captures(body)
             && !is_year(&c[1])
         {
@@ -378,7 +392,7 @@ pub(crate) fn mask_letter(
     let age = chrono::Utc::now().timestamp_millis() - date_ms;
     let subject = o.get("subject").and_then(|s| s.as_str()).unwrap_or("");
     let known = Known::of(subject, body, kept(age, reveal_once()));
-    for k in ["subject", "snippet", "attachments", "body"] {
+    for k in ["from", "subject", "snippet", "attachments", "body"] {
         if let Some(text) = o.get(k).and_then(|v| v.as_str()) {
             let text = match k {
                 "snippet" => known.hide_in_snippet(text),
@@ -401,6 +415,13 @@ pub(crate) fn masked_subject(
 ) -> rusqlite::Result<String> {
     let age = chrono::Utc::now().timestamp_millis() - date_ms;
     subject_without(db, account, id, subject, kept(age, reveal_once()))
+}
+
+/// A correspondent's name for a model server: a sender can carry a code in it, and no name needs
+/// a number that long.
+pub(crate) fn name_for_model(name: &str) -> String {
+    static RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{4,}").expect("static regex"));
+    RUN.replace_all(name, "[number]").into_owned()
 }
 
 /// `masked_subject` for a model server, which gets no code however fresh.
@@ -691,6 +712,7 @@ mod tests {
             "Your login code",
             "Your PIN",
             "Your code",
+            "Your Acme code",
             "OTP",
             "Ваш код",
             "Код для входа",
@@ -714,6 +736,14 @@ mod tests {
         ] {
             assert_eq!(shown(subject, body), body, "{subject}");
         }
+    }
+
+    #[test]
+    fn a_code_in_the_name_of_the_sender_is_masked() {
+        let hit = serde_json::json!({"from": "482915 <a@x.org>", "subject": "Hello"});
+        let mut hit = hit.as_object().unwrap().clone();
+        assert!(super::mask_letter(&mut hit, "Your code is 482915.", 0));
+        assert_eq!(hit["from"], "[redacted:login-code] <a@x.org>");
     }
 
     #[test]

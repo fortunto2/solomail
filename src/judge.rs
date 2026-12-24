@@ -236,7 +236,11 @@ pub fn messages(
         // looks like one
         let known = crate::secrets::Known::of(&subject, &body, &[]);
         let body: String = known.hide_in(&body).chars().take(1500).collect();
-        let state = format!("{head}\nSubject: {}\n\n{body}", known.hide_in(&subject));
+        let state = format!(
+            "{}\nSubject: {}\n\n{body}",
+            known.hide_in(&head),
+            known.hide_in(&subject)
+        );
         todo.push((account.clone(), id.clone(), state));
     }
     let (got, failed) = each(&todo, |(account, id, state)| {
@@ -285,6 +289,7 @@ pub fn people(db: &Connection, judge: &Judge, n: usize) -> Result<(usize, usize)
             })?
             .collect::<rusqlite::Result<_>>()?;
         let subjects = subjects.join(" | ");
+        let name = crate::secrets::name_for_model(&name);
         let state = format!("Correspondent: {name} <{email}>\nRecent subjects: {subjects}");
         todo.push((email, state));
     }
@@ -369,12 +374,17 @@ mod tests {
         };
         crate::store::upsert(&store.db, "work", &m).unwrap();
         // codes only by what the other half of the letter says
-        for (id, subject, body) in [
-            ("pin", "Your PIN", "571204 is it. Do not share."),
-            ("bare", "630718", "Your code is 630718."),
+        for (id, from, subject, body) in [
+            ("pin", "Bank", "Your PIN", "571204 is it. Do not share."),
+            ("bare", "Shop", "630718", "Your code is 630718."),
+            ("name", "749036", "Hello", "Your code is 749036."),
         ] {
             let m = Message {
                 id: id.into(),
+                from: vec![Addr {
+                    name: from.into(),
+                    email: format!("{id}@x.org"),
+                }],
                 subject: subject.into(),
                 body: body.into(),
                 ..m.clone()
@@ -383,8 +393,8 @@ mod tests {
         }
         crate::graph::refresh(&mut store).unwrap();
         let out = sent(|j| {
-            let keys = ["m1", "pin", "bare"].map(|id| ("work".to_string(), id.to_string()));
-            assert_eq!(messages(&store.db, j, &keys).unwrap(), (3, 0));
+            let keys = ["m1", "pin", "bare", "name"].map(|id| ("work".to_string(), id.to_string()));
+            assert_eq!(messages(&store.db, j, &keys).unwrap(), (4, 0));
             assert_eq!(people(&store.db, j, 5).unwrap().1, 0);
             j.injection(&m.body).unwrap();
         });
@@ -392,7 +402,7 @@ mod tests {
             out.contains("Hello, sign in") && out.contains("Correspondent"),
             "{out}"
         );
-        for secret in ["482915", "571204", "630718", "Zx81Kq0p", "Hy72"] {
+        for secret in ["482915", "571204", "630718", "749036", "Zx81Kq0p", "Hy72"] {
             assert!(!out.contains(secret), "{secret}: {out}");
         }
     }

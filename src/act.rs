@@ -308,11 +308,16 @@ impl Journal {
     }
 }
 
-/// An archive or a trash names letters, whichever way it went; without any, part of it is lost.
+/// An archive or a trash names letters, whichever way it went; without any, or with a list that
+/// holds something else, part of it is lost.
 fn says_what(e: &Value) -> bool {
     let changes = e["action"] == "archive" || e["action"] == "trash";
-    let lists = ["ids", "intended", "missing", "untouched"];
-    !changes || lists.iter().any(|k| e[k].is_array())
+    let mut lists = ["ids", "intended", "missing", "untouched"]
+        .iter()
+        .filter_map(|k| e[k].as_array())
+        .peekable();
+    let named = !changes || lists.peek().is_some();
+    named && lists.flatten().all(Value::is_string)
 }
 
 /// The archives and trashes of the log in order, less what was undone.

@@ -139,9 +139,9 @@ impl Inbound for Api {
         // An answer without its rows is not an empty box: the listing would end there for good.
         let rows = v["data"].as_array().cloned();
         let rows = rows.context("GET /emails/receiving: no list of emails in the answer")?;
-        let more = match &v["has_more"] {
-            Value::Null => false,
-            more => more
+        let more = match v.get("has_more") {
+            None => false,
+            Some(more) => more
                 .as_bool()
                 .context("GET /emails/receiving: has_more is neither true nor false")?,
         };
@@ -527,6 +527,7 @@ mod tests {
                 (200, "{\"data\": []}"),
                 (200, "{}"),
                 (200, "{\"data\": [], \"has_more\": \"true\"}"),
+                (200, "{\"data\": [], \"has_more\": null}"),
             ] {
                 let r = tiny_http::Response::from_string(body).with_status_code(status);
                 server.recv().unwrap().respond(r).unwrap();
@@ -542,6 +543,7 @@ mod tests {
         assert_eq!(api.page(None).unwrap(), (vec![], false));
         assert!(api.page(None).is_err(), "no rows is not an empty box");
         assert!(api.page(None).is_err(), "this may not be the last page");
+        assert!(api.page(None).is_err(), "nor may this");
         served.join().unwrap();
     }
 }

@@ -440,8 +440,12 @@ const RAW_TEXT: &[&str] = &[
 /// The next attribute of a tag, as a browser reads it: its name, then its value in either quote
 /// or in none.
 static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^[\s/]*([^\s/>][^\s/>=]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"'][^\s>]*)))?"#)
-        .expect("static regex")
+    // [:space:] is the white space of HTML and not of Unicode: a no-break space belongs to a value
+    Regex::new(concat!(
+        r"^[[:space:]/]*([^[:space:]/>][^[:space:]/>=]*)",
+        r#"(?:[[:space:]]*=[[:space:]]*(?:"([^"]*)"|'([^']*)'|([^[:space:]>"'][^[:space:]>]*)))?"#
+    ))
+    .expect("static regex")
 });
 
 /// The text a person reads: markup turned into text (links kept as `text (url)`), stray
@@ -528,7 +532,7 @@ fn inline_links(html: &str) -> String {
             continue;
         }
         let name = &name[..name
-            .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
             .unwrap_or(name.len())];
         let (mut at, mut url) = (name_at + name.len(), None);
         // the tag without its address, which the layout would mark with brackets of its own
@@ -751,6 +755,8 @@ mod tests {
             format!("<div title='{bank}'></div>"),
             format!("<style>/* {bank} */ .x{{color:red}}</style>"),
             bank.to_string(),
+            // a no-break space does not end the value it is in
+            "<a data-x=1\u{a0}href=https://bank.example href=https://evil.example/x>Pay</a>".into(),
         ] {
             let html = format!("<p>Hi</p>{before}<a href=https://evil.example/x>Pay</a>");
             let out = readable(&html);

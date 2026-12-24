@@ -114,13 +114,16 @@ pub fn run(raw: &[String]) -> Result<()> {
     done
 }
 
-/// The options of the commands that change mail; None for a command that only reads.
-fn takes(command: &str) -> Option<&'static [&'static str]> {
+/// The options of the commands that change mail and how many words they read; None for a command
+/// that only reads.
+fn takes(command: &str) -> Option<(&'static [&'static str], usize)> {
+    const QUERY: usize = usize::MAX;
     Some(match command {
-        "apply" => &["account", "plan", "yes", "json"],
-        "archive" | "trash" | "keep" => &["account", "limit", "yes", "json"],
-        "undo" => &["account", "yes", "json"],
-        "unsubscribe" => &["account", "days", "limit", "yes", "json"],
+        "apply" => (&["account", "plan", "yes", "json"], 1),
+        "archive" | "trash" => (&["account", "limit", "yes", "json"], QUERY),
+        "keep" => (&["account", "limit", "yes", "json"], 0),
+        "undo" => (&["account", "yes", "json"], 0),
+        "unsubscribe" => (&["account", "days", "limit", "yes", "json"], QUERY),
         _ => return None,
     })
 }
@@ -137,8 +140,8 @@ fn dispatch(raw: &[String]) -> Result<()> {
         return crate::send::send(&Args::parse_send(&raw[1..])?);
     }
     let a = Args::parse(&raw[1..])?;
-    if let Some(takes) = takes(sub) {
-        a.only(sub, takes)?;
+    if let Some((takes, words)) = takes(sub) {
+        a.only(sub, takes, words)?;
     }
     match sub.as_str() {
         "inbox" => crate::tidy::inbox(&a),

@@ -394,14 +394,18 @@ fn a_dead_unsubscribe_link_stops_nothing_and_nobody_is_asked_twice() {
     assert_eq!(posts(&d.calls()), ["post https://a.example/u"]);
 }
 
-/// The plan showed the mail of one box; a newer letter of the sender in another is not in it.
+/// The plan showed the mail of one box; a newer letter of the sender, in another box or of
+/// another list in the same one, is not in it.
 #[test]
-fn a_plan_unsubscribes_in_the_account_it_showed() {
+fn a_plan_unsubscribes_by_the_letters_it_showed() {
     let d = Desk::new();
     newsletters(&d);
-    d.add("l2f/z", "noreply@a.example", "News", &["INBOX"], 0);
-    let other = "https://other.example/u".to_string();
-    d.mail.lock().unwrap().links.insert("z".into(), other);
+    for at in ["l2f/z", "rs/y"] {
+        d.add(at, "noreply@a.example", "News", &["INBOX"], 0);
+        let id = at.split_once('/').unwrap().1.to_string();
+        let other = "https://other.example/u".to_string();
+        d.mail.lock().unwrap().links.insert(id, other);
+    }
     d.run(&["unsubscribe", "--yes"], tidy::apply_with).unwrap();
     let calls = d.calls();
     assert!(
@@ -435,6 +439,9 @@ fn an_option_a_command_does_not_take_stops_it() {
         "archive from:acme.org --plan abc --yes",
         "trash from:acme.org --days 3 --yes",
         "keep --plan abc --yes",
+        "keep account:rs --yes",
+        "undo account:rs --yes",
+        "apply all account:rs --yes",
         "undo -n 1 --yes",
         "unsubscribe a@acme.org --plan abc --yes",
         "apply all -n 1 --yes",

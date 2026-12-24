@@ -161,12 +161,17 @@ fn a_trash_that_broke_off_is_undone_as_far_as_it_got() {
 fn an_entry_that_names_no_letters_is_damaged_and_not_passed_over() {
     let mut d = Desk::new(&["rs/old"]);
     d.run(Action::Archive, 0..1).whole().unwrap();
-    let journal = Journal::at(d.log());
-    journal
-        .log(&json!({"action": "trash", "account": "rs", "run": "r2"}))
-        .unwrap();
-    let e = journal.last_run(None).unwrap_err().to_string();
-    assert!(e.contains("line 3") && e.contains("damaged"), "{e}");
+    let whole = std::fs::read_to_string(d.log()).unwrap();
+    for lost in [
+        json!({"action": "trash", "account": "rs", "run": "r2"}),
+        json!({"action": "trash", "account": "rs", "run": "r2", "ids": [null]}),
+    ] {
+        std::fs::write(d.log(), &whole).unwrap();
+        let journal = Journal::at(d.log());
+        journal.log(&lost).unwrap();
+        let e = journal.last_run(None).unwrap_err().to_string();
+        assert!(e.contains("line 3") && e.contains("damaged"), "{e}");
+    }
 }
 
 #[test]

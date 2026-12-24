@@ -31,15 +31,22 @@ pub(super) fn body(m: &mail_parser::Message) -> String {
     format!("{html}\n\n--- The plain-text version of this letter says: ---\n{plain}")
 }
 
-/// The words of a text, less what a mail client writes for a link or a picture in plain text.
+/// The words of a text, less what a mail client writes for a link, a picture or bold in plain
+/// text. A number keeps its signs: `$1.00` is not `$1,00`, nor `-$100` a hundred.
 fn words_of(text: &str) -> Vec<String> {
     static MARKS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"<(?:https?://|mailto:)[^>]*>|\[image: [^\]]*\]").expect("static regex")
     });
-    MARKS
-        .replace_all(text, " ")
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    let text = MARKS.replace_all(text, " ").replace('*', "").to_lowercase();
+    let mut out = Vec::new();
+    for word in text.split_whitespace() {
+        if word.contains(char::is_numeric) || "-−–+%$€£¥₽₺₴₹".contains(word) {
+            let whole = word.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            out.push(whole.to_string());
+        } else {
+            let parts = word.split(|c: char| !c.is_alphanumeric());
+            out.extend(parts.filter(|w| !w.is_empty()).map(String::from));
+        }
+    }
+    out
 }
