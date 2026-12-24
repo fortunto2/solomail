@@ -433,7 +433,7 @@ static CSS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static regex")
 });
 static LINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)<a\b[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a\s*>"#)
+    Regex::new(r#"(?is)<a\b[^>]*?href\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'>]+))[^>]*>(.*?)</a\s*>"#)
         .expect("static regex")
 });
 
@@ -493,8 +493,12 @@ pub fn short_links(text: &str) -> String {
 /// Each link as `text (url)`, its inner markup dropped.
 fn inline_links(html: &str) -> String {
     LINK.replace_all(html, |c: &regex::Captures| {
-        let text = TAG.replace_all(&c[2], " ").trim().to_string();
-        let url = &c[1];
+        let text = TAG.replace_all(&c[4], " ").trim().to_string();
+        let url = c
+            .get(1)
+            .or(c.get(2))
+            .or(c.get(3))
+            .map_or("", |m| m.as_str());
         if text.is_empty() || text == url || url.starts_with("mailto:") {
             format!(" {text} ")
         } else {
