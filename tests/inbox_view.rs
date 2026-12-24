@@ -285,3 +285,33 @@ fn a_letter_that_matters_is_listed_at_any_age() {
     assert_eq!(v["important_older"]["messages"], 1);
     assert_eq!(list(&v["important_older"]["newest"]), ["tax-10"]);
 }
+
+#[test]
+fn a_login_code_in_a_subject_is_masked_in_the_view_and_the_plan() {
+    let mut b = Box_::new();
+    let code = "Your verification code is 482915";
+    b.add(Letter(
+        "bank",
+        "Bank <ann@bank.example>",
+        code,
+        &["INBOX"],
+        0,
+        PLAIN,
+    ));
+    b.add(Letter(
+        "shop",
+        "Shop <noreply@shop.example>",
+        code,
+        &["INBOX"],
+        0,
+        PLAIN,
+    ));
+    let v = b.view(3);
+    assert_eq!(v["important"][0]["id"], "bank");
+    let plan = std::fs::read_to_string(inbox::plan_path()).unwrap();
+    assert!(plan.contains("\"shop\""), "{plan}");
+    for shown in [v.to_string(), plan] {
+        assert!(!shown.contains("482915"), "{shown}");
+        assert!(shown.contains("Your verification code is ["), "{shown}");
+    }
+}

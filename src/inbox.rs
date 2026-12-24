@@ -407,9 +407,21 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             waiting,
         });
     }
-
     mark_open(db, &mut out)?;
+    mask_subjects(&mut out);
     Ok(out)
+}
+
+/// Codes and login links leave the subjects once nothing needs the raw text any more, so the
+/// view, the saved plan and the `keep` report show what a search hit shows (secrets::mask).
+fn mask_subjects(items: &mut [Item]) {
+    let (now, reveal) = (
+        chrono::Utc::now().timestamp_millis(),
+        crate::secrets::reveal_minutes(),
+    );
+    for it in items {
+        it.subject = crate::secrets::mask(&it.subject, it.date_ms, now, reveal).into_owned();
+    }
 }
 
 /// What a sender's own letters say about it.
