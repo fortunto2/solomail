@@ -29,7 +29,11 @@ fn letter(id: &str, from: &str, subject: &str, body: &str) -> Message {
 
 /// An index holding `letters`, and an accounts file beside it.
 fn index(dir: &Path, letters: &[Message]) {
-    std::fs::write(dir.join("accounts.toml"), "[accounts.work]\ngws = \"/nonexistent\"\n").unwrap();
+    std::fs::write(
+        dir.join("accounts.toml"),
+        "[accounts.work]\ngws = \"/nonexistent\"\n",
+    )
+    .unwrap();
     let store = Store::open(&dir.join("mail.db")).unwrap();
     store.set_state("work", &Default::default()).unwrap();
     for m in letters {
@@ -60,12 +64,20 @@ fn solomail(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Value {
 #[test]
 fn reading_a_thread_asks_the_model_only_when_the_owner_turned_it_on() {
     let dir = tempfile::tempdir().unwrap();
-    let m = letter("m1", "doctor@clinic.example", "Results", "Your test results are ready.");
+    let m = letter(
+        "m1",
+        "doctor@clinic.example",
+        "Results",
+        "Your test results are ready.",
+    );
     index(dir.path(), &[m]);
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let base = format!("http://{}", server.server_addr().to_ip().unwrap());
     let asked = |guard: &[(&str, &str)]| {
-        let mut env = vec![("TYPESAFE_BASE_URL", base.as_str()), ("TYPESAFE_API_KEY", "k")];
+        let mut env = vec![
+            ("TYPESAFE_BASE_URL", base.as_str()),
+            ("TYPESAFE_API_KEY", "k"),
+        ];
         env.extend(guard);
         std::thread::scope(|s| {
             let run = s.spawn(|| solomail(dir.path(), &["thread", "m1"], &env));
@@ -101,8 +113,18 @@ fn a_search_snippet_never_carries_a_login_link_or_a_code() {
     link.snippet = "Open the door".into();
     // the 16-word fragment around "giraffe" starts past the word "code"
     let far = "is the one you asked us for just now 482915 thanks from all of us the giraffe team, see you";
-    let code = letter("m2", "hi@bank.example", "Hello", &format!("Your code {far}"));
-    let plain = letter("m3", "ann@x.example", "Lunch", "Shall we meet the penguin at noon?");
+    let code = letter(
+        "m2",
+        "hi@bank.example",
+        "Hello",
+        &format!("Your code {far}"),
+    );
+    let plain = letter(
+        "m3",
+        "ann@x.example",
+        "Lunch",
+        "Shall we meet the penguin at noon?",
+    );
     index(dir.path(), &[link, code, plain]);
     let hit = |q: &str| solomail(dir.path(), &["search", q], &[]).to_string();
     let v = hit("login");
@@ -110,7 +132,10 @@ fn a_search_snippet_never_carries_a_login_link_or_a_code() {
     let v = hit("giraffe");
     assert!(v.contains("m2") && !v.contains("482915"), "{v}");
     let v = hit("penguin");
-    assert!(v.contains("[penguin]"), "an ordinary letter keeps its highlight: {v}");
+    assert!(
+        v.contains("[penguin]"),
+        "an ordinary letter keeps its highlight: {v}"
+    );
 }
 
 #[test]
@@ -173,7 +198,12 @@ fn a_search_hit_carries_the_tier_the_owners_rules_set() {
     let dir = tempfile::tempdir().unwrap();
     index(
         dir.path(),
-        &[letter("m1", "tax@office.example", "Notice", "Please pay the levy.")],
+        &[letter(
+            "m1",
+            "tax@office.example",
+            "Notice",
+            "Please pay the levy.",
+        )],
     );
     let tier = || solomail(dir.path(), &["search", "levy"], &[])[0]["tier"].clone();
     assert_eq!(tier(), 4);

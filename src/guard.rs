@@ -122,10 +122,12 @@ fn font_px(style: &str, inherited: f64) -> f64 {
             Some(x * inherited)
         } else if let Some(x) = of("%") {
             Some(x / 100.0 * inherited)
-        } else if v.contains('(') || v.ends_with("small") || v.ends_with("large") {
+        } else if v.contains('(')
+            || ["small", "large", "medium", "initial"]
+                .iter()
+                .any(|k| v.ends_with(k))
+        {
             // calc(), var() and the size keywords: not hidden as far as we can tell
-            Some(BASE_PX)
-        } else if matches!(v, "medium" | "initial") {
             Some(BASE_PX)
         } else {
             length_px(v)
@@ -146,9 +148,9 @@ fn font_px(style: &str, inherited: f64) -> f64 {
 }
 
 /// Whether an inline style hides its element's text: display:none, visibility:hidden,
-/// mso-hide:all, opacity near 0, a zero max-height (preheaders), a
-/// zero box with overflow hidden, transparent text, text the colour of its own inline
-/// background, or a box moved off-screen. The style is read as declarations, so a hiding
+/// mso-hide:all, opacity near 0, a zero max-height (preheaders), a zero box with overflow
+/// hidden, transparent text, text the colour of its own inline background, or a box moved
+/// off-screen. The style is read as declarations, so a hiding
 /// property counts first, last, alone or with `!important`. White text alone is not here: it is
 /// legitimate on a dark button. Nor is a font size: a child can set its own (`mark_hidden`).
 pub fn hides(style: &str) -> bool {

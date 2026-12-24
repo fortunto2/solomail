@@ -304,8 +304,6 @@ pub fn people(db: &Connection, judge: &Judge, n: usize) -> Result<(usize, usize)
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read as _;
-
     use super::*;
     use crate::parse::{Addr, Message};
 
