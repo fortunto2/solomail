@@ -242,6 +242,22 @@ impl Journal {
     }
 }
 
+impl Journal {
+    /// When `sender` last took an unsubscribe for `account`. Older entries name no account and
+    /// stand for all of them.
+    pub fn unsubscribed(&self, sender: &str, account: &str) -> Result<Option<String>> {
+        let taken = |e: &Value| {
+            e["action"] == "unsubscribe"
+                && e["sender"] == sender
+                && (e["account"].is_null() || e["account"] == account)
+                && matches!(e["status"].as_u64(), Some(200..300))
+        };
+        let (entries, _) = self.entries()?;
+        let last = entries.iter().rev().find(|(_, e)| taken(e));
+        Ok(last.and_then(|(_, e)| e["at"].as_str().map(String::from)))
+    }
+}
+
 /// The archives and trashes of the log in order, less what was undone.
 fn changes(entries: &[Entry]) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
@@ -321,6 +337,12 @@ fn place(db: &Connection, account: &str, id: &str) -> Result<Option<String>> {
     Ok(labels.map(|l| String::from(if has_inbox(&l) { "INBOX" } else { "" })))
 }
 
+/// Whether the index has any mail of this account.
+pub fn has_mail(db: &Connection, account: &str) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM messages WHERE account = ?)";
+    Ok(db.query_row(sql, [account], |r| r.get(0))?)
+}
+
 fn has_inbox(labels: &[String]) -> bool {
     labels.iter().any(|l| l == "INBOX")
 }
@@ -384,7 +406,7 @@ impl Applied {
 }
 
 /// Apply `action` to `picks` through `api(account)`, writing each change to the journal as it
-/// happens.
+/// happens. An account that fails does not stop the others.
 pub fn apply(
     journal: &Journal,
     store: &mut Store,
@@ -396,7 +418,6 @@ pub fn apply(
     for (account, ids) in by_account(picks) {
         if let Err(e) = apply_to(journal, store, &account, &ids, action, api, &mut out) {
             out.failed.push((account, e));
-            break;
         }
     }
     out
@@ -623,13 +644,21 @@ pub fn unsubscribe_candidates(db: &Connection, days: i64, n: usize) -> Result<Ve
     Ok(out)
 }
 
-/// The newest message from `sender`: where to read its List-Unsubscribe header.
-pub fn latest_from(db: &Connection, sender: &str) -> Result<Option<(String, String)>> {
+/// The newest message from `sender` (in `account`, never in one of `except`): where to read its
+/// List-Unsubscribe header.
+pub fn latest_from(
+    db: &Connection,
+    sender: &str,
+    account: Option<&str>,
+    except: &[String],
+) -> Result<Option<(String, String)>> {
     Ok(db
         .query_row(
             "SELECT m.account, m.id FROM addrs a JOIN messages m ON m.rowid = a.msg
-             WHERE a.role = 'from' AND a.email = ? ORDER BY m.date_ms DESC LIMIT 1",
-            [sender],
+             WHERE a.role = 'from' AND a.email = ?1 AND (?2 IS NULL OR m.account = ?2)
+               AND m.account NOT IN (SELECT value FROM json_each(?3))
+             ORDER BY m.date_ms DESC LIMIT 1",
+            params![sender, account, json!(except).to_string()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
@@ -682,10 +711,16 @@ pub fn one_click(url: &str) -> Result<u16> {
     Ok(resp.status().as_u16())
 }
 
-pub fn log_unsubscribe(journal: &Journal, sender: &str, url: &str, status: u16) -> Result<()> {
+pub fn log_unsubscribe(
+    journal: &Journal,
+    account: &str,
+    sender: &str,
+    url: &str,
+    status: u16,
+) -> Result<()> {
     journal.log(
         &json!({"at": chrono::Utc::now().to_rfc3339(), "action": "unsubscribe",
-                "sender": sender, "url_host": url.split('/').nth(2).unwrap_or(""), "status": status}),
+                "account": account, "sender": sender, "url_host": url.split('/').nth(2).unwrap_or(""), "status": status}),
     )
 }
 

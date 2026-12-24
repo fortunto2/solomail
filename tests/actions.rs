@@ -129,9 +129,20 @@ impl Desk {
             }
             Ok(Box::new(Mailbox(mail.clone(), account.into())))
         };
+        let mail = self.mail.clone();
+        let post = move |url: &str| -> Result<u16> {
+            let mut mail = mail.lock().unwrap();
+            mail.calls.push(format!("post {url}"));
+            if mail.down.iter().any(|d| d == url) {
+                bail!("timed out");
+            }
+            Ok(200)
+        };
         let hands = Hands {
             journal: Journal::here(),
             writer: &writer,
+            reader: &writer,
+            post: &post,
         };
         let line: Vec<String> = line.iter().map(|w| w.to_string()).collect();
         command(&Args::parse(&line).unwrap(), &hands)
@@ -231,4 +242,92 @@ fn apply_does_the_plan_it_is_given_and_no_other_view() {
     assert!(format!("{e:#}").contains("--plan"), "{e:#}");
     d.run(&words, tidy::apply_with).unwrap();
     assert_eq!(d.calls(), ["archive rs/new"]);
+}
+
+#[test]
+fn one_account_that_fails_does_not_stop_the_others_and_mailroom_is_left_out() {
+    let d = Desk::new();
+    let promo = &["INBOX", "CATEGORY_PROMOTIONS"][..];
+    let letters = ["icloud/a", "l2f/b", "room/c", "rs/d"];
+    let config = d.dir.path().join("accounts.toml");
+    let more = "[accounts.icloud]\nimap = \"127.0.0.1\"\nemail = \"me@corp.example\"\n";
+    std::fs::write(&config, std::fs::read_to_string(&config).unwrap() + more).unwrap();
+    for at in letters {
+        d.add(at, "a@shop.example", "Sale", promo, 1);
+    }
+    d.mail.lock().unwrap().down.push("l2f".into());
+
+    let out = d.archive(&["from:shop.example", "--yes"]).unwrap();
+    assert_eq!((&out["matched"], &out["changed"]), (&3.into(), &2.into()));
+    assert_eq!(out["failed"][0]["account"], "l2f");
+    assert_eq!(d.calls(), ["archive icloud/a", "archive rs/d"]);
+    assert!(
+        d.archive(&["from:shop.example", "--yes", "--account", "room"])
+            .is_err()
+    );
+
+    // The same through a plan and through keep; the one that failed is still in the inbox.
+    d.add("rs/e", "a@shop.example", "Sale", promo, 1);
+    solomail::inbox::view(&d.store().db, 3, chrono::Utc::now().timestamp_millis()).unwrap();
+    assert!(d.run(&["all", "--yes"], tidy::apply_with).is_err());
+    assert_eq!(d.calls(), ["archive rs/e"]);
+    d.add("rs/f", "a@shop.example", "Sale", promo, 1);
+    let _ = d.run(&["--yes"], tidy::keep_with);
+    assert_eq!(d.calls(), ["archive rs/f"]);
+
+    // One undo for the first command brings back both of its accounts.
+    for _ in 0..3 {
+        d.run(&["--yes"], tidy::undo_with).unwrap();
+    }
+    assert_eq!(d.calls()[2..], ["inbox icloud/a", "inbox rs/d"]);
+}
+
+/// Mail of three newsletters with a one-click link each, and the owner's view of it.
+fn newsletters(d: &Desk) {
+    for who in ["a", "b", "c"] {
+        for i in 0..4 {
+            let id = format!("{who}{i}");
+            let from = format!("noreply@{who}.example");
+            d.add(&format!("rs/{id}"), &from, "News", &["INBOX", "UNREAD"], i);
+            let link = format!("https://{who}.example/u");
+            d.mail.lock().unwrap().links.insert(id, link);
+        }
+    }
+    solomail::inbox::view(&d.store().db, 30, chrono::Utc::now().timestamp_millis()).unwrap();
+}
+
+#[test]
+fn a_dead_unsubscribe_link_stops_nothing_and_nobody_is_asked_twice() {
+    let d = Desk::new();
+    newsletters(&d);
+    d.mail
+        .lock()
+        .unwrap()
+        .down
+        .push("https://b.example/u".into());
+    let e = d
+        .run(&["unsubscribe", "--yes"], tidy::apply_with)
+        .unwrap_err();
+    assert!(e.to_string().contains("noreply@b.example"), "{e:#}");
+    let calls = d.calls();
+    let posts = |calls: &[String]| {
+        let posts = calls.iter().filter(|c| c.starts_with("post "));
+        posts.cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(posts(&calls).len(), 3);
+    assert_eq!(
+        calls.last().unwrap().matches(',').count(),
+        11,
+        "all archived: {calls:?}"
+    );
+
+    // New mail from them, a new plan: only the sender that did not answer is asked again.
+    d.mail.lock().unwrap().down.clear();
+    newsletters(&d);
+    d.run(&["unsubscribe", "--yes"], tidy::apply_with).unwrap();
+    assert_eq!(posts(&d.calls()), ["post https://b.example/u"]);
+    // Asked for by name, it is done again.
+    d.run(&["noreply@a.example", "--yes"], tidy::unsubscribe_with)
+        .unwrap();
+    assert_eq!(posts(&d.calls()), ["post https://a.example/u"]);
 }

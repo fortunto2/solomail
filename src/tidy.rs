@@ -2,6 +2,8 @@
 //! apply, archive, trash, undo, unsubscribe, judge, auth. Every change shows
 //! itself first and needs `--yes`.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
@@ -19,11 +21,25 @@ fn writer(account: &str) -> Result<Box<dyn GmailWrite>> {
     Ok(Box::new(Google::connect_write(&acct)?))
 }
 
-/// What a command changes mail with: the journal it writes, and a mailbox to write to. The
-/// tests give their own.
+/// A mailbox to read headers from.
+fn reader(account: &str) -> Result<Box<dyn GmailWrite>> {
+    let acct = crate::pick(Some(account))?.remove(0);
+    Ok(match acct.imap {
+        Some(_) => Box::new(crate::imap::Writer::connect(&acct)?),
+        None => Box::new(Google::connect(&acct)?),
+    })
+}
+
+/// A mailbox by its account's name.
+type Open<'a> = &'a dyn Fn(&str) -> Result<Box<dyn GmailWrite>>;
+
+/// What a command changes mail with: the journal it writes, a mailbox to write to and one to
+/// read headers from, and the one-click POST with its HTTP status. The tests give their own.
 pub struct Hands<'a> {
     pub journal: Journal,
-    pub writer: &'a dyn Fn(&str) -> Result<Box<dyn GmailWrite>>,
+    pub writer: Open<'a>,
+    pub reader: Open<'a>,
+    pub post: &'a dyn Fn(&str) -> Result<u16>,
 }
 
 impl Hands<'_> {
@@ -31,8 +47,37 @@ impl Hands<'_> {
         Self {
             journal: Journal::here(),
             writer: &writer,
+            reader: &reader,
+            post: &act::one_click,
         }
     }
+}
+
+/// What went wrong in a command that goes on after a failure: said at once, and the command's
+/// error in the end.
+#[derive(Default)]
+struct Trouble(Vec<(String, anyhow::Error)>);
+
+impl Trouble {
+    fn add(&mut self, what: &str, e: anyhow::Error) {
+        crate::approve::note(&format!("{what}: {e:#}"));
+        self.0.push((what.to_string(), e));
+    }
+
+    fn end(self) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let what: Vec<&str> = self.0.iter().map(|(what, _)| what.as_str()).collect();
+        bail!("not everything was done, see above: {}", what.join(", "))
+    }
+}
+
+/// Accounts nothing can be changed in (Mailroom): their mail is in no action.
+fn read_only() -> Result<Vec<String>> {
+    let all = crate::accounts()?.into_iter();
+    let locked = all.filter(|a| a.mailroom.is_some());
+    Ok(locked.map(|a| a.name).collect())
 }
 
 fn show_picks(picks: &[Pick], n: usize) {
@@ -60,8 +105,16 @@ fn picks_text(picks: &[Pick], n: usize) -> String {
     out.join("\n")
 }
 
+/// A sender to unsubscribe from, and the letter whose header says how.
+struct Target {
+    sender: String,
+    account: String,
+    id: String,
+}
+
 /// Unsubscribing tells each sender: one window for the whole list.
-fn approve_unsubscribe(senders: &[String]) -> Result<bool> {
+fn approve_unsubscribe(targets: &[Target]) -> Result<bool> {
+    let senders: Vec<&str> = targets.iter().map(|t| t.sender.as_str()).collect();
     let body = format!(
         "One-click unsubscribe (RFC 8058) from:\n\n{}",
         senders.join("\n")
@@ -217,11 +270,10 @@ pub fn apply(a: &Args) -> Result<()> {
     apply_with(a, &Hands::real())
 }
 
-/// Do what a view suggested: the view `--plan` names, or the owner's own newest one.
+/// Do what a view suggested: the view `--plan` names, or the owner's own newest one. A group,
+/// an account or a sender that fails does not stop the rest.
 pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
-    let group = a
-        .arg(0, "a group from the inbox plan (or `all`)")?
-        .to_string();
+    let group = a.arg(0, "a group from the inbox plan (or `all`)")?;
     let plan = crate::inbox::plan(a.val("plan"))?;
     let names: Vec<String> = if group == "all" {
         plan["groups"]
@@ -229,9 +281,11 @@ pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default()
     } else {
-        vec![group]
+        vec![group.to_string()]
     };
+    let locked = read_only()?;
     let mut store = Store::open(&crate::db_path())?;
+    let mut trouble = Trouble::default();
     for name in names {
         let (g, age) = crate::inbox::plan_group(&store.db, &plan, &name)?;
         if age > 24 * 60 {
@@ -240,12 +294,6 @@ pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
                 age / 60
             );
         }
-        let picks: Vec<Pick> = g["picks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(Pick::from_hit)
-            .collect();
         println!("── {name} (plan {} made {age} min ago)", s(&plan, "id"));
         if g["dropped"].as_u64().unwrap_or(0) > 0 {
             println!(
@@ -253,29 +301,63 @@ pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
                 g["dropped"]
             );
         }
+        let mine: Vec<&Value> = (g["picks"].as_array().into_iter().flatten())
+            .filter(|p| !locked.iter().any(|l| p["account"] == **l))
+            .collect();
         if g["unsubscribe"] == true {
-            let mut senders: Vec<String> = g["picks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p["email"].as_str().map(String::from))
-                .collect();
-            senders.sort();
-            senders.dedup();
-            let yes = a.on("yes") && !senders.is_empty() && approve_unsubscribe(&senders)?;
-            if a.on("yes") && !senders.is_empty() && !yes {
-                println!("  unsubscribe not approved in the window: skipped");
-            }
-            for sender in &senders {
-                unsubscribe_one(h, &store, sender, yes)?;
+            let senders: BTreeSet<&str> = mine.iter().filter_map(|p| p["email"].as_str()).collect();
+            if let Err(e) = unsubscribe_all(h, &store, &senders, a.on("yes"), &mut trouble) {
+                trouble.add("unsubscribe", e);
             }
         }
+        let picks: Vec<Pick> = mine.into_iter().map(Pick::from_hit).collect();
         let action = if g["action"] == "trash" {
             Action::Trash
         } else {
             Action::Archive
         };
-        act_on(h, &mut store, &picks, action, a.on("yes"))?;
+        if let Err(e) = act_on(h, &mut store, &picks, action, a.on("yes")) {
+            trouble.add(&name, e);
+        }
+    }
+    trouble.end()
+}
+
+/// Unsubscribe from these senders, less those that took one already, or say what is there.
+fn unsubscribe_all(
+    h: &Hands,
+    store: &Store,
+    senders: &BTreeSet<&str>,
+    yes: bool,
+    trouble: &mut Trouble,
+) -> Result<()> {
+    let locked = read_only()?;
+    let mut targets = Vec::new();
+    for sender in senders {
+        let Some((account, id)) = act::latest_from(&store.db, sender, None, &locked)? else {
+            println!("  {sender}: no message from them in the index");
+            continue;
+        };
+        if let Some(at) = h.journal.unsubscribed(sender, &account)? {
+            println!(
+                "  {sender}: unsubscribed at {at}, not asked again (`solomail unsubscribe {sender} --yes` does)"
+            );
+            continue;
+        }
+        targets.push(Target {
+            sender: sender.to_string(),
+            account,
+            id,
+        });
+    }
+    if yes && !targets.is_empty() && !approve_unsubscribe(&targets)? {
+        println!("  unsubscribe not approved in the window: skipped");
+        return Ok(());
+    }
+    for t in &targets {
+        if let Err(e) = unsubscribe_one(h, t, yes) {
+            trouble.add(&t.sender, e);
+        }
     }
     Ok(())
 }
@@ -288,10 +370,16 @@ pub fn keep_report_path() -> std::path::PathBuf {
 /// `solomail keep [-n MAX] [--yes]`: hold every inbox to the owner's rule (inbox::keep_plan).
 /// Without --yes it shows what would go; with it, archives (logged, `undo` reverses it).
 pub fn keep(a: &Args) -> Result<()> {
-    let h = Hands::real();
+    keep_with(a, &Hands::real())
+}
+
+pub fn keep_with(a: &Args, h: &Hands) -> Result<()> {
     let max = a.num("limit", 10)?;
     let mut store = Store::open(&crate::db_path())?;
-    let (kept, gone) = crate::inbox::keep_plan(&store.db, max)?;
+    let (mut kept, mut gone) = crate::inbox::keep_plan(&store.db, max)?;
+    let locked = read_only()?;
+    kept.retain(|i| !locked.contains(&i.account));
+    gone.retain(|(i, _)| !locked.contains(&i.account));
     let mut groups: std::collections::BTreeMap<(&str, &str), usize> = Default::default();
     for (it, g) in &gone {
         *groups.entry((it.account.as_str(), *g)).or_default() += 1;
@@ -359,7 +447,7 @@ pub fn keep(a: &Args) -> Result<()> {
         by.entry(p.account.clone()).or_default().push(p);
     }
     for (acc, list) in by {
-        if let Err(e) = act_on(&h, &mut store, &list, Action::Archive, a.on("yes")) {
+        if let Err(e) = act_on(h, &mut store, &list, Action::Archive, a.on("yes")) {
             eprintln!("{acc}: {e:#}");
         }
     }
@@ -384,10 +472,23 @@ pub fn by_query_with(a: &Args, action: Action, h: &Hands) -> Result<Value> {
     // on its own first: with a condition added, an empty query would take the whole inbox
     crate::search::Query::parse_strict(&q, None, chrono::Utc::now().timestamp_millis())?;
     // archiving takes mail out of the inbox and undo puts it back there: nothing else is meant
-    let q = match action {
+    let mut q = match action {
         Action::Archive => format!("in:inbox {q}"),
         Action::Trash => q,
     };
+    let mut store = Store::open(&crate::db_path())?;
+    for name in read_only()? {
+        if a.val("account") == Some(name.as_str()) {
+            bail!("{name} is a Mailroom inbox, read-only: nothing changes there");
+        }
+        if act::has_mail(&store.db, &name)? {
+            let there = crate::select_at(&crate::db_path(), &q, Some(&name), 1);
+            if there.is_ok_and(|(hits, _)| !hits.is_empty()) {
+                crate::approve::note(&format!("{name} is read-only: its mail is left out"));
+            }
+            q.push_str(&format!(" -account:\"{name}\""));
+        }
+    }
     let (n, json, yes) = (a.num("limit", 500)?, a.on("json"), a.on("yes"));
     let (hits, more) = crate::select_at(&crate::db_path(), &q, a.val("account"), n)?;
     let picks: Vec<Pick> = hits.iter().map(Pick::from_hit).collect();
@@ -398,7 +499,6 @@ pub fn by_query_with(a: &Args, action: Action, h: &Hands) -> Result<Value> {
     }
     let mut out = json!({"action": action.name(), "matched": picks.len(), "limit": n, "more": more,
         "applied": false, "messages": picks.iter().map(Pick::json).collect::<Vec<_>>()});
-    let mut store = Store::open(&crate::db_path())?;
     if !yes || picks.is_empty() {
         if !json {
             act_on(h, &mut store, &picks, action, yes)?;
@@ -500,22 +600,15 @@ fn say_unrecorded(c: &act::Change) {
 }
 
 /// Read a sender's List-Unsubscribe and use its one-click URL (with `yes`).
-fn unsubscribe_one(h: &Hands, store: &Store, sender: &str, yes: bool) -> Result<()> {
-    let Some((account, id)) = act::latest_from(&store.db, sender)? else {
-        println!("  {sender}: no message from them in the index");
-        return Ok(());
-    };
-    let acct = crate::pick(Some(&account))?.remove(0);
-    let api: Box<dyn GmailWrite> = match acct.imap {
-        Some(_) => Box::new(crate::imap::Writer::connect(&acct)?),
-        None => Box::new(Google::connect(&acct)?),
-    };
-    let headers = api.headers(&id, &["List-Unsubscribe", "List-Unsubscribe-Post"])?;
+fn unsubscribe_one(h: &Hands, t: &Target, yes: bool) -> Result<()> {
+    let sender = &t.sender;
+    let api = (h.reader)(&t.account)?;
+    let headers = api.headers(&t.id, &["List-Unsubscribe", "List-Unsubscribe-Post"])?;
     let u = act::parse_unsubscribe(&headers);
     match (&u.one_click, yes) {
         (Some(url), true) => {
-            let status = act::one_click(url)?;
-            act::log_unsubscribe(&h.journal, sender, url, status)?;
+            let status = (h.post)(url)?;
+            act::log_unsubscribe(&h.journal, &t.account, sender, url, status)?;
             println!("  {sender}: one-click unsubscribe sent (HTTP {status})");
         }
         (Some(url), false) => println!(
@@ -532,17 +625,29 @@ fn unsubscribe_one(h: &Hands, store: &Store, sender: &str, yes: bool) -> Result<
 }
 
 pub fn unsubscribe(a: &Args) -> Result<()> {
-    let h = Hands::real();
+    unsubscribe_with(a, &Hands::real())
+}
+
+pub fn unsubscribe_with(a: &Args, h: &Hands) -> Result<()> {
     let store = graph_store()?;
     if let Some(sender) = a.pos.first() {
         let (email, _) = crate::graph::resolve(&store.db, sender)
             .or_else(|_| Ok::<_, anyhow::Error>((sender.to_lowercase(), String::new())))?;
-        let yes = a.on("yes") && approve_unsubscribe(std::slice::from_ref(&email))?;
+        let Some((account, id)) = act::latest_from(&store.db, &email, None, &read_only()?)? else {
+            println!("  {email}: no message from them in the index");
+            return Ok(());
+        };
+        let target = Target {
+            sender: email,
+            account,
+            id,
+        };
+        let yes = a.on("yes") && approve_unsubscribe(std::slice::from_ref(&target))?;
         if a.on("yes") && !yes {
             println!("Not approved in the window: nothing sent.");
             return Ok(());
         }
-        unsubscribe_one(&h, &store, &email, yes)?;
+        unsubscribe_one(h, &target, yes)?;
         if !a.on("yes") {
             println!("Run again with --yes to unsubscribe.");
         }
