@@ -49,6 +49,33 @@ fn only_a_submission_gmail_may_have_taken_is_marked() {
 }
 
 #[test]
+fn only_gmails_no_to_a_change_is_a_refusal() {
+    use crate::act::{GmailWrite, Refused};
+    let refused = |on: fn(usize) -> fake::Answer| {
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let (api, _) = fake::gmail(move |w, _| match w {
+            "POST token" => Some((404, Value::Null)),
+            _ => on(n.fetch_add(1, std::sync::atomic::Ordering::SeqCst)),
+        });
+        api.finish_within(Duration::from_secs(3));
+        let e = api.modify(&["a".into()], &[], &["INBOX"]).unwrap_err();
+        e.is::<Refused>()
+    };
+    assert!(refused(|_| Some((403, "insufficient".into()))));
+    assert!(refused(|_| Some((400, Value::Null))));
+    // No answer to trust, also when a no came after it: the first may have been taken.
+    assert!(!refused(|_| None));
+    assert!(!refused(|_| Some((503, Value::Null))));
+    assert!(!refused(|n| Some((
+        if n == 0 { 503 } else { 400 },
+        Value::Null
+    ))));
+    // No token, so nothing was asked.
+    let (api, _) = fake::gmail(|_, _| Some((400, Value::Null)));
+    assert!(api.trash("a").unwrap_err().is::<Refused>());
+}
+
+#[test]
 fn a_letter_gone_from_gmail_is_not_among_the_changed() {
     use crate::act::{GmailWrite, Partly};
     let ids = ["a".to_string(), "gone".to_string(), "b".to_string()];

@@ -304,14 +304,14 @@ pub struct Google {
     deadline: Mutex<Option<Instant>>,
 }
 
-/// On the error of a submission Gmail may have taken: it left here, and no answer to trust
-/// came back. An error without this mark means Gmail did not take it.
+/// On the error of a POST Gmail may have taken: it left here, once or more, and no answer to
+/// trust came back. An error without this mark means Gmail did not take it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MaybeSubmitted;
 
 impl std::fmt::Display for MaybeSubmitted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Gmail may have taken the submission")
+        f.write_str("Gmail may have taken it")
     }
 }
 
@@ -483,6 +483,15 @@ impl Google {
         self.call(Some(body), path, &[])
     }
 
+    /// A POST that changes mail: Gmail's no, or a request that never left, is a refusal.
+    fn change(&self, path: &str, body: &Value) -> Result<Option<Value>> {
+        self.post_json(path, body)
+            .map_err(|e| match e.is::<MaybeSubmitted>() {
+                true => e,
+                false => crate::act::refused(e),
+            })
+    }
+
     fn call(
         &self,
         body: Option<&Value>,
@@ -492,12 +501,12 @@ impl Google {
         // A timeout or 5xx can follow a successful submission. Replaying it
         // could deliver the same mail twice or create a second draft.
         let replayable = !matches!(path, "messages/send" | "drafts" | "drafts/send");
-        let unsure = |e: anyhow::Error| {
-            if replayable {
-                e
-            } else {
-                e.context(MaybeSubmitted)
-            }
+        // Whether an attempt left here and got no answer to trust. A no to a later one does
+        // not take it back.
+        let mut open = false;
+        let mark = |e: anyhow::Error, open: bool| match open && body.is_some() {
+            true => e.context(MaybeSubmitted),
+            false => e,
         };
         let mut force = false;
         // Gmail's last answer that led to a retry: a later timeout alone would hide it.
@@ -511,7 +520,7 @@ impl Google {
             let ready = self.token(force).and_then(|t| Ok((t, self.left()?)));
             let (token, left) = match ready {
                 Ok(ready) => ready,
-                Err(e) => return Err(after(e, refused)),
+                Err(e) => return Err(mark(after(e, refused), open)),
             };
             let sent = match body {
                 None => {
@@ -548,14 +557,17 @@ impl Google {
                 Ok(r) => r,
                 // A dropped connection or a timeout: the same backoff as a 5xx.
                 Err(e) if replayable => {
+                    open |= !never_left(&e);
                     if attempt < 5 && self.pause(500 << attempt) {
                         continue;
                     }
                     let e = self.left().err().unwrap_or_else(|| e.into());
-                    return Err(after(e, refused));
+                    return Err(mark(after(e, refused), open));
                 }
-                Err(e) if never_left(&e) => return Err(e.into()),
-                Err(e) => return Err(unsure(e.into())),
+                Err(e) => {
+                    let left = !never_left(&e);
+                    return Err(mark(e.into(), left));
+                }
             };
             let status = resp.status().as_u16();
             match status {
@@ -565,11 +577,11 @@ impl Google {
                         .with_config()
                         .limit(64 * 1024 * 1024)
                         .read_to_string()
-                        .map_err(|e| unsure(e.into()))?;
+                        .map_err(|e| mark(e.into(), true))?;
                     return Ok(Some(if text.trim().is_empty() {
                         Value::Null
                     } else {
-                        serde_json::from_str(&text).map_err(|e| unsure(e.into()))?
+                        serde_json::from_str(&text).map_err(|e| mark(e.into(), true))?
                     }));
                 }
                 404 => return Ok(None),
@@ -581,25 +593,25 @@ impl Google {
             }
             let text = resp.body_mut().read_to_string().unwrap_or_default();
             if status == 403 && text.to_ascii_lowercase().contains("insufficient") {
-                return Err(self.needs_write());
+                return Err(mark(self.needs_write(), open));
             }
             let retry = status == 429
                 || status >= 500
                 || (status == 403 && text.to_lowercase().contains("ratelimit"));
             let short: String = text.chars().take(300).collect();
             let e = anyhow::anyhow!("Gmail API {path}: HTTP {status}: {short}");
+            // A 4xx is Gmail's no. After anything else the submission may have gone through.
+            open |= !(400..500).contains(&status);
             if replayable && retry && attempt < 5 && self.pause(1000 << attempt) {
                 refused = Some(e);
                 continue;
             }
-            // A 4xx is Gmail's no. After anything else the submission may have gone through.
-            return Err(if (400..500).contains(&status) {
-                e
-            } else {
-                unsure(e)
-            });
+            return Err(mark(e, open));
         }
-        bail!("Gmail API {path}: gave up after retries")
+        Err(mark(
+            anyhow::anyhow!("Gmail API {path}: gave up after retries"),
+            open,
+        ))
     }
 
     fn must(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
@@ -728,11 +740,11 @@ impl crate::act::GmailWrite for Google {
             let mut body = serde_json::json!({"addLabelIds": add, "removeLabelIds": remove});
             let one = body.clone();
             body["ids"] = chunk.into();
-            match self.post_json("messages/batchModify", &body) {
+            match self.change("messages/batchModify", &body) {
                 Ok(Some(_)) => changed.extend_from_slice(chunk),
                 Ok(None) => {
                     for id in chunk {
-                        match self.post_json(&format!("messages/{id}/modify"), &one) {
+                        match self.change(&format!("messages/{id}/modify"), &one) {
                             Ok(Some(_)) => changed.push(id.clone()),
                             Ok(None) => {}
                             Err(e) => return Err(partly(e, changed)),
@@ -747,7 +759,7 @@ impl crate::act::GmailWrite for Google {
 
     fn trash(&self, id: &str) -> Result<bool> {
         Ok(self
-            .post_json(&format!("messages/{id}/trash"), &Value::Null)?
+            .change(&format!("messages/{id}/trash"), &Value::Null)?
             .is_some())
     }
 

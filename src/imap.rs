@@ -18,6 +18,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
+use crate::act::refused;
 use crate::parse::{Addr, BODY_CAP, Message, clip, html_entities, html_to_text, own_text};
 use crate::store::{self, State, Store, excluded};
 use crate::sync::Report;
@@ -713,53 +714,61 @@ impl Writer {
     /// on the phone) says the index is stale, and stops the change before it begins. Returns
     /// the ids moved, without those that were in the archive already.
     fn archive_all(&self, ids: &[String]) -> Result<Vec<String>> {
-        {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let (server, store) = &mut *guard;
-            let by_folder = placed(&store.db, &self.account, ids)?;
-            let mut gone: HashSet<&String> = ids.iter().collect();
-            for (folder, at) in &by_folder {
-                if *folder == self.archive {
-                    for id in at.uids.values() {
-                        gone.remove(id);
-                    }
-                    continue;
-                }
-                still_numbered(folder, at.validity, &server.session.examine(folder)?)?;
-                let there = server.session.uid_search(format!("UID {}", at.set()))?;
-                for (_, id) in at.uids.iter().filter(|(uid, _)| there.contains(uid)) {
+        self.all_there(ids).map_err(refused)?;
+        self.move_to(ids, &self.archive)
+    }
+
+    /// Whether every one of these is where the index has it. It only reads.
+    fn all_there(&self, ids: &[String]) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (server, store) = &mut *guard;
+        let by_folder = placed(&store.db, &self.account, ids)?;
+        let mut gone: HashSet<&String> = ids.iter().collect();
+        for (folder, at) in &by_folder {
+            if *folder == self.archive {
+                for id in at.uids.values() {
                     gone.remove(id);
                 }
+                continue;
             }
-            if !gone.is_empty() {
-                bail!(
-                    "{}: {} of {} letters are no longer where the index has them; nothing \
-                     archived, run `solomail sync` first",
-                    self.account,
-                    gone.len(),
-                    ids.len()
-                );
+            still_numbered(folder, at.validity, &server.session.examine(folder)?)?;
+            let there = server.session.uid_search(format!("UID {}", at.set()))?;
+            for (_, id) in at.uids.iter().filter(|(uid, _)| there.contains(uid)) {
+                gone.remove(id);
             }
         }
-        self.move_to(ids, &self.archive)
+        if !gone.is_empty() {
+            bail!(
+                "{}: {} of {} letters are no longer where the index has them; nothing \
+                 archived, run `solomail sync` first",
+                self.account,
+                gone.len(),
+                ids.len()
+            );
+        }
+        Ok(())
     }
 
     /// Move these messages to `dest`, wherever each is now. Returns the ids moved: unknown ids
     /// and those no longer in their folder are left out, and stay as they are in the index. An
-    /// error after some have moved carries them (`act::Partly`).
+    /// error after some have moved carries them (`act::Partly`), and one before the server took
+    /// a COPY is a refusal (`act::Refused`).
     fn move_to(&self, ids: &[String], dest: &str) -> Result<Vec<String>> {
         if !self.uidplus {
-            bail!("the IMAP server has no UIDPLUS: solomail cannot move mail there safely");
+            return Err(refused(anyhow!(
+                "the IMAP server has no UIDPLUS: solomail cannot move mail there safely"
+            )));
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (server, store) = &mut *guard;
-        let mut by_folder = placed(&store.db, &self.account, ids)?;
+        let mut by_folder = placed(&store.db, &self.account, ids).map_err(refused)?;
         by_folder.remove(dest);
         let s = &mut server.session;
         // All folders before the first change: a stop half-way would leave some mail moved.
         if by_folder.len() > 1 {
             for (folder, at) in &by_folder {
-                still_numbered(folder, at.validity, &s.examine(folder)?)?;
+                let now = s.examine(folder).map_err(refused)?;
+                still_numbered(folder, at.validity, &now).map_err(refused)?;
             }
         }
         let mut moved = Vec::new();
@@ -780,14 +789,20 @@ impl Writer {
         dest: &str,
         moved: &mut Vec<String>,
     ) -> Result<()> {
-        still_numbered(folder, at.validity, &s.select(folder)?)?;
-        let (data, _) = s.run(format!("UID COPY {} {}", at.set(), quoted(dest)))?;
+        let now = s.select(folder).map_err(refused)?;
+        still_numbered(folder, at.validity, &now).map_err(refused)?;
+        let copied = s.run(format!("UID COPY {} {}", at.set(), quoted(dest)));
+        let (data, _) = copied.map_err(|e| match e {
+            // the server's no: a COPY it does not take whole leaves nothing behind
+            imap::Error::No(_) | imap::Error::Bad(_) => refused(e),
+            e => e.into(),
+        })?;
         // A UID that is gone is not an error to COPY; COPYUID names those that were there.
         let Some((validity, pairs)) = copyuid(&String::from_utf8_lossy(&data)) else {
             if !s.uid_search(format!("UID {}", at.set()))?.is_empty() {
-                bail!(
+                return Err(refused(anyhow!(
                     "the server did not say which letters it copied to {dest}; none left {folder}"
-                );
+                )));
             }
             return Ok(());
         };

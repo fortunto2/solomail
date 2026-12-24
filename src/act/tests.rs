@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 use super::*;
 
 /// Every account's mailbox: letter -> where it is (INBOX, Trash, "" for archived), the letters
-/// whose calls fail, and what was asked.
+/// whose calls fail, those it refuses, and what was asked.
 #[derive(Default)]
 struct Mail {
     at: BTreeMap<String, String>,
     broken: HashSet<String>,
+    refuses: HashSet<String>,
     calls: Vec<String>,
 }
 
@@ -37,6 +38,9 @@ impl Boxes {
         m.calls.push(format!("{id} to {to:?}"));
         if m.broken.contains(id) {
             bail!("no connection");
+        }
+        if m.refuses.contains(id) {
+            return Err(refused(anyhow::anyhow!("read-only token")));
         }
         Ok(m.at.get_mut(id).map(|at| *at = to.into()).is_some())
     }
@@ -236,6 +240,27 @@ fn a_run_cut_off_before_any_change_is_not_passed_over_for_an_older_one() {
         ("".into(), "INBOX".into())
     );
     // Said once; the next undo is the archive's.
+    assert_eq!(d.undo()[0].back, ["old"]);
+}
+
+#[test]
+fn a_change_the_mailbox_refused_leaves_undo_to_the_one_before() {
+    let mut d = Desk::new(&["rs/old", "rs/a", "rs/b", "rs/c"]);
+    d.run(Action::Trash, 0..1).whole().unwrap();
+    d.mail.0.lock().unwrap().refuses.insert("b".into());
+    // Nothing changed, and that is known.
+    for action in [Action::Archive, Action::Trash] {
+        let done = d.run(action, 2..4);
+        assert_eq!((done.changed, done.failed.len()), (0, 1));
+        assert_eq!(Journal::at(d.log()).last_run(None).unwrap()[0].ids, ["old"]);
+    }
+    // Refused half-way: the letter before is undone, and nothing is said to be unknown.
+    for action in [Action::Archive, Action::Trash] {
+        assert_eq!(d.run(action, 1..4).changed, 1);
+        let u = d.undo().remove(0);
+        assert_eq!((u.change.action, u.back), (action, vec!["a".to_string()]));
+        assert!(u.change.unrecorded.is_empty());
+    }
     assert_eq!(d.undo()[0].back, ["old"]);
 }
 

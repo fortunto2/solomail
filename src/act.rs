@@ -50,6 +50,22 @@ pub(crate) fn partly(e: anyhow::Error, changed: Vec<String>) -> anyhow::Error {
     }
 }
 
+/// On the error of a change the mailbox refused: no letter was changed but those in `Partly`.
+/// An error without this mark leaves that open.
+#[derive(Debug)]
+pub struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("refused")
+    }
+}
+
+/// Mark an error as a refusal.
+pub(crate) fn refused(e: impl Into<anyhow::Error>) -> anyhow::Error {
+    e.into().context(Refused)
+}
+
 /// The letters a `modify` changed, whether it got through or broke off, and its error.
 fn changed(modified: Result<Vec<String>>) -> (Vec<String>, Result<()>) {
     match modified {
@@ -132,9 +148,10 @@ pub fn log_path() -> PathBuf {
 ///
 /// A run writes what it is about to change (`intended`) before the first call, then the `ids`
 /// that did change as they do, so a run that was cut off is still undone. `missing` are the
-/// letters the mailbox no longer has, `from` is where a trashed one was. An `undo` line names
-/// what it `undoes` and the ids it brought back. Entries from before run ids stand alone, one
-/// an account.
+/// letters the mailbox no longer has, `untouched` those it refused to change (`Refused`), so
+/// that a run that changed nothing is not the one to undo; `from` is where a trashed one was.
+/// An `undo` line names what it `undoes` and the ids it brought back. Entries from before run
+/// ids stand alone, one an account.
 pub struct Journal {
     path: PathBuf,
     run: String,
@@ -310,7 +327,7 @@ fn changes(entries: &[Entry]) -> Vec<Change> {
         }
         let c = &mut out[i];
         c.unrecorded.extend(strings(&e["intended"]));
-        for id in strings(&e["missing"]) {
+        for id in strings(&e["missing"]).chain(strings(&e["untouched"])) {
             c.unrecorded.remove(&id);
         }
         for id in strings(&e["ids"]) {
@@ -462,13 +479,16 @@ fn apply_to(
     match action {
         Action::Archive => {
             let (moved, ended) = changed(g.modify(ids, &[], &["INBOX"]));
-            // after an error the others are not known to be gone: they stay unrecorded
-            let missing = match ended {
-                Ok(()) => without(ids, &moved),
-                Err(_) => Vec::new(),
+            let rest = without(ids, &moved);
+            // after an error that is no refusal nobody knows about the rest: it stays unrecorded
+            let (missing, untouched) = match &ended {
+                Ok(()) => (rest, Vec::new()),
+                Err(e) if e.is::<Refused>() => (Vec::new(), rest),
+                Err(_) => (Vec::new(), Vec::new()),
             };
             out.changed += moved.len();
-            journal.change(action, account, json!({"ids": moved, "missing": missing}))?;
+            let done = json!({"ids": moved, "missing": missing, "untouched": untouched});
+            journal.change(action, account, done)?;
             out.missing.extend(missing);
             for id in &moved {
                 relabel_local(&store.db, account, id, &[], &["INBOX"])?;
@@ -476,9 +496,14 @@ fn apply_to(
             ended?;
         }
         Action::Trash => {
-            for id in ids {
+            for (i, id) in ids.iter().enumerate() {
                 let from = place(&store.db, account, id)?;
-                if g.trash(id)? {
+                let trashed = g.trash(id);
+                if trashed.as_ref().is_err_and(|e| e.is::<Refused>()) {
+                    // it stops here, so the letters after this one are as they were too
+                    journal.change(action, account, json!({"untouched": ids[i..]}))?;
+                }
+                if trashed? {
                     out.changed += 1;
                     journal
                         .change(action, account, json!({"ids": [id], "from": from}))

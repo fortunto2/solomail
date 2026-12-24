@@ -479,12 +479,38 @@ fn an_archive_with_a_letter_gone_from_the_inbox_changes_nothing() {
         "UID COPY 5,6 \"Archive\"" => "TAG OK [COPYUID 3 5 50] done\r\n",
         _ => "TAG OK done\r\n",
     });
+    let log = d.path().join("actions.jsonl");
+    let earlier = r#"{"at":"1","action":"trash","account":"icloud","ids":["four"]}"#;
+    std::fs::write(&log, format!("{earlier}\n")).unwrap();
     let (n, labels) = archive_both(&d, w);
     let e = format!("{:#}", n.expect_err("counted a letter that did not move"));
     assert!(e.contains("1 of 2 letters") && e.contains("sync"), "{e}");
     assert_eq!(labels, ["INBOX", "INBOX"]);
     let said = said.lock().unwrap();
     assert!(!said.iter().any(|c| c.starts_with("UID COPY")), "{said:?}");
+    // so the change to undo is still the one before it
+    let run = crate::act::Journal::at(log).last_run(None).unwrap();
+    assert_eq!((run.len(), &run[0].ids[..]), (1, &["four".into()][..]));
+}
+
+#[test]
+fn a_move_is_refused_until_the_server_takes_the_copy() {
+    use crate::act::{GmailWrite, Refused};
+    let refused = |answer: fn(&str) -> &'static str| {
+        let (_d, w, _) = writer(answer);
+        w.trash("five").unwrap_err().is::<Refused>()
+    };
+    assert!(refused(|_| "TAG NO not now\r\n"));
+    assert!(refused(|c| match c {
+        "SELECT \"INBOX\"" => INBOX_OPEN,
+        _ => "TAG NO over quota\r\n",
+    }));
+    // Copied, and then a no to taking it out of the inbox: that is not nothing.
+    assert!(!refused(|c| match c {
+        "SELECT \"INBOX\"" => INBOX_OPEN,
+        c if c.starts_with("UID COPY") => "TAG OK [COPYUID 3 5 50] done\r\n",
+        _ => "TAG NO not now\r\n",
+    }));
 }
 
 #[test]
