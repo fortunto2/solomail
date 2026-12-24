@@ -19,14 +19,54 @@ use crate::store::{self, Store, iso};
 
 /// The write side of the Gmail API, as narrow as the commands need.
 pub trait GmailWrite: Sync {
-    /// `messages.batchModify`, any number of ids.
-    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()>;
+    /// Add and remove labels on any number of letters. Returns the ids it really changed: a
+    /// letter that is gone is left out and does not stop the others. An error after some were
+    /// changed carries them (`Partly`).
+    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<Vec<String>>;
     /// `messages.trash`; false on 404.
     fn trash(&self, id: &str) -> Result<bool>;
     /// `messages.untrash`; false on 404.
     fn untrash(&self, id: &str) -> Result<bool>;
     /// `messages.get` format=metadata with only these headers.
     fn headers(&self, id: &str, names: &[&str]) -> Result<Vec<(String, String)>>;
+}
+
+/// On the error of a change that broke off: the letters it had changed by then.
+#[derive(Debug)]
+pub struct Partly(pub Vec<String>);
+
+impl std::fmt::Display for Partly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} letter(s) changed before it broke off", self.0.len())
+    }
+}
+
+/// Mark an error with the letters changed before it.
+pub(crate) fn partly(e: anyhow::Error, changed: Vec<String>) -> anyhow::Error {
+    match changed.is_empty() {
+        true => e,
+        false => e.context(Partly(changed)),
+    }
+}
+
+/// The letters a `modify` changed, whether it got through or broke off, and its error.
+fn changed(modified: Result<Vec<String>>) -> (Vec<String>, Result<()>) {
+    match modified {
+        Ok(ids) => (ids, Ok(())),
+        Err(e) => {
+            let ids = e.downcast_ref::<Partly>().map(|p| p.0.clone());
+            (ids.unwrap_or_default(), Err(e))
+        }
+    }
+}
+
+/// `ids` without those in `gone`.
+fn without(ids: &[String], gone: &[String]) -> Vec<String> {
+    let gone: HashSet<&String> = gone.iter().collect();
+    ids.iter()
+        .filter(|id| !gone.contains(id))
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +122,9 @@ pub struct Journal {
     path: PathBuf,
     run: String,
 }
+
+/// A line of the log that can be read, and its number.
+type Entry = (usize, Value);
 
 /// What one run did with one action in one account, as far as it is not undone.
 #[derive(Debug, Clone)]
@@ -149,7 +192,7 @@ impl Journal {
     }
 
     /// Every entry with its line number, and the numbers of the lines that are damaged.
-    fn entries(&self) -> Result<(Vec<(usize, Value)>, Vec<usize>)> {
+    fn entries(&self) -> Result<(Vec<Entry>, Vec<usize>)> {
         let text = match std::fs::read(&self.path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -192,7 +235,7 @@ impl Journal {
 }
 
 /// The archives and trashes of the log in order, less what was undone.
-fn changes(entries: &[(usize, Value)]) -> Vec<Change> {
+fn changes(entries: &[Entry]) -> Vec<Change> {
     let mut out: Vec<Change> = Vec::new();
     let mut known: HashMap<(String, String, &str), usize> = HashMap::new();
     for (line, e) in entries {
@@ -343,12 +386,19 @@ fn apply_to(
         .context("nothing changed")?;
     match action {
         Action::Archive => {
-            g.modify(ids, &[], &["INBOX"])?;
-            out.changed += ids.len();
-            journal.change(action, account, json!({"ids": ids}))?;
-            for id in ids {
+            let (moved, ended) = changed(g.modify(ids, &[], &["INBOX"]));
+            // after an error the others are not known to be gone: they stay unrecorded
+            let missing = match ended {
+                Ok(()) => without(ids, &moved),
+                Err(_) => Vec::new(),
+            };
+            out.changed += moved.len();
+            journal.change(action, account, json!({"ids": moved, "missing": missing}))?;
+            out.missing.extend(missing);
+            for id in &moved {
                 relabel_local(&store.db, account, id, &[], &["INBOX"])?;
             }
+            ended?;
         }
         Action::Trash => {
             for id in ids {
@@ -429,11 +479,21 @@ fn restore(
     let mut failed = Ok(());
     match u.change.action {
         Action::Archive => {
-            g.modify(ids, &["INBOX"], &[])?;
-            u.back = ids.clone();
-            for id in ids {
+            let (moved, ended) = changed(g.modify(ids, &["INBOX"], &[]));
+            u.back = moved;
+            // a letter an undo cut off before its log line has moved already
+            for id in without(ids, &u.back) {
+                let at = crate::imap::location(&store.db, account, &id)?;
+                match at.is_some_and(|(folder, ..)| folder == "INBOX") {
+                    true => u.back.push(id),
+                    false if ended.is_ok() => u.missing.push(id),
+                    false => {}
+                }
+            }
+            for id in &u.back {
                 relabel_local(&store.db, account, id, &["INBOX"], &[])?;
             }
+            failed = ended;
         }
         Action::Trash => {
             let mut in_a_row = 0;

@@ -596,12 +596,12 @@ struct FakeWrite {
 }
 
 impl crate::act::GmailWrite for FakeWrite {
-    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()> {
+    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<Vec<String>> {
         self.calls
             .lock()
             .unwrap()
             .push(format!("modify {} +{add:?} -{remove:?}", ids.join(",")));
-        Ok(())
+        Ok(ids.to_vec())
     }
     fn trash(&self, id: &str) -> Result<bool> {
         self.calls.lock().unwrap().push(format!("trash {id}"));
@@ -654,7 +654,7 @@ fn archive_trash_and_undo_change_gmail_and_the_index_and_log() {
         move |_: &str| -> Result<Box<dyn crate::act::GmailWrite>> {
             struct Shared(std::sync::Arc<FakeWrite>);
             impl crate::act::GmailWrite for Shared {
-                fn modify(&self, i: &[String], a: &[&str], r: &[&str]) -> Result<()> {
+                fn modify(&self, i: &[String], a: &[&str], r: &[&str]) -> Result<Vec<String>> {
                     self.0.modify(i, a, r)
                 }
                 fn trash(&self, id: &str) -> Result<bool> {
@@ -1683,8 +1683,8 @@ fn in_drafts_finds_drafts_as_gmail_spells_it() {
 struct ListHeaders;
 
 impl crate::act::GmailWrite for ListHeaders {
-    fn modify(&self, _: &[String], _: &[&str], _: &[&str]) -> Result<()> {
-        Ok(())
+    fn modify(&self, ids: &[String], _: &[&str], _: &[&str]) -> Result<Vec<String>> {
+        Ok(ids.to_vec())
     }
     fn trash(&self, _: &str) -> Result<bool> {
         Ok(true)

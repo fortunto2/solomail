@@ -719,13 +719,30 @@ impl Gmail for Google {
 }
 
 impl crate::act::GmailWrite for Google {
-    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()> {
+    /// `messages.batchModify`. It names no letter it did not find, so when Gmail answers a
+    /// batch with 404 its letters are asked for one by one.
+    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<Vec<String>> {
+        use crate::act::partly;
+        let mut changed = Vec::new();
         for chunk in ids.chunks(1000) {
-            let body =
-                serde_json::json!({"ids": chunk, "addLabelIds": add, "removeLabelIds": remove});
-            self.post_json("messages/batchModify", &body)?;
+            let mut body = serde_json::json!({"addLabelIds": add, "removeLabelIds": remove});
+            let one = body.clone();
+            body["ids"] = chunk.into();
+            match self.post_json("messages/batchModify", &body) {
+                Ok(Some(_)) => changed.extend_from_slice(chunk),
+                Ok(None) => {
+                    for id in chunk {
+                        match self.post_json(&format!("messages/{id}/modify"), &one) {
+                            Ok(Some(_)) => changed.push(id.clone()),
+                            Ok(None) => {}
+                            Err(e) => return Err(partly(e, changed)),
+                        }
+                    }
+                }
+                Err(e) => return Err(partly(e, changed)),
+            }
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn trash(&self, id: &str) -> Result<bool> {
@@ -848,136 +865,4 @@ pub(crate) mod fake {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_submission_gmail_may_have_taken_is_marked() {
-        let mark = |on: fn(&str, &Value) -> Option<(u16, Value)>, send: bool| {
-            let (api, _) = fake::gmail(on);
-            let e = api
-                .submit(serde_json::json!({"raw":"x"}), send)
-                .unwrap_err();
-            e.is::<MaybeSubmitted>()
-        };
-        for send in [true, false] {
-            // Gmail's no, or no request at all.
-            assert!(!mark(
-                |w, _| Some((if w == "POST token" { 404 } else { 429 }, Value::Null)),
-                send
-            ));
-            assert!(!mark(
-                |w, _| Some((if w == "POST token" { 400 } else { 200 }, Value::Null)),
-                send
-            ));
-            // It left, and no answer to trust came back.
-            assert!(mark(
-                |w, _| (w == "POST token").then_some((404, Value::Null)),
-                send
-            ));
-            assert!(mark(
-                |w, _| Some((if w == "POST token" { 404 } else { 503 }, Value::Null)),
-                send
-            ));
-            assert!(mark(
-                |w, _| Some((if w == "POST token" { 404 } else { 200 }, Value::Null)),
-                send
-            ));
-        }
-        let (mut api, _) = fake::gmail(|_, _| Some((404, Value::Null)));
-        api.ready().unwrap();
-        // Nothing listens there: the request never left.
-        api.api = "http://127.0.0.1:1".into();
-        assert!(
-            !api.submit(Value::Null, true)
-                .unwrap_err()
-                .is::<MaybeSubmitted>()
-        );
-    }
-
-    #[test]
-    fn a_silent_server_ends_within_the_deadline() {
-        let (api, _) = fake::gmail(|w, _| {
-            if w != "POST token" {
-                std::thread::sleep(Duration::from_secs(20));
-            }
-            Some((404, Value::Null))
-        });
-        api.finish_within(Duration::from_millis(700));
-        let start = Instant::now();
-        assert!(api.send_as().is_err());
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "{:?}",
-            start.elapsed()
-        );
-        // A new allowance starts afresh.
-        api.finish_within(Duration::from_secs(60));
-        assert!(api.left().unwrap() > Duration::from_secs(50));
-    }
-
-    #[test]
-    fn out_of_time_still_says_what_gmail_answered() {
-        for (status, body) in [
-            (503, "backendError"),
-            (429, "slow down"),
-            (403, "rateLimitExceeded"),
-        ] {
-            let (api, _) = fake::gmail(move |w, _| match w {
-                "POST token" => Some((404, Value::Null)),
-                _ => Some((status, body.into())),
-            });
-            api.finish_within(Duration::from_millis(700));
-            let said = format!("{:#}", api.send_as().unwrap_err());
-            assert!(
-                said.contains(&format!("HTTP {status}")) && said.contains(body),
-                "{said}"
-            );
-        }
-        // One answer, then silence until the end.
-        let asked = std::sync::atomic::AtomicBool::new(false);
-        let (api, seen) = fake::gmail(move |w, _| {
-            if w == "POST token" {
-                return Some((404, Value::Null));
-            }
-            if asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_secs(20));
-            }
-            Some((503, "backendError".into()))
-        });
-        api.finish_within(Duration::from_secs(3));
-        let said = format!("{:#}", api.send_as().unwrap_err());
-        assert!(
-            said.contains("HTTP 503") && said.contains("in the time allowed"),
-            "{said}"
-        );
-        assert_eq!(seen.lock().unwrap().len(), 1, "the second got no answer");
-    }
-
-    #[test]
-    fn only_explicit_yes_delivers_the_message() {
-        use crate::args::Args;
-        let message = serde_json::json!({"threadId":"123","raw":"abc"});
-        let args = Args::parse_send(&[]).unwrap();
-        let (path, draft) = submission(message.clone(), args.on("yes"));
-        assert_eq!(path, "drafts");
-        assert_eq!(draft["message"], message);
-        let args = Args::parse_send(&["--yes".into()]).unwrap();
-        assert_eq!(
-            submission(message.clone(), args.on("yes")),
-            ("messages/send", message)
-        );
-        assert!(Args::parse_send(&["-y".into()]).is_err());
-        assert!(Args::parse_send(&["--subject".into(), "--yes".into()]).is_err());
-    }
-
-    #[test]
-    fn percent_round_trip_and_redirect_params() {
-        assert_eq!(pct("a b/c"), "a%20b%2Fc");
-        assert_eq!(unpct("4%2F0Ab-x"), "4/0Ab-x");
-        let url = "/?state=abc&code=4%2F0AQ&scope=x";
-        assert_eq!(query_param(url, "code").as_deref(), Some("4/0AQ"));
-        assert_eq!(query_param(url, "state").as_deref(), Some("abc"));
-        assert_eq!(query_param(url, "error"), None);
-    }
-}
+mod tests;

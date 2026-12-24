@@ -510,13 +510,39 @@ fn an_archive_moves_every_letter_that_is_there() {
         _ => "TAG OK done\r\n",
     });
     let ids = ["five".to_string(), "six".to_string()];
-    w.modify(&ids, &[], &["INBOX"]).unwrap();
+    assert_eq!(w.modify(&ids, &[], &["INBOX"]).unwrap(), ids);
     // Already in the archive: nothing to do, and no error.
-    w.modify(&ids, &[], &["INBOX"]).unwrap();
+    assert!(w.modify(&ids, &[], &["INBOX"]).unwrap().is_empty());
     let store = &w.inner.lock().unwrap().1;
     let at = |id: &str| location(&store.db, "icloud", id).unwrap();
     assert_eq!(at("five"), Some(("Archive".into(), 3, 50)));
     assert_eq!(at("six"), Some(("Archive".into(), 3, 51)));
+}
+
+#[test]
+fn a_letter_gone_from_the_archive_does_not_block_the_others_way_back() {
+    use crate::act::{GmailWrite, Partly};
+    let answer = |c: &str| match c {
+        "SELECT \"Archive\"" | "SELECT \"Old\"" => INBOX_OPEN,
+        "EXAMINE \"Archive\"" | "EXAMINE \"Old\"" => INBOX_OPEN,
+        "UID COPY 5,6 \"INBOX\"" => "TAG OK [COPYUID 3 6 60] done\r\n",
+        "UID COPY 7 \"INBOX\"" => "TAG NO not now\r\n",
+        _ => "TAG OK done\r\n",
+    };
+    let (_d, w, _) = writer(answer);
+    let ids = ["five", "six", "seven"].map(String::from);
+    let put = |id: &str, folder: &str, uid| {
+        let db = &w.inner.lock().unwrap().1.db;
+        locate(db, "icloud", id, folder, 1, uid).unwrap();
+    };
+    put("five", "Archive", 5);
+    put("six", "Archive", 6);
+    assert_eq!(w.modify(&ids[..2], &["INBOX"], &[]).unwrap(), ["six"]);
+    // A folder that fails after another has moved: the error says what moved.
+    put("six", "Archive", 6);
+    put("seven", "Old", 7);
+    let e = w.modify(&ids, &["INBOX"], &[]).unwrap_err();
+    assert_eq!(e.downcast_ref::<Partly>().unwrap().0, ["six"]);
 }
 
 #[test]

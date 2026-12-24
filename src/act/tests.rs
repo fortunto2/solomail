@@ -43,11 +43,16 @@ impl Boxes {
 }
 
 impl GmailWrite for Boxes {
-    fn modify(&self, ids: &[String], add: &[&str], _: &[&str]) -> Result<()> {
+    fn modify(&self, ids: &[String], add: &[&str], _: &[&str]) -> Result<Vec<String>> {
+        let mut changed = Vec::new();
         for id in ids {
-            self.put(id, add.first().unwrap_or(&""))?;
+            match self.put(id, add.first().unwrap_or(&"")) {
+                Ok(true) => changed.push(id.clone()),
+                Ok(false) => {}
+                Err(e) => return Err(partly(e, changed)),
+            }
         }
-        Ok(())
+        Ok(changed)
     }
     fn trash(&self, id: &str) -> Result<bool> {
         self.put(id, "Trash")
@@ -165,6 +170,31 @@ fn an_undo_closes_only_what_it_restored_and_names_the_rest() {
     assert_eq!((u.back, u.missing), (vec!["a".to_string()], vec![]));
     assert!(u.failed.is_none());
     assert!(Journal::at(d.log()).last_run().unwrap().is_empty());
+}
+
+#[test]
+fn an_archive_counts_logs_and_undoes_only_what_moved() {
+    let mut d = Desk::new(&["rs/a", "rs/gone", "rs/b", "rs/c", "rs/d"]);
+    d.mail.purge("gone");
+    let done = d.run(Action::Archive, 0..3);
+    assert_eq!((done.changed, &done.missing[..]), (2, &["gone".into()][..]));
+    let labels = |d: &Desk, id: &str| raw_labels(&d.store.db, "rs", id).unwrap().unwrap();
+    assert_eq!(labels(&d, "gone"), ["INBOX"], "not moved, not relabeled");
+
+    // One letter deleted since does not keep the other out of the inbox.
+    d.mail.purge("a");
+    let u = d.undo().remove(0);
+    assert_eq!((u.back, u.missing), (vec!["b".into()], vec!["a".into()]));
+    assert!(labels(&d, "a").is_empty() && labels(&d, "b") == ["INBOX"]);
+
+    // Broken off after the first letter: that one is on record, the other is not.
+    d.mail.break_("d");
+    let done = d.run(Action::Archive, 3..5);
+    assert!(done.changed == 1 && done.failed.len() == 1);
+    d.mail.mend();
+    let u = d.undo().remove(0);
+    assert_eq!(u.back, ["c"]);
+    assert!(u.change.unrecorded.contains("d") && u.change.unrecorded.len() == 1);
 }
 
 #[test]
