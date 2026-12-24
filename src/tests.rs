@@ -809,10 +809,9 @@ fn approve_window_answer_is_read_from_its_exit_and_json() {
     );
     let liar = tool("liar", "echo 'ok'");
     assert!(crate::approve::ask(&yes, "Trash 3 message(s)?", "a\nb", "delete").unwrap());
-    assert_eq!(
-        std::fs::read_to_string(d.path().join("seen")).unwrap(),
-        "a\nb"
-    );
+    let seen = std::fs::read(d.path().join("seen")).unwrap();
+    let seen: Value = serde_json::from_slice(&seen).unwrap();
+    assert_eq!(seen["body"], "a\nb");
     assert!(!crate::approve::ask(&no, "t", "b", "delete").unwrap());
     assert!(
         !crate::approve::ask(&liar, "t", "b", "delete").unwrap(),

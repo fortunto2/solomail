@@ -402,7 +402,14 @@ fn only_a_plain_letter_can_be_changed_in_the_window() {
     assert!(of("") && of("content-type: Text/Plain; charset=utf-8\r\n"));
     assert!(!of("Content-Type: text/html\r\n"));
     assert!(!of("Content-Type:\r\n multipart/mixed; boundary=b\r\n"));
-    assert!(!of("Content-Disposition: attachment\r\n"));
+    for file in [
+        "Content-Disposition: attachment\r\n",
+        "Content-Disposition:\r\n attachment; filename=\"invoice.txt\"\r\n",
+        "Content-Type: text/plain; name=\"invoice.txt\"\r\n",
+        "Content-Type : text/html\r\n",
+    ] {
+        assert!(!of(file), "{file}");
+    }
 }
 
 /// Both versions of a letter leave, so a price in the plain one cannot hide behind the HTML.

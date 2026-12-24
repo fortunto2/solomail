@@ -10,6 +10,21 @@ use regex::Regex;
 /// The headers of a letter that is one plain text, less those that say how it is written; None
 /// for a letter with an HTML version or a file, whose text is not the whole of it.
 fn plain(raw: &str) -> Option<String> {
+    use mail_parser::{MessageParser, PartKind};
+    let m = MessageParser::default().parse(raw)?;
+    let mut parts = m.parts();
+    let only = parts.next()?;
+    let text = only.content_type().is_none_or(|t| {
+        t.ctype().eq_ignore_ascii_case("text")
+            && t.subtype().is_none_or(|s| s.eq_ignore_ascii_case("plain"))
+    });
+    let file = only
+        .content_disposition()
+        .is_some_and(|d| !d.ctype().eq_ignore_ascii_case("inline"))
+        || only.attachment_name().is_some();
+    if parts.next().is_some() || !text || file || !matches!(only.kind(), PartKind::Text) {
+        return None;
+    }
     let raw = raw.replace("\r\n", "\n");
     let head = raw
         .split_once("\n\n")
@@ -17,13 +32,7 @@ fn plain(raw: &str) -> Option<String> {
     let (mut out, mut keep) = (String::new(), true);
     for line in head.lines() {
         if !line.starts_with([' ', '\t']) {
-            let (name, value) = line.split_once(':')?;
-            let (name, value) = (name.to_lowercase(), value.trim().to_lowercase());
-            let other = name == "content-type" && !value.starts_with("text/plain")
-                || name == "content-disposition" && value.starts_with("attachment");
-            if other {
-                return None;
-            }
+            let name = line.split_once(':')?.0.trim_end().to_lowercase();
             keep = !name.starts_with("content-") && name != "mime-version";
         }
         if keep {

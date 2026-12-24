@@ -13,13 +13,13 @@
 //! ```
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::paths::home;
 
@@ -238,23 +238,12 @@ fn show(
     turn: Option<File>,
     limit: Duration,
 ) -> Result<Reply> {
-    let wait = WAIT_SECS.to_string();
-    let facts = page.facts.iter().map(|(k, v)| format!("{k}={v}"));
+    // What the letter says and to whom goes through stdin: arguments are open to every process.
+    let asked = json!({"title": page.title, "body": page.body, "meta": page.facts,
+        "action": "Yes", "timeout": WAIT_SECS});
     let mut child = Command::new(tool)
-        .args(facts.flat_map(|fact| ["--meta".to_string(), fact]))
+        .args(["--json", "--cancel", "No", "--kind", kind])
         .args(page.editable.then_some("--editable"))
-        .args([
-            "--title",
-            &page.title,
-            "--action",
-            "Yes",
-            "--cancel",
-            "No",
-            "--kind",
-            kind,
-            "--timeout",
-            &wait,
-        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // The window holds the queue's lock through this handle, so when solomail is killed
@@ -263,25 +252,29 @@ fn show(
         .spawn()
         .with_context(|| format!("starting {}", tool.display()))?;
     let mut stdin = child.stdin.take().context("approve stdin")?;
-    let text = page.body.clone().into_bytes();
-    // On its own thread: a tool that never reads must not hold this one past `limit`.
-    let read = std::thread::spawn(move || stdin.write_all(&text).is_ok());
+    let mut stdout = child.stdout.take().context("approve stdout")?;
+    // Each on its own thread: a tool that never reads must not hold this one past `limit`, and a
+    // long text coming back must not hold the tool.
+    let read = std::thread::spawn(move || stdin.write_all(asked.to_string().as_bytes()).is_ok());
+    let said = std::thread::spawn(move || {
+        let mut said = Vec::new();
+        stdout.read_to_end(&mut said).map(|_| said)
+    });
     let end = Instant::now() + limit;
-    while child.try_wait()?.is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
         if Instant::now() >= end {
             let _ = child.kill();
             let _ = child.wait();
             return Ok(Answer::NotShown(format!("no answer in {} s", limit.as_secs())).into());
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-    let out = child.wait_with_output()?;
+    };
+    let said = said.join().ok().and_then(Result::ok).unwrap_or_default();
     let read = read.join().unwrap_or(false);
-    let mut reply = reply(
-        out.status.success(),
-        &String::from_utf8_lossy(&out.stdout),
-        read,
-    );
+    let mut reply = reply(status.success(), &String::from_utf8_lossy(&said), read);
     let kept = |text: &String| page.editable && *text != page.body;
     reply.text = reply.text.filter(kept);
     Ok(reply)
@@ -299,6 +292,9 @@ fn reply(success: bool, stdout: &str, read: bool) -> Reply {
     };
     let how = v["how"].as_str().unwrap_or("");
     let answer = match (v["approved"] == true, how) {
+        (true, _) if !(v["text"].is_null() || v["text"].is_string()) => {
+            Answer::NotShown("it gave the changed text back in a way that cannot be read".into())
+        }
         (true, _) if success && read => Answer::Approved,
         (true, _) if !read => Answer::NotShown("it did not show the whole text".into()),
         (true, _) => Answer::NotShown("the tool said yes and failed".into()),
@@ -365,6 +361,7 @@ mod tests {
             "exit 1",
             r#"echo '{"approved": false, "how": "auth-failed"}'; exit 2"#,
             r#"echo '{"approved": true, "how": "button"}'; exit 1"#,
+            r#"echo '{"approved": true, "how": "button", "text": ["Pay $100"]}'"#,
         ] {
             let r = shown(broken, long);
             assert!(matches!(r.answer, Answer::NotShown(_)), "{broken}: {r:?}");
@@ -380,12 +377,15 @@ mod tests {
     fn the_window_gets_the_facts_and_gives_the_changed_text_back() {
         let d = tempfile::tempdir().unwrap();
         let tool = d.path().join("approve");
-        let args = d.path().join("args");
+        let (args, asked) = (d.path().join("args"), d.path().join("asked"));
         let said = r#"{"approved": true, "how": "touch-id", "text": "Hi, Jane"}"#;
         fake(
             d.path(),
             &format!("printf '%s\\n' \"$@\" > {}\necho '{said}'", args.display()),
         );
+        let script = std::fs::read_to_string(&tool).unwrap();
+        let script = script.replace("/dev/null", asked.to_str().unwrap());
+        std::fs::write(&tool, script).unwrap();
         let mut page = Page::text("t", "Hi");
         page.facts = vec![("!To".into(), "a=b@x.org".into())];
         let text = |page: &Page| {
@@ -396,10 +396,29 @@ mod tests {
         page.editable = true;
         assert_eq!(text(&page).unwrap(), "Hi, Jane");
         let args = std::fs::read_to_string(args).unwrap();
-        assert!(
-            args.contains("--meta\n!To=a=b@x.org\n") && args.contains("--editable\n"),
-            "{args}"
+        assert!(args.contains("--editable\n"), "{args}");
+        assert!(!args.contains("x.org"), "every process can read it: {args}");
+        let asked: Value = serde_json::from_slice(&std::fs::read(asked).unwrap()).unwrap();
+        assert_eq!(asked["meta"], json!([["!To", "a=b@x.org"]]));
+        assert_eq!(
+            (&asked["title"], &asked["body"]),
+            (&json!("t"), &json!("Hi"))
         );
+    }
+
+    #[test]
+    fn a_long_text_comes_back_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let long = "a".repeat(1 << 20);
+        let answer = d.path().join("answer");
+        let said = json!({"approved": true, "how": "button", "text": long}).to_string();
+        std::fs::write(&answer, said).unwrap();
+        let tool = fake(d.path(), &format!("cat {}", answer.display()));
+        let mut page = Page::text("t", "Hi");
+        page.editable = true;
+        let limit = Duration::from_secs(20);
+        let r = show(&tool, &page, "send", None, limit).unwrap();
+        assert_eq!(r.text.map(|t| t.len()), Some(long.len()), "{:?}", r.answer);
     }
 
     #[test]
