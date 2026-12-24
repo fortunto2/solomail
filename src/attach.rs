@@ -260,6 +260,14 @@ fn save_sibling(orig: &Path, suffix: &str, bytes: &[u8]) -> Result<PathBuf> {
     save_original(dir, &format!("{stem}{suffix}"), bytes)
 }
 
+/// The text of a PDF, saved beside it as `<file>.pdf.txt`: `<file>.txt` may be another
+/// attachment, or the owner's. A statement or a contract carries card numbers and codes: masked
+/// like mail.
+fn save_pdf_text(pdf: &Path, pages: &[String]) -> Result<(PathBuf, String)> {
+    let all = crate::secrets::redact(&pages.join("\n\n")).into_owned();
+    Ok((save_sibling(pdf, ".pdf.txt", all.as_bytes())?, all))
+}
+
 /// A preview of an image: aspect kept, never upscaled, long side at most PREVIEW_PX. JPEG
 /// stays JPEG (q80); anything else, screenshots above all, becomes PNG so text stays sharp.
 /// Returns the bytes, their extension and the size in pixels, or None when the format cannot
@@ -489,8 +497,7 @@ pub fn process(att: &Att, bytes: &[u8], dir: &Path, full: bool) -> Result<Outcom
         let preview = preview_image(bytes, mime == "image/jpeg");
         match &preview {
             Some((b, ext, w, h)) => {
-                info["preview_path"] =
-                    json!(save_sibling(&path, &format!(".preview.{ext}"), b)?);
+                info["preview_path"] = json!(save_sibling(&path, &format!(".preview.{ext}"), b)?);
                 info["preview_size"] = json!([w, h]);
             }
             None => info["note"] = json!("cannot decode this image format; no preview"),
@@ -509,10 +516,7 @@ pub fn process(att: &Att, bytes: &[u8], dir: &Path, full: bool) -> Result<Outcom
         match pdf_pages(&path) {
             None => info["note"] = json!("pdftotext not on PATH; text and previews skipped"),
             Some(pages) => {
-                // a statement or a contract carries card numbers and codes: masked like mail
-                let all = crate::secrets::redact(&pages.join("\n\n")).into_owned();
-                // `<file>.pdf.txt`: `<file>.txt` may be another attachment, or the owner's
-                let txt = save_sibling(&path, ".pdf.txt", all.as_bytes())?;
+                let (txt, all) = save_pdf_text(&path, &pages)?;
                 let (text, truncated) = if full {
                     (all.clone(), false)
                 } else {
@@ -836,18 +840,30 @@ mod tests {
     #[test]
     fn previews_and_pdf_text_never_replace_a_file_that_was_there() {
         let dir = tempfile::tempdir().unwrap();
-        let mine = ["shot.preview.png", "invoice.txt", "invoice.pdf.txt"].map(|n| dir.path().join(n));
+        let mine =
+            ["shot.preview.png", "invoice.txt", "invoice.pdf.txt"].map(|n| dir.path().join(n));
         for f in &mine {
             std::fs::write(f, b"mine").unwrap();
         }
-        let o = process(&att("shot.png", "image/png"), &png(30, 20), dir.path(), false).unwrap();
+        let o = process(
+            &att("shot.png", "image/png"),
+            &png(30, 20),
+            dir.path(),
+            false,
+        )
+        .unwrap();
         assert_eq!(size_of(&o.info["preview_path"]), (30, 20));
-        if crate::paths::on_path("pdftotext") {
-            let a = att("invoice.pdf", "application/pdf");
-            let o = process(&a, &pdf_with("Invoice number 4711"), dir.path(), false).unwrap();
-            let text = std::fs::read_to_string(o.info["text_path"].as_str().unwrap()).unwrap();
-            assert!(text.contains("4711"), "{text}");
-        }
+        // not through `process`: that needs pdftotext, which a build machine may lack
+        let pages = ["Invoice number 4711".to_string()];
+        let (text, _) = save_pdf_text(&dir.path().join("invoice.pdf"), &pages).unwrap();
+        assert_eq!(std::fs::read(&text).unwrap(), pages[0].as_bytes());
+        assert_eq!(
+            save_pdf_text(&dir.path().join("invoice.pdf"), &pages)
+                .unwrap()
+                .0,
+            text,
+            "a second fetch reuses the file"
+        );
         for f in &mine {
             assert_eq!(std::fs::read(f).unwrap(), b"mine", "{}", f.display());
         }
