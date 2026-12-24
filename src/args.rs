@@ -27,8 +27,14 @@ const SEND: &[(&str, &[&str])] = &[
     ("subject", &["--subject"]),
     ("body-file", &["--body-file"]),
     ("reply-to-thread", &["--reply-to-thread"]),
+    ("draft", &["--draft"]),
 ];
-const SEND_SWITCHES: &[(&str, &[&str])] = &[("yes", &["--yes"]), ("json", &["--json"])];
+const SEND_SWITCHES: &[(&str, &[&str])] = &[
+    ("yes", &["--yes"]),
+    ("json", &["--json"]),
+    ("again", &["--again"]),
+    ("handover", &["--handover"]),
+];
 const SWITCHES: &[(&str, &[&str])] = &[
     ("json", &["--json"]),
     ("from-gws", &["--from-gws"]),

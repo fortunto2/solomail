@@ -11,6 +11,25 @@ fn script(dir: &Path, name: &str, body: &str) {
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[test]
+fn the_options_the_refusals_name_can_be_typed() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("accounts.toml"), "").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_solomail"))
+        .args(["send", "--account", "work", "--draft", "d1", "--yes"])
+        .args(["--again", "--handover"])
+        .env("PATH", d.path())
+        .env("HOME", d.path())
+        .env("SOLOMAIL_ACCOUNTS", d.path().join("accounts.toml"))
+        .env("SOLOMAIL_DB", d.path().join("mail.db"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    // past the options and the draft's own checks: what stops it is the empty config
+    assert!(err.contains("no [accounts.<name>] tables"), "{err}");
+}
+
 /// `solomail send` for account `work`, with `dir` as its whole world: the config, the index
 /// and the only folder on PATH.
 fn send(dir: &Path) -> Output {

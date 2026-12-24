@@ -255,10 +255,6 @@ pub(crate) fn one_address(raw: &str) -> Option<Addr> {
 }
 
 /// Lines a reply quotes (`> …`) are already indexed under the message they quote.
-pub(crate) fn strip_quoted(body: &str) -> String {
-    unquoted(&cut_reply(body).0)
-}
-
 fn unquoted(body: &str) -> String {
     let lines: Vec<&str> = body
         .lines()
@@ -272,7 +268,7 @@ fn unquoted(body: &str) -> String {
 /// snippet leaves it out.
 pub(crate) const CUT: &str = "[>…]";
 
-/// What this message itself says: `strip_quoted`, except that a forward (by its subject) is
+/// What this message itself says, without the mail it quotes. A forward (by its subject) is
 /// kept whole, since the owner may never have had the forwarded letter; a cut leaves `CUT`.
 pub(crate) fn own_text(body: &str, subject: &str) -> String {
     static FORWARD: LazyLock<Regex> = LazyLock::new(|| {
@@ -585,7 +581,6 @@ mod tests {
     fn answers_between_quoted_lines_are_kept() {
         let inline = "Answers below.\n\nOn Mon, Dec 1, 2026 at 10:00 AM Ann Lee <\nann@x.com> wrote:\n> price?\n\n5000 EUR\n\n> when?\nFriday";
         let want = "Answers below.\n\n\n5000 EUR\n\nFriday";
-        assert_eq!(strip_quoted(inline), want);
         assert_eq!(own_text(inline, "Re: price"), want);
         // a reply on top of a marked quote loses the header and the quote, and says nothing
         let top = "Ok.\n\nOn Mon, Dec 1, 2026 at 10:00 AM Ann Lee wrote:\n\n> old text";

@@ -911,13 +911,13 @@ fn a_newsletter_reads_as_text_long_tracking_links_cut_to_their_host() {
 #[test]
 fn a_reply_keeps_its_new_text_and_drops_the_quoted_mail_below() {
     let gmail = "Will 11am work?\n\nOn Mon, Dec 1, 2026 at 10:00 AM Ann Lee <\nann@x.com> wrote:\n> old text";
-    assert_eq!(crate::parse::strip_quoted(gmail), "Will 11am work?");
+    assert_eq!(crate::parse::own_text(gmail, ""), "Will 11am work?");
     let outlook = "Obrigada.\n\n________________________________\nDe: Rust Starman <r@x.com>\nEnviada: 1 de dezembro\nPara: C <c@x.pt>\nAssunto: Re: contrato\n\nolder";
-    assert_eq!(crate::parse::strip_quoted(outlook), "Obrigada.");
+    assert_eq!(crate::parse::own_text(outlook, ""), "Obrigada.\n\n[>…]");
     let ru = "Да, подходит.\n\nвт, 2 дек. 2026 г. в 10:00, Иван <i@x.ru>:\n> раньше";
     // the Russian Gmail header has no verb; its '>' lines still go
     assert_eq!(
-        crate::parse::strip_quoted(ru),
+        crate::parse::own_text(ru, ""),
         "Да, подходит.\n\nвт, 2 дек. 2026 г. в 10:00, Иван <i@x.ru>:"
     );
 }
@@ -925,9 +925,9 @@ fn a_reply_keeps_its_new_text_and_drops_the_quoted_mail_below() {
 #[test]
 fn a_forward_and_a_header_with_nothing_above_it_are_kept_whole() {
     let fwd = "FYI\n\n---------- Forwarded message ---------\nFrom: A <a@x.com>\nDate: Mon\nTo: B\n\nthe content";
-    assert!(crate::parse::strip_quoted(fwd).ends_with("the content"));
+    assert!(crate::parse::own_text(fwd, "").ends_with("the content"));
     let bare = "From: A <a@x.com>\nSent: Monday\nTo: B\n\nbody";
-    assert!(crate::parse::strip_quoted(bare).ends_with("body"));
+    assert!(crate::parse::own_text(bare, "").ends_with("body"));
 }
 
 #[test]

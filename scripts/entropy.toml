@@ -11,6 +11,7 @@ place = [
   { glob = "skills/solomail/SKILL.md", who = "Claude Code through the plugin", whose = "docs" },
   { glob = "src/tests.rs", who = "cargo test: sync against a fake Gmail API, the write actions, search, parsing", whose = "engine" },
   { glob = "src/*.rs", who = "the binary: sync, store, search, inbox, people, auth, send, MCP (README How it works)", whose = "engine" },
+  { glob = "src/*/*.rs", who = "the binary: the parts and the tests of the module the folder is named after", whose = "engine" },
   { glob = "tests/*.rs", who = "cargo test: the CLI and the MCP server end to end", whose = "engine" },
   { glob = "examples/*.rs", who = "cargo run --example: body cleaning measured on real mail, locally", whose = "tool" },
 ]

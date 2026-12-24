@@ -19,7 +19,7 @@ use rusqlite::{TransactionBehavior, params};
 use serde_json::Value;
 
 use crate::imap::short_hash;
-use crate::parse::{Addr, BODY_CAP, Message, clip, html_entities, html_to_text, strip_quoted};
+use crate::parse::{Addr, BODY_CAP, Message, clip, html_entities, html_to_text, own_text};
 use crate::store::{self, State, Store};
 use crate::sync::Report;
 
@@ -179,7 +179,8 @@ pub fn message(account: &str, v: &Value) -> Message {
     } else {
         plain.to_string()
     };
-    let body = clip(&strip_quoted(&body), BODY_CAP);
+    let subject = v["subject"].as_str().unwrap_or_default().to_string();
+    let body = clip(&own_text(&body, &subject), BODY_CAP);
     let snippet: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let date_ms = v["created_at"]
         .as_str()
@@ -194,7 +195,7 @@ pub fn message(account: &str, v: &Value) -> Message {
         from: addrs(&v["from"]),
         to: addrs(&v["to"]),
         cc: addrs(&v["cc"]),
-        subject: v["subject"].as_str().unwrap_or_default().to_string(),
+        subject,
         snippet: html_entities(&clip(&snippet, 200)),
         body,
         attachments: v["attachments"]
@@ -394,6 +395,16 @@ mod tests {
         let r = sync(&mut s, "mr", &mut api).unwrap();
         assert_eq!(r.mode, "incremental");
         assert_eq!(subjects(&s), ["r1", "r2", "r3", "r4", "r5"]);
+    }
+
+    #[test]
+    fn an_outlook_forward_is_kept_and_an_outlook_reply_says_it_was_cut() {
+        let text = "See below.\n\nFrom: Bob <bob@y.com>\nSent: Monday\nTo: Ann\nSubject: price\n\nThe price is 5000 EUR.";
+        let read = |subject: &str| {
+            message("mr", &json!({"id": "f", "subject": subject, "text": text})).body
+        };
+        assert!(read("FW: price").ends_with("The price is 5000 EUR."));
+        assert_eq!(read("RE: price"), "See below.\n\n[>…]");
     }
 
     #[test]

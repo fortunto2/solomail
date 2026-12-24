@@ -55,6 +55,20 @@ fn a_raw_message_becomes_a_row_in_the_thread_it_answers() {
 }
 
 #[test]
+fn an_outlook_forward_is_kept_and_an_outlook_reply_says_it_was_cut() {
+    let read = |subject: &str| {
+        let raw = format!(
+            "From: Ann <ann@x.com>\r\nTo: me@corp.example\r\nSubject: {subject}\r\n\r\n\
+             See below.\r\n\r\nFrom: Bob <bob@y.com>\r\nSent: Monday\r\nTo: Ann\r\n\
+             Subject: price\r\n\r\nThe price is 5000 EUR."
+        );
+        message("icloud", "f".into(), raw.as_bytes(), 0).body
+    };
+    assert!(read("FW: price").ends_with("The price is 5000 EUR."));
+    assert_eq!(read("RE: price"), "See below.\n\n[>…]");
+}
+
+#[test]
 fn folders_and_flags_map_to_the_labels_search_knows() {
     let f = |name: &str, special: Option<&str>| {
         folder_labels(&Folder {

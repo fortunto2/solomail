@@ -978,5 +978,4 @@ fn reply_headers(thread: &Value) -> Result<String> {
 }
 
 #[cfg(test)]
-#[path = "send_tests.rs"]
 mod tests;

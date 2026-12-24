@@ -18,7 +18,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
-use crate::parse::{Addr, BODY_CAP, Message, clip, html_entities, html_to_text, strip_quoted};
+use crate::parse::{Addr, BODY_CAP, Message, clip, html_entities, html_to_text, own_text};
 use crate::store::{self, State, Store, excluded};
 use crate::sync::Report;
 
@@ -168,7 +168,8 @@ pub fn message(account: &str, id: String, raw: &[u8], internal_ms: i64) -> Messa
     } else {
         plain
     };
-    let body = clip(&strip_quoted(&body), BODY_CAP);
+    let subject = m.subject().unwrap_or("").to_string();
+    let body = clip(&own_text(&body, &subject), BODY_CAP);
     let snippet: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
     // The server's arrival time, as Gmail's internalDate; the Date header only without it.
     let date_ms = if internal_ms != 0 {
@@ -185,7 +186,7 @@ pub fn message(account: &str, id: String, raw: &[u8], internal_ms: i64) -> Messa
         from: addrs(m.from()),
         to: addrs(m.to()),
         cc: addrs(m.cc()),
-        subject: m.subject().unwrap_or("").to_string(),
+        subject,
         snippet: html_entities(&clip(&snippet, 200)),
         body,
         attachments: m
@@ -881,5 +882,4 @@ pub fn login(host: &str, user: &str, account: &str, password: &str) -> Result<()
 }
 
 #[cfg(test)]
-#[path = "imap_tests.rs"]
 mod tests;
