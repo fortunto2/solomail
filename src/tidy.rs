@@ -174,7 +174,8 @@ pub fn inbox(a: &Args) -> Result<()> {
         let cmd = if name == "other" {
             String::new()
         } else {
-            format!("\n    → solomail apply {name} --yes")
+            let plan = s(&v, "plan");
+            format!("\n    → solomail apply {name} --plan {plan} --yes")
         };
         println!(
             "  {:13} {:>4}  {}\n    {}{cmd}",
@@ -213,13 +214,16 @@ fn judge_recent(store: &Store, days: i64) -> Result<()> {
 }
 
 pub fn apply(a: &Args) -> Result<()> {
-    let h = Hands::real();
+    apply_with(a, &Hands::real())
+}
+
+/// Do what a view suggested: the view `--plan` names, or the owner's own newest one.
+pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
     let group = a
         .arg(0, "a group from the inbox plan (or `all`)")?
         .to_string();
+    let plan = crate::inbox::plan(a.val("plan"))?;
     let names: Vec<String> = if group == "all" {
-        let text = std::fs::read_to_string(crate::inbox::plan_path())?;
-        let plan: Value = serde_json::from_str(&text)?;
         plan["groups"]
             .as_object()
             .map(|m| m.keys().cloned().collect())
@@ -229,7 +233,7 @@ pub fn apply(a: &Args) -> Result<()> {
     };
     let mut store = Store::open(&crate::db_path())?;
     for name in names {
-        let (g, age) = crate::inbox::planned(&name)?;
+        let (g, age) = crate::inbox::plan_group(&store.db, &plan, &name)?;
         if age > 24 * 60 {
             bail!(
                 "the plan is {} hours old: run `solomail` again first",
@@ -242,7 +246,13 @@ pub fn apply(a: &Args) -> Result<()> {
             .flatten()
             .map(Pick::from_hit)
             .collect();
-        println!("── {name} (plan made {age} min ago)");
+        println!("── {name} (plan {} made {age} min ago)", s(&plan, "id"));
+        if g["dropped"].as_u64().unwrap_or(0) > 0 {
+            println!(
+                "  {} left out: gone from the inbox since, or starred, protected or answered",
+                g["dropped"]
+            );
+        }
         if g["unsubscribe"] == true {
             let mut senders: Vec<String> = g["picks"]
                 .as_array()
@@ -257,7 +267,7 @@ pub fn apply(a: &Args) -> Result<()> {
                 println!("  unsubscribe not approved in the window: skipped");
             }
             for sender in &senders {
-                unsubscribe_one(&h, &store, sender, yes)?;
+                unsubscribe_one(h, &store, sender, yes)?;
             }
         }
         let action = if g["action"] == "trash" {
@@ -265,7 +275,7 @@ pub fn apply(a: &Args) -> Result<()> {
         } else {
             Action::Archive
         };
-        act_on(&h, &mut store, &picks, action, a.on("yes"))?;
+        act_on(h, &mut store, &picks, action, a.on("yes"))?;
     }
     Ok(())
 }

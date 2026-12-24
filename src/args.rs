@@ -10,6 +10,7 @@ const VALUED: &[(&str, &[&str])] = &[
     ("workers", &["--workers"]),
     ("rate", &["--rate"]),
     ("days", &["--days"]),
+    ("plan", &["--plan"]),
     ("contacts", &["--contacts"]),
     ("selectors", &["--selectors"]),
     ("headers", &["--headers"]),

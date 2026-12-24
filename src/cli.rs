@@ -15,7 +15,9 @@ pub const USAGE: &str =
   solomail [--days N] [--judge] [-n N]    the inbox: what matters from the last N days (3),
                                           then the rest in groups, each with an action;
                                           --judge asks the decision model (Jev) first
-  solomail apply GROUP|all [--yes]        do what the last inbox view suggested for a group
+  solomail apply GROUP|all [--plan ID] [--yes]
+                                          do what an inbox view suggested for a group: the
+                                          view with that plan id, or your own last one
   solomail keep [-n MAX] [--yes]          hold each inbox to MAX (10) messages that need you:
                                           protected labels, then important, then people;
                                           the rest archived (never trashed), logged

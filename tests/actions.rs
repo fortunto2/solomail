@@ -204,3 +204,31 @@ fn a_limit_that_left_mail_out_is_said_before_and_in_json() {
     let said: Value = serde_json::from_slice(&shell.stdout).unwrap();
     assert_eq!(said["more"], true);
 }
+
+#[test]
+fn apply_does_the_plan_it_is_given_and_no_other_view() {
+    let d = Desk::new();
+    let promo = &["INBOX", "CATEGORY_PROMOTIONS"][..];
+    d.add("rs/new", "a@shop.example", "Sale", promo, 1);
+    d.add("rs/older", "b@shop.example", "Sale", promo, 10);
+    let shown = std::process::Command::new(env!("CARGO_BIN_EXE_solomail"))
+        .args(["--days", "3"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    let command = shown
+        .lines()
+        .find(|l| l.contains("apply promotions"))
+        .unwrap();
+    let words: Vec<&str> = command.split_whitespace().skip(3).collect();
+    assert_eq!((words[1], words[3]), ("--plan", "--yes"));
+
+    // An agent asks for a wider view: its plan is not the owner's.
+    solomail::mcp::inbox(30).unwrap();
+    let e = d
+        .run(&["promotions", "--yes"], tidy::apply_with)
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("--plan"), "{e:#}");
+    d.run(&words, tidy::apply_with).unwrap();
+    assert_eq!(d.calls(), ["archive rs/new"]);
+}
