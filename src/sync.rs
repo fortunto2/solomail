@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::TransactionBehavior;
 use serde_json::Value;
 
@@ -169,27 +169,63 @@ fn put_labels(store: &Store, account: &str, api: &dyn Gmail) -> Result<()> {
     Ok(tx.commit()?)
 }
 
+/// The rows of a page under `key`. A page without any still has `sign`; anything else with
+/// status 200 (an empty body, another object) is no listing, and must not read as an empty one.
+fn rows<'a>(page: &'a Value, key: &str, sign: &str) -> Result<&'a [Value]> {
+    let token = &page["nextPageToken"];
+    match &page[key] {
+        // A token of another type would read as the last page.
+        _ if !token.is_null() && !token.is_string() => {}
+        Value::Array(rows) => return Ok(rows),
+        Value::Null if !page[sign].is_null() => return Ok(&[]),
+        _ => {}
+    }
+    bail!("Gmail's answer is not a list of {key}; nothing was changed")
+}
+
+/// The token of the page after `page`, None at the end. One seen before would lead round the
+/// same pages for ever.
+fn next_page(page: &Value, seen: &mut HashSet<String>) -> Result<Option<String>> {
+    let next = page["nextPageToken"].as_str().filter(|t| !t.is_empty());
+    if let Some(token) = next {
+        ensure!(
+            seen.insert(token.to_string()),
+            "Gmail's list of pages repeats itself; nothing was changed"
+        );
+    }
+    Ok(next.map(str::to_string))
+}
+
+/// Every id in the mailbox. None at all is believed only when Gmail counts none either: the
+/// caller drops from the index what is not listed here.
 fn list_all(api: &dyn Gmail, progress: bool) -> Result<HashSet<String>> {
     let mut ids = HashSet::new();
-    let mut page: Option<String> = None;
+    let mut counts_none = true;
+    let (mut page, mut seen) = (None::<String>, HashSet::new());
     loop {
         let v = api.list(page.as_deref())?;
-        for m in v["messages"].as_array().into_iter().flatten() {
-            if let Some(id) = m["id"].as_str() {
-                ids.insert(id.to_string());
-            }
+        for m in rows(&v, "messages", "resultSizeEstimate")? {
+            let id = m["id"]
+                .as_str()
+                .context("Gmail listed a message without an id")?;
+            ids.insert(id.to_string());
         }
+        counts_none &= v["resultSizeEstimate"] == 0;
         if progress {
             eprint!("\r  listed {} ids", ids.len());
         }
-        match v["nextPageToken"].as_str() {
-            Some(t) if !t.is_empty() => page = Some(t.to_string()),
-            _ => break,
+        page = next_page(&v, &mut seen)?;
+        if page.is_none() {
+            break;
         }
     }
     if progress {
         eprintln!();
     }
+    ensure!(
+        counts_none || !ids.is_empty(),
+        "Gmail listed no messages and does not say there are none; nothing was changed"
+    );
     Ok(ids)
 }
 
@@ -203,9 +239,9 @@ struct Changes {
 }
 
 impl Changes {
-    fn read(&mut self, page: &Value) {
+    fn read(&mut self, page: &Value) -> Result<()> {
         self.latest = self.latest.max(num(&page["historyId"]));
-        for rec in page["history"].as_array().into_iter().flatten() {
+        for rec in rows(page, "history", "historyId")? {
             for a in rec["messagesAdded"].as_array().into_iter().flatten() {
                 let m = &a["message"];
                 if let Some(id) = m["id"].as_str() {
@@ -235,6 +271,7 @@ impl Changes {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -250,15 +287,15 @@ fn incremental(
         latest: start,
         ..Default::default()
     };
-    let mut page: Option<String> = None;
+    let (mut page, mut seen) = (None::<String>, HashSet::new());
     loop {
         let Some(v) = api.history(start, page.as_deref())? else {
             return Ok(None);
         };
-        ch.read(&v);
-        match v["nextPageToken"].as_str() {
-            Some(t) if !t.is_empty() => page = Some(t.to_string()),
-            _ => break,
+        ch.read(&v)?;
+        page = next_page(&v, &mut seen)?;
+        if page.is_none() {
+            break;
         }
     }
     put_labels(store, account, api)?;
@@ -306,6 +343,10 @@ type Fetched = (String, bool, Result<Option<Value>>);
 
 /// Fetch the queue `opt.workers` at a time, writing each batch in one transaction. Each id is
 /// tried once a run; one that fails stays queued for the next.
+///
+/// A run cut short by an outage leaves the names of the letters it failed on (`Stuck`). The
+/// next runs try those last, so that they cannot stand before the others for ever, and do not
+/// take their failing again for an outage while Gmail returns other letters (`returns_letters`).
 fn drain(
     store: &mut Store,
     account: &str,
@@ -317,6 +358,7 @@ fn drain(
     let mut done = 0usize;
     let mut failed_in_a_row = 0usize;
     let mut failed: HashSet<String> = HashSet::new();
+    let stuck = Stuck::load(store, account)?;
     loop {
         let room = opt
             .limit
@@ -324,9 +366,10 @@ fn drain(
         if room == 0 {
             return Ok(());
         }
-        // What failed earlier in this run is still queued: read past it.
-        let mut batch = store.pending_batch(account, room + failed.len())?;
+        // What failed earlier in this run is still queued: read past it, and past the stuck.
+        let mut batch = store.pending_batch(account, room + failed.len() + stuck.0.len())?;
         batch.retain(|(id, _)| !failed.contains(id));
+        batch.sort_by_key(|(id, _)| stuck.0.contains(id));
         batch.truncate(room);
         if batch.is_empty() {
             return Ok(());
@@ -374,7 +417,11 @@ fn drain(
         if ok < batch.len() {
             let e = first_err.unwrap_or_else(|| anyhow!("a fetch worker stopped"));
             if failed_in_a_row >= OUTAGE {
-                return Err(e.context(format!("{account}: every fetch in a batch failed")));
+                if !failed.is_subset(&stuck.0) || !returns_letters(store, account, api)? {
+                    stuck.save(store, account, failed)?;
+                    return Err(e.context(format!("{account}: every fetch in a batch failed")));
+                }
+                failed_in_a_row = 0;
             }
             eprintln!(
                 "{account}: {} not fetched, still queued: {e:#}",
@@ -388,6 +435,54 @@ fn drain(
                 eprintln!();
             }
         }
+    }
+}
+
+/// Whether Gmail returns a letter it returned before: the newest one in the index that is not
+/// queued. The profile would not do: it can answer while no letter does. With no such letter
+/// nothing tells bad letters from an outage, and it counts as one.
+fn returns_letters(store: &Store, account: &str, api: &dyn Gmail) -> Result<bool> {
+    let mut known = store.db.prepare(
+        "SELECT id FROM messages WHERE account = ?1
+         AND id NOT IN (SELECT id FROM pending WHERE account = ?1) ORDER BY date_ms DESC LIMIT 1",
+    )?;
+    let id = known
+        .query_map([account], |r| r.get::<_, String>(0))?
+        .next();
+    Ok(id
+        .transpose()?
+        .is_some_and(|id| api.get(&id, false).is_ok()))
+}
+
+/// The letters that failed in runs an outage ended, kept in `meta` for the next run.
+struct Stuck(HashSet<String>);
+
+impl Stuck {
+    fn key(account: &str) -> String {
+        format!("sync-stuck:{account}")
+    }
+
+    fn load(store: &Store, account: &str) -> Result<Self> {
+        let mut st = store.db.prepare("SELECT v FROM meta WHERE k = ?")?;
+        let mut rows = st.query_map([Self::key(account)], |r| r.get::<_, String>(0))?;
+        let ids = rows.next().transpose()?.unwrap_or_default();
+        Ok(Self(ids.split_whitespace().map(str::to_string).collect()))
+    }
+
+    /// Add `failed`, and drop what is no longer queued.
+    fn save(mut self, store: &Store, account: &str, failed: HashSet<String>) -> Result<()> {
+        self.0.extend(failed);
+        let queued = store.pending_batch(account, i64::MAX as usize)?;
+        let ids: Vec<&str> = queued
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .filter(|id| self.0.contains(*id))
+            .collect();
+        store.db.execute(
+            "INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)",
+            [Self::key(account), ids.join(" ")],
+        )?;
+        Ok(())
     }
 }
 
@@ -443,6 +538,7 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
     use serde_json::json;
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     /// A mailbox of `ids`; a get of one in `bad` fails, as Gmail does for some letters.
@@ -450,8 +546,12 @@ mod tests {
     struct Fake {
         ids: Mutex<Vec<String>>,
         bad: Vec<String>,
+        /// No letter comes back; everything else answers.
+        down: Mutex<bool>,
         names: Mutex<Vec<(String, String)>>,
         gets: Mutex<usize>,
+        /// Pages to answer a listing with, messages or history, before the true ones.
+        canned: Mutex<VecDeque<Value>>,
     }
 
     impl Fake {
@@ -462,6 +562,9 @@ mod tests {
                 bad: own(bad),
                 ..Default::default()
             }
+        }
+        fn answer_first(&self, pages: &[Value]) {
+            *self.canned.lock().unwrap() = pages.to_vec().into();
         }
         fn at(&self) -> String {
             (100 + self.ids.lock().unwrap().len()).to_string()
@@ -481,13 +584,16 @@ mod tests {
             Ok(json!({"labels": l}))
         }
         fn list(&self, _: Option<&str>) -> Result<Value> {
+            if let Some(page) = self.canned.lock().unwrap().pop_front() {
+                return Ok(page);
+            }
             let ids = self.ids.lock().unwrap();
             let m: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
             Ok(json!({"messages": m}))
         }
         fn get(&self, id: &str, _: bool) -> Result<Option<Value>> {
             *self.gets.lock().unwrap() += 1;
-            if self.bad.iter().any(|b| b == id) {
+            if *self.down.lock().unwrap() || self.bad.iter().any(|b| b == id) {
                 return Err(anyhow!("HTTP 500"));
             }
             Ok(Some(
@@ -497,6 +603,9 @@ mod tests {
         }
         /// Every letter past the first `start - 100`, as added since.
         fn history(&self, start: u64, _: Option<&str>) -> Result<Option<Value>> {
+            if let Some(page) = self.canned.lock().unwrap().pop_front() {
+                return Ok(Some(page));
+            }
             let ids = self.ids.lock().unwrap();
             let added: Vec<Value> = ids
                 .iter()
@@ -532,6 +641,72 @@ mod tests {
         assert_eq!(r.history_id, Some(104));
         let r = sync(&mut s, "rs", &api, &opt).unwrap();
         assert_eq!((r.fetched, r.failed, r.pending), (0, 1, 1), "still queued");
+    }
+
+    #[test]
+    fn an_answer_that_is_no_listing_deletes_nothing() {
+        let (_d, mut s) = store();
+        let api = Fake::new(&["a", "b"], &[]);
+        let opt = Options::default();
+        sync(&mut s, "rs", &api, &opt).unwrap();
+        for page in [
+            Value::Null,
+            json!({}),
+            json!([]),
+            json!({"error": {"code": 500}}),
+            json!({"messages": "a", "resultSizeEstimate": 2}),
+            json!({"messages": [{"id": "a"}, {}]}),
+            json!({"messages": [{"id": "a"}], "nextPageToken": 7}),
+            // No rows, and yet there is mail, or another page.
+            json!({"resultSizeEstimate": 2}),
+            json!({"messages": [], "resultSizeEstimate": 2}),
+            json!({"resultSizeEstimate": 0, "nextPageToken": 7}),
+        ] {
+            // The history expired: everything is listed again.
+            s.set_state("rs", &store::State::default()).unwrap();
+            api.answer_first(std::slice::from_ref(&page));
+            assert!(sync(&mut s, "rs", &api, &opt).is_err(), "{page}");
+            assert_eq!(s.count().unwrap(), 2, "{page}");
+        }
+        // An empty mailbox, as Gmail says it.
+        api.answer_first(&[json!({"resultSizeEstimate": 0})]);
+        assert_eq!(sync(&mut s, "rs", &api, &opt).unwrap().deleted, 2);
+    }
+
+    #[test]
+    fn a_history_page_cut_to_nothing_does_not_move_the_cursor() {
+        let (_d, mut s) = store();
+        let api = Fake::new(&["a"], &[]);
+        let opt = Options::default();
+        sync(&mut s, "rs", &api, &opt).unwrap();
+        api.ids.lock().unwrap().push("new".into());
+        let first = json!({"history": [], "historyId": "102", "nextPageToken": "2"});
+        api.answer_first(&[first, Value::Null]);
+        assert!(sync(&mut s, "rs", &api, &opt).is_err());
+        // More pages, said in a way that names none.
+        api.answer_first(&[json!({"historyId": "102", "nextPageToken": 7})]);
+        assert!(sync(&mut s, "rs", &api, &opt).is_err());
+        assert_eq!(sync(&mut s, "rs", &api, &opt).unwrap().fetched, 1, "new");
+    }
+
+    #[test]
+    fn a_page_token_that_repeats_ends_the_run() {
+        let (_d, mut s) = store();
+        let api = Fake::new(&["a", "b"], &[]);
+        let opt = Options::default();
+        let page = |next: &str| {
+            json!({"messages": [{"id": "a"}], "history": [], "historyId": "102",
+                "nextPageToken": next})
+        };
+        // Round two pages; after them the fake would answer with the true, last one.
+        let round = [page("2"), page("3"), page("2")];
+        for mode in ["full", "incremental"] {
+            api.answer_first(&round);
+            let e = sync(&mut s, "rs", &api, &opt).unwrap_err();
+            assert!(e.to_string().contains("repeats"), "{mode}: {e:#}");
+            assert_eq!(sync(&mut s, "rs", &api, &opt).unwrap().mode, mode);
+            assert_eq!(s.count().unwrap(), 2);
+        }
     }
 
     #[test]
@@ -578,6 +753,85 @@ mod tests {
         };
         assert!(sync(&mut s, "rs", &api, &opt).is_err());
         assert_eq!(*api.gets.lock().unwrap(), OUTAGE);
+    }
+
+    #[test]
+    fn letters_that_always_fail_do_not_stand_before_the_others_for_ever() {
+        let (_d, mut s) = store();
+        // More than one outage's worth of them, and they sort first.
+        let bad: Vec<String> = (0..OUTAGE + 5).map(|i| format!("a{i:02}")).collect();
+        let bad: Vec<&str> = bad.iter().map(String::as_str).collect();
+        let api = Fake::new(&[&bad[..], &["good"]].concat(), &bad);
+        let opt = Options {
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert!(sync(&mut s, "rs", &api, &opt).is_err(), "said once");
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.fetched, r.failed), (1, 5), "the good one was reached");
+        // Five are new to the list of the stuck: said once more, and then known.
+        assert!(sync(&mut s, "rs", &api, &opt).is_err());
+        *api.down.lock().unwrap() = true;
+        assert!(sync(&mut s, "rs", &api, &opt).is_err(), "a real outage");
+        *api.down.lock().unwrap() = false;
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.failed, r.pending), (bad.len(), bad.len() as i64));
+        assert!(s.state("rs").unwrap().full_done, "the import is over");
+        // New mail is seen again, and comes before them.
+        api.ids.lock().unwrap().push("new".into());
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.mode, r.fetched, r.failed), ("incremental", 1, 0));
+    }
+
+    #[test]
+    fn an_outage_is_an_error_in_every_run_until_it_ends() {
+        for limit in [None, Some(1)] {
+            let opt = Options {
+                limit,
+                ..Default::default()
+            };
+            let ids: Vec<String> = (0..OUTAGE * 3).map(|i| format!("m{i:02}")).collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            // In the first import, and with letters fetched before it.
+            for before in [0, 1] {
+                let (_d, mut s) = store();
+                let api = Fake::new(&ids[..before], &[]);
+                if before > 0 {
+                    sync(&mut s, "rs", &api, &opt).unwrap();
+                }
+                *api.ids.lock().unwrap() = ids.iter().map(|i| i.to_string()).collect();
+                *api.down.lock().unwrap() = true;
+                for run in 1..=6 {
+                    let r = sync(&mut s, "rs", &api, &opt);
+                    assert!(r.is_err(), "{limit:?}, {before} before, run {run}: {r:?}");
+                }
+                assert_eq!(s.state("rs").unwrap().full_done, before > 0);
+                *api.down.lock().unwrap() = false;
+                let r = sync(&mut s, "rs", &api, &opt).unwrap();
+                assert_eq!(r.fetched, limit.unwrap_or(ids.len() - before));
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_letters_that_always_fail_are_no_outage_while_another_comes_back() {
+        let (_d, mut s) = store();
+        let bad: Vec<String> = (0..OUTAGE + 5).map(|i| format!("m{i:02}")).collect();
+        let bad: Vec<&str> = bad.iter().map(String::as_str).collect();
+        let mut api = Fake::new(&[&["good"], &bad[..]].concat(), &[]);
+        let opt = Options::default();
+        sync(&mut s, "rs", &api, &opt).unwrap();
+        // The one that still comes back is the oldest: a queued one must not be asked for it.
+        let older = "UPDATE messages SET date_ms = 1 WHERE id = 'good'";
+        s.db.execute(older, []).unwrap();
+        // The history expired, and the labels of all of them are asked for again.
+        api.bad = bad.iter().map(|b| b.to_string()).collect();
+        s.set_state("rs", &store::State::default()).unwrap();
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.relabeled, r.failed), (1, bad.len()));
+        assert!(sync(&mut s, "rs", &api, &opt).is_err(), "said once");
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.mode, r.failed), ("incremental", bad.len()));
     }
 
     #[test]

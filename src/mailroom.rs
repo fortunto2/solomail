@@ -14,7 +14,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use rusqlite::{TransactionBehavior, params};
 use serde_json::Value;
 
@@ -136,7 +136,9 @@ impl Inbound for Api {
             q.push(("after", a));
         }
         let v = self.get("/emails/receiving", &q)?;
-        let rows = v["data"].as_array().cloned().unwrap_or_default();
+        // An answer without its rows is not an empty box: the listing would end there for good.
+        let rows = v["data"].as_array().cloned();
+        let rows = rows.context("GET /emails/receiving: no list of emails in the answer")?;
         Ok((rows, v["has_more"].as_bool().unwrap_or(false)))
     }
 
@@ -245,6 +247,7 @@ pub fn sync(store: &mut Store, account: &str, api: &mut dyn Inbound) -> Result<R
     let waiting: HashSet<&str> = queued.iter().map(String::as_str).collect();
     let mut new: Vec<String> = Vec::new();
     let mut after: Option<String> = None;
+    let mut passed: HashSet<String> = HashSet::new();
     'pages: loop {
         let (rows, more) = api.page(after.as_deref())?;
         for row in &rows {
@@ -262,7 +265,13 @@ pub fn sync(store: &mut Store, account: &str, api: &mut dyn Inbound) -> Result<R
             }
         }
         match rows.last().and_then(|r| r["id"].as_str()) {
-            Some(last) if more => after = Some(last.to_string()),
+            Some(last) if more => {
+                ensure!(
+                    passed.insert(last.to_string()),
+                    "the list of received mail comes back to {last}: it would never end"
+                );
+                after = Some(last.to_string());
+            }
             _ => break,
         }
     }
@@ -477,12 +486,41 @@ mod tests {
         }
     }
 
+    /// An instance that knows no `after`: its first page, and more to come. Gives up in the end,
+    /// so that a listing without an end fails the test instead of hanging it.
+    struct Rounds(usize);
+
+    impl Inbound for Rounds {
+        fn page(&mut self, _: Option<&str>) -> Result<(Vec<Value>, bool)> {
+            self.0 += 1;
+            Ok((vec![json!({"id": "r2"}), json!({"id": "r1"})], self.0 < 9))
+        }
+        fn one(&mut self, id: &str) -> Result<Value> {
+            Ok(json!({"id": id}))
+        }
+    }
+
+    #[test]
+    fn a_listing_that_comes_back_to_its_start_ends_the_run() {
+        let (_d, mut s) = store();
+        let mut api = Rounds(0);
+        let e = sync(&mut s, "mr", &mut api).unwrap_err();
+        assert!(e.to_string().contains("comes back to r1"), "{e:#}");
+        assert_eq!((api.0, s.pending_count("mr").unwrap()), (2, 0));
+    }
+
     #[test]
     fn a_request_is_tried_again_after_a_5xx_and_not_after_a_404() {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.server_addr().to_ip().unwrap());
         let served = std::thread::spawn(move || {
-            for (status, body) in [(503, ""), (200, "{\"id\": \"r1\"}"), (404, "{}")] {
+            for (status, body) in [
+                (503, ""),
+                (200, "{\"id\": \"r1\"}"),
+                (404, "{}"),
+                (200, "{\"data\": []}"),
+                (200, "{}"),
+            ] {
                 let r = tiny_http::Response::from_string(body).with_status_code(status);
                 server.recv().unwrap().respond(r).unwrap();
             }
@@ -494,6 +532,8 @@ mod tests {
         };
         assert_eq!(api.one("r1").unwrap()["id"], "r1");
         assert!(api.one("r2").unwrap_err().is::<Gone>());
+        assert_eq!(api.page(None).unwrap(), (vec![], false));
+        assert!(api.page(None).is_err(), "no rows is not an empty box");
         served.join().unwrap();
     }
 }
