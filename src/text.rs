@@ -15,6 +15,24 @@ pub fn fold(text: &str) -> String {
     text.replace('ё', "е").replace('Ё', "Е")
 }
 
+/// Lowercase in every script, ё as е: how two names are compared. SQLite's own
+/// `lower()` and LIKE fold ASCII only.
+pub fn folded(text: &str) -> String {
+    fold(&text.to_lowercase())
+}
+
+/// Whether `text` holds the words of `query` as whole words, side by side. False for a
+/// query without a letter or a digit.
+pub fn has_words(text: &str, query: &str) -> bool {
+    fn words(s: &str) -> Vec<&str> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect()
+    }
+    let query = words(query);
+    !query.is_empty() && words(text).windows(query.len()).any(|w| w == query)
+}
+
 /// Any of the words: an FTS5 OR-query. BM25 ranks more and rarer matches higher.
 pub fn match_expression(query: &str) -> String {
     unique_terms(query).join(" OR ")
@@ -25,8 +43,24 @@ pub fn all_terms(text: &str) -> String {
     unique_terms(text).join(" AND ")
 }
 
+/// A token of a strict query: one word as `term` has it, several as a phrase, exactly as
+/// written and side by side. Empty when it holds no word.
+pub fn row_of_words(token: &str) -> String {
+    let folded = folded(token);
+    let words: Vec<&str> = WORD
+        .find_iter(&folded)
+        .map(|m| m.as_str())
+        .filter(|w| w.contains(char::is_alphanumeric))
+        .collect();
+    match words[..] {
+        [] => String::new(),
+        [word] => term(word),
+        _ => format!("\"{}\"", words.join(" ")),
+    }
+}
+
 fn unique_terms(text: &str) -> Vec<String> {
-    let folded = fold(&text.to_lowercase());
+    let folded = folded(text);
     let mut terms: Vec<String> = Vec::new();
     for m in WORD.find_iter(&folded) {
         let t = term(m.as_str());
