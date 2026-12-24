@@ -462,3 +462,28 @@ fn account_limits_every_action_to_one_box() {
     assert!(d.run(&typo[1..], tidy::undo_with).is_err());
     assert!(d.run(&typo[1..], tidy::unsubscribe_with).is_err());
 }
+
+#[test]
+fn unsubscribe_yes_takes_a_whole_address_and_that_one_only() {
+    let d = Desk::new();
+    newsletters(&d);
+    for part in [
+        "noreply",
+        "a.example",
+        "noreply@a",
+        "noreply@a.example noreply@b.example",
+    ] {
+        let e = d.run(&["--yes", part], tidy::unsubscribe_with).unwrap_err();
+        assert!(e.to_string().contains("whole address"), "{e:#}");
+    }
+    // An address that is part of another one is not that other one.
+    d.run(&["reply@a.example", "--yes"], tidy::unsubscribe_with)
+        .unwrap();
+    assert!(d.calls().is_empty());
+    d.run(&["NoReply@A.example", "--yes"], tidy::unsubscribe_with)
+        .unwrap();
+    assert_eq!(d.calls(), ["post https://a.example/u"]);
+    // Without --yes a part is enough to look.
+    d.run(&["a.example"], tidy::unsubscribe_with).unwrap();
+    assert!(d.calls().is_empty());
+}

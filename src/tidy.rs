@@ -584,6 +584,28 @@ fn unsubscribe_one(h: &Hands, t: &Target, yes: bool) -> Result<()> {
     Ok(())
 }
 
+/// The sender somebody typed. A whole address is that sender and no other. Part of one or a name
+/// may be anybody's, so it finds a sender to look at and never one to act on.
+fn named_sender(store: &Store, typed: &str, yes: bool) -> Result<String> {
+    let typed = typed.trim().to_lowercase();
+    let whole = typed.split_once('@').is_some_and(|(user, host)| {
+        !user.is_empty()
+            && host.split('.').count() > 1
+            && host.split('.').all(|part| !part.is_empty())
+            && !typed.contains(|c: char| c.is_whitespace() || "<>,".contains(c))
+            && !host.contains('@')
+    });
+    if whole {
+        return Ok(typed);
+    }
+    let found = crate::graph::resolve(&store.db, &typed).map(|(email, _)| email);
+    if yes {
+        let like = found.map_or(String::new(), |email| format!(" ({email}?)"));
+        bail!("unsubscribe --yes needs the sender's whole address, not {typed:?}{like}");
+    }
+    Ok(found.unwrap_or(typed))
+}
+
 pub fn unsubscribe(a: &Args) -> Result<()> {
     unsubscribe_with(a, &Hands::real())
 }
@@ -591,9 +613,8 @@ pub fn unsubscribe(a: &Args) -> Result<()> {
 pub fn unsubscribe_with(a: &Args, h: &Hands) -> Result<()> {
     let account = scope(a)?;
     let store = graph_store()?;
-    if let Some(sender) = a.pos.first() {
-        let (email, _) = crate::graph::resolve(&store.db, sender)
-            .or_else(|_| Ok::<_, anyhow::Error>((sender.to_lowercase(), String::new())))?;
+    if !a.pos.is_empty() {
+        let email = named_sender(&store, &a.words(0, "a sender")?, a.on("yes"))?;
         let Some((account, id)) = act::latest_from(&store.db, &email, account, &read_only()?)?
         else {
             println!("  {email}: no message from them in the index");

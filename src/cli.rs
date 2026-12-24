@@ -27,7 +27,8 @@ pub const USAGE: &str =
                                           in every account it changed
                                           (all of these take --account A for one box)
   solomail unsubscribe [SENDER] [--yes]   senders to unsubscribe from; with SENDER, the
-                                          RFC 8058 one-click POST (never sends mail)
+                                          RFC 8058 one-click POST (never sends mail);
+                                          --yes takes a whole address, not part of one
   solomail judge [-n N]                   the decision model labels your N top people
   solomail identities [--account A]       list Gmail send-as addresses and verification
   solomail send --account A --from EMAIL --to EMAIL[,..] [--cc EMAIL[,..]]
