@@ -161,6 +161,27 @@ fn a_letter_whose_answer_was_lost_is_not_sent_again() {
 }
 
 #[test]
+fn an_attempt_logged_after_a_torn_line_is_remembered() {
+    // Cut off after a brace, and inside a two-byte letter.
+    for torn in [&b"{\"action\":\"archive\""[..], b"{\"subject\":\"\xd0"] {
+        let w = world(|what| match what {
+            "POST messages/send" => None,
+            _ => NOT_HERE,
+        });
+        std::fs::write(w.log(), torn).unwrap();
+        assert_eq!(why(w.send(&letter("Hello"), &yes)).0, Stopped::Unknown);
+        // Killed before the outcome was written.
+        let log = std::fs::read(w.log()).unwrap();
+        let lines: Vec<&[u8]> = log.split_inclusive(|b| *b == b'\n').collect();
+        std::fs::write(w.log(), lines[..lines.len() - 1].concat()).unwrap();
+        let (stopped, said) = why(w.send(&letter("Hello"), &yes));
+        assert_eq!(stopped, Stopped::NotSent);
+        assert!(said.contains("--again"), "{said}");
+        assert_eq!(w.posts(), 1);
+    }
+}
+
+#[test]
 fn an_identical_letter_goes_out_once_a_week() {
     let w = world(takes_all);
     assert_eq!(w.send(&letter("Hello"), &yes).unwrap().id(), "m1");

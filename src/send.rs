@@ -515,8 +515,9 @@ impl Desk<'_> {
         if self.again {
             return Ok(());
         }
-        let text = match std::fs::read_to_string(&self.log) {
-            Ok(text) => text,
+        // A line cut inside a letter of its text must not make the others unreadable.
+        let text = match std::fs::read(&self.log) {
+            Ok(text) => String::from_utf8_lossy(&text).into_owned(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e).with_context(|| format!("reading {}", self.log.display())),
         };
@@ -556,19 +557,26 @@ impl Desk<'_> {
         Ok(())
     }
 
+    /// One line into the log, on the disk and read back before this returns.
     fn append(&self, mut entry: Value) -> Result<()> {
         entry["at"] = json!(chrono::Utc::now().to_rfc3339());
         entry["account"] = json!(self.acct.name);
         if let Some(dir) = self.log.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // A line some process was cut off in would swallow this one: start a fresh one.
+        let cut = std::fs::read(&self.log).is_ok_and(|l| l.last().is_some_and(|b| *b != b'\n'));
+        let line = entry.to_string();
         let mut f = std::fs::File::options()
             .create(true)
             .append(true)
             .open(&self.log)?;
         // One write, so that two processes never mix their lines.
-        f.write_all(format!("{entry}\n").as_bytes())?;
+        f.write_all(format!("{}{line}\n", if cut { "\n" } else { "" }).as_bytes())?;
         f.sync_data()?;
+        let log = std::fs::read(&self.log)?;
+        let found = log.split(|b| *b == b'\n').any(|l| l == line.as_bytes());
+        ensure!(found, "{} does not hold the entry", self.log.display());
         Ok(())
     }
 
