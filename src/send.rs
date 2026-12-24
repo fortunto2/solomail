@@ -313,7 +313,7 @@ impl Desk<'_> {
             self.acct.name,
             READING.as_secs()
         ));
-        let (ready, mailbox) = self.prepare(source).map_err(not_sent)?;
+        let (ready, mailbox) = self.prepare(source, yes).map_err(not_sent)?;
         let from = ready.letter.from.email.clone();
         let response = if yes {
             self.deliver(source, &ready, &mailbox)?
@@ -328,9 +328,17 @@ impl Desk<'_> {
     }
 
     /// Everything Gmail has to say before the letter is final, and the mailbox's address.
-    fn prepare(&self, source: &Source) -> Result<(Ready, String)> {
+    fn prepare(&self, source: &Source, yes: bool) -> Result<(Ready, String)> {
         let list = self.api.send_as()?;
         let (aliases, primary) = checked_aliases(&list, self.acct)?;
+        if yes && self.acct.email.is_none() {
+            let (name, is) = (&self.acct.name, primary.unwrap_or("an unknown address"));
+            bail!(
+                "account {name} has no `email` in {}, so nothing says this is the right mailbox. \
+                 Gmail is signed in as {is}: if that is the one, add email = \"{is}\" to [accounts.{name}]",
+                crate::config_path().display()
+            );
+        }
         let ready = match source {
             Source::File {
                 from,

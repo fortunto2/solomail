@@ -389,6 +389,18 @@ fn a_reply_goes_to_somebody_in_the_thread() {
 }
 
 #[test]
+fn an_account_without_an_email_cannot_send() {
+    let mut w = world(takes_all);
+    w.acct.email = None;
+    let (stopped, said) = why(w.send(&letter("Hello"), &yes));
+    assert_eq!(stopped, Stopped::NotSent);
+    assert!(said.contains("email = \"me@example.org\""), "{said}");
+    assert_eq!(w.posts(), 0);
+    let draft = w.desk(&yes).handle(&letter("Hello"), false).unwrap();
+    assert_eq!(draft.mailbox, "me@example.org");
+}
+
+#[test]
 fn a_silent_gmail_is_given_up_before_the_window() {
     let w = world(|what| {
         if what == "GET settings/sendAs" {
