@@ -22,6 +22,8 @@ static ENV: Mutex<()> = Mutex::new(());
 struct Mail {
     calls: Vec<String>,
     down: Vec<String>,
+    /// Link -> the status of a POST to it, 200 when not here.
+    answers: BTreeMap<String, u16>,
     /// Letter -> its List-Unsubscribe link.
     links: BTreeMap<String, String>,
 }
@@ -136,7 +138,7 @@ impl Desk {
             if mail.down.iter().any(|d| d == url) {
                 bail!("timed out");
             }
-            Ok(200)
+            Ok(mail.answers.get(url).copied().unwrap_or(200))
         };
         let hands = Hands {
             journal: Journal::here(),
@@ -486,4 +488,52 @@ fn unsubscribe_yes_takes_a_whole_address_and_that_one_only() {
     // Without --yes a part is enough to look.
     d.run(&["a.example"], tidy::unsubscribe_with).unwrap();
     assert!(d.calls().is_empty());
+}
+
+#[test]
+fn an_unsubscribe_the_server_did_not_take_is_a_failure() {
+    let d = Desk::new();
+    newsletters(&d);
+    let link = "https://a.example/u".to_string();
+    for status in [302, 404, 500] {
+        d.mail.lock().unwrap().answers.insert(link.clone(), status);
+        let one = ["noreply@a.example", "--yes"];
+        let e = d.run(&one, tidy::unsubscribe_with).unwrap_err();
+        assert!(e.to_string().contains(&format!("HTTP {status}")), "{e:#}");
+    }
+    // Not taken, so a plan asks again.
+    d.mail.lock().unwrap().answers.clear();
+    d.calls();
+    d.run(&["unsubscribe", "--yes"], tidy::apply_with).unwrap();
+    assert!(d.calls().contains(&format!("post {link}")));
+}
+
+#[test]
+fn the_one_click_post_stays_with_the_host_the_letter_named() {
+    let (first, other) = [(); 2]
+        .map(|()| tiny_http::Server::http("127.0.0.1:0").unwrap())
+        .into();
+    let at = |s: &tiny_http::Server| format!("http://{}/u", s.server_addr().to_ip().unwrap());
+    let (url, elsewhere) = (at(&first), at(&other));
+    let answer = std::thread::spawn(move || {
+        let location = format!("Location: {elsewhere}");
+        let to = location.parse::<tiny_http::Header>().unwrap();
+        let request = first.recv().unwrap();
+        let post = request.method() == &tiny_http::Method::Post;
+        request
+            .respond(tiny_http::Response::empty(302).with_header(to))
+            .unwrap();
+        post
+    });
+    let followed = std::thread::spawn(move || {
+        let request = other
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        request
+            .map(|r| r.respond(tiny_http::Response::empty(200)))
+            .is_some()
+    });
+    assert_eq!(solomail::act::one_click(&url).unwrap(), 302);
+    assert!(answer.join().unwrap());
+    assert!(!followed.join().unwrap(), "the redirect was followed");
 }

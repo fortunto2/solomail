@@ -723,11 +723,15 @@ pub fn parse_unsubscribe(headers: &[(String, String)]) -> Unsub {
     }
 }
 
-/// The one-click POST (RFC 8058). Returns the HTTP status.
+/// The one-click POST (RFC 8058). Returns the HTTP status. A redirect is not followed: the
+/// letter named this host and no other, and the RFC has none.
 pub fn one_click(url: &str) -> Result<u16> {
     let agent = crate::google::http(30);
     let resp = agent
         .post(url)
+        .config()
+        .max_redirects(0)
+        .build()
         .send_form([("List-Unsubscribe", "One-Click")])?;
     Ok(resp.status().as_u16())
 }

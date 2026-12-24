@@ -569,7 +569,19 @@ fn unsubscribe_one(h: &Hands, t: &Target, yes: bool) -> Result<()> {
         (Some(url), true) => {
             let status = (h.post)(url)?;
             act::log_unsubscribe(&h.journal, &t.account, sender, url, status)?;
-            println!("  {sender}: one-click unsubscribe sent (HTTP {status})");
+            match status {
+                200..300 => {
+                    println!("  {sender}: one-click unsubscribe taken (HTTP {status})");
+                }
+                300..400 => bail!(
+                    "not unsubscribed: the link redirects (HTTP {status}), which one-click may not; by hand: {}",
+                    u.links.join("  ")
+                ),
+                _ => bail!(
+                    "not unsubscribed: the sender's server refused (HTTP {status}); by hand: {}",
+                    u.links.join("  ")
+                ),
+            }
         }
         (Some(url), false) => println!(
             "  {sender}: one-click unsubscribe available ({})",
