@@ -845,7 +845,12 @@ fn drop_old_plans() {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let age = e.metadata().and_then(|m| m.modified()).map(|t| t.elapsed());
-        if name.starts_with("plan-") && matches!(age, Ok(Ok(a)) if a > day) {
+        let id = name
+            .strip_prefix("plan-")
+            .and_then(|n| n.strip_suffix(".json"));
+        // only names plan_file() gives: the folder may be the owner's own (SOLOMAIL_DB)
+        let ours = id.is_some_and(|i| i.len() == 12 && i.chars().all(|c| c.is_ascii_hexdigit()));
+        if ours && matches!(age, Ok(Ok(a)) if a > day) {
             let _ = std::fs::remove_file(e.path());
         }
     }

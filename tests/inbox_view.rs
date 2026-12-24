@@ -396,3 +396,18 @@ fn a_plan_is_applied_by_the_id_of_the_view_that_showed_it() {
     let left = left.map(|e| e.unwrap().file_name().into_string().unwrap());
     assert_eq!(left.filter(|n| n.ends_with(".tmp")).count(), 0);
 }
+
+#[test]
+fn only_plans_solomail_wrote_are_cleaned_up() {
+    let b = Box_::new();
+    let dir = inbox::plan_path().parent().unwrap().to_path_buf();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 86_400);
+    let names = ["plan-0123456789ab.json", "plan-2026.json", "plan-b.md"];
+    for name in names {
+        let f = std::fs::File::create(dir.join(name)).unwrap();
+        f.set_modified(old).unwrap();
+    }
+    b.view(3);
+    let left = names.map(|n| dir.join(n).exists());
+    assert_eq!(left, [false, true, true], "{names:?}");
+}
