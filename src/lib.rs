@@ -236,3 +236,19 @@ pub fn search_at(path: &Path, query: &str, account: Option<&str>, n: usize) -> R
     let q = search::Query::parse(query, account, chrono::Utc::now().timestamp_millis())?;
     q.run(&st.db, n)
 }
+
+/// The messages a bulk action (archive, trash) takes: the same operators, read strictly
+/// (`Query::parse_strict`), at most `n`. The flag says that the limit left some out.
+pub fn select_at(
+    path: &Path,
+    query: &str,
+    account: Option<&str>,
+    n: usize,
+) -> Result<(Vec<Value>, bool)> {
+    let st = store::Store::open(path)?;
+    let q = search::Query::parse_strict(query, account, chrono::Utc::now().timestamp_millis())?;
+    let mut hits = q.run(&st.db, n.saturating_add(1))?;
+    let more = hits.len() > n;
+    hits.truncate(n);
+    Ok((hits, more))
+}
