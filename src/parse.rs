@@ -404,16 +404,7 @@ static LINK: LazyLock<Regex> = LazyLock::new(|| {
 pub fn readable(body: &str) -> String {
     let (_, smuggled) = crate::guard::strip_invisible(body);
     let t = if MARKUP.is_match(body) {
-        let linked = LINK.replace_all(body, |c: &regex::Captures| {
-            let text = TAG.replace_all(&c[2], " ").trim().to_string();
-            let url = &c[1];
-            if text.is_empty() || text == url || url.starts_with("mailto:") {
-                format!(" {text} ")
-            } else {
-                format!(" {text} ({url}) ")
-            }
-        });
-        html_to_text(&linked)
+        lay_out(body, true)
     } else {
         // plain parts of newsletters carry entities too (`Sent by Discord &bull;`)
         html_entities(body)
@@ -460,11 +451,36 @@ pub fn short_links(text: &str) -> String {
     .into_owned()
 }
 
+/// Each link as `text (url)`, its inner markup dropped.
+fn inline_links(html: &str) -> String {
+    LINK.replace_all(html, |c: &regex::Captures| {
+        let text = TAG.replace_all(&c[2], " ").trim().to_string();
+        let url = &c[1];
+        if text.is_empty() || text == url || url.starts_with("mailto:") {
+            format!(" {text} ")
+        } else {
+            format!(" {text} ({url}) ")
+        }
+    })
+    .into_owned()
+}
+
 /// An HTML message as text, laid out by a real HTML parser (html2text on html5ever): layout
 /// tables read one cell per line, entities decoded, scripts and styles dropped. A document it
 /// cannot render falls back to the tag-stripping regexes.
 pub fn html_to_text(html: &str) -> String {
-    let (marked, _) = crate::guard::mark_hidden(html);
+    lay_out(html, false)
+}
+
+/// `html_to_text`, with each link's address beside its text when `links` is set. Hidden text
+/// goes first: a link's own style is what shows or hides it, and inlining drops that style.
+fn lay_out(html: &str, links: bool) -> String {
+    let (mut marked, hidden) = crate::guard::mark_hidden(html);
+    let mut whole = std::borrow::Cow::Borrowed(html);
+    if links {
+        marked = inline_links(&marked);
+        whole = inline_links(html).into();
+    }
     let render = |doc: &str, css: bool| {
         let c = html2text::config::plain_no_decorate()
             .raw_mode(true)
@@ -478,8 +494,8 @@ pub fn html_to_text(html: &str) -> String {
     // document hides anything at all
     let mut hidden_note = None;
     if let Ok(visible) = &rendered
-        && marked.to_ascii_lowercase().contains("display")
-        && let Ok(all) = render(html, false)
+        && (hidden > 0 || marked.to_ascii_lowercase().contains("display"))
+        && let Ok(all) = render(&whole, false)
     {
         let shown = crate::guard::scan(visible);
         let hidden: Vec<&str> = crate::guard::scan(&all)
@@ -491,7 +507,7 @@ pub fn html_to_text(html: &str) -> String {
     let t = match rendered {
         Ok(t) => t,
         Err(_) => {
-            let t = DROP.replace_all(html, " ");
+            let t = DROP.replace_all(&marked, " ");
             let t = BREAK.replace_all(&t, "\n");
             html_entities(&TAG.replace_all(&t, " "))
         }
