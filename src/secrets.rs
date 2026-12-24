@@ -343,7 +343,9 @@ impl Known {
         let mut found = secrets_in(&format!("{subject}\n{body}"), keep);
         if !keep.contains(&"login-code")
             && (CODE_SUBJECT.is_match(subject)
-                || YOUR_CODE.is_match(subject) && !OTHER_CODE.is_match(subject))
+                || YOUR_CODE
+                    .find(subject)
+                    .is_some_and(|m| !OTHER_CODE.is_match(m.as_str())))
             && let Some(c) = FIRST_NUMBER.captures(body)
             && !is_year(&c[1])
         {
@@ -713,6 +715,7 @@ mod tests {
             "Your PIN",
             "Your code",
             "Your Acme code",
+            "Your code for Booking.com",
             "OTP",
             "Ваш код",
             "Код для входа",

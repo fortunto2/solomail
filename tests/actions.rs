@@ -144,7 +144,9 @@ impl Desk {
             journal: Journal::here(),
             writer: &writer,
             reader: &writer,
-            confirm: &solomail::approve::decide,
+            confirm: &|action, title, body| {
+                solomail::approve::decide(action, &solomail::approve::Page::text(title, body))
+            },
             post: &post,
         };
         let line: Vec<String> = line.iter().map(|w| w.to_string()).collect();
@@ -405,6 +407,11 @@ fn a_plan_unsubscribes_by_the_letters_it_showed() {
         let id = at.split_once('/').unwrap().1.to_string();
         let other = "https://other.example/u".to_string();
         d.mail.lock().unwrap().links.insert(id, other);
+    }
+    // Of the letters shown, the newest has the link that still works.
+    for id in ["a1", "a2", "a3"] {
+        let old = "https://other.example/old".to_string();
+        d.mail.lock().unwrap().links.insert(id.into(), old);
     }
     d.run(&["unsubscribe", "--yes"], tidy::apply_with).unwrap();
     let calls = d.calls();

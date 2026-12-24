@@ -165,6 +165,7 @@ fn an_entry_that_names_no_letters_is_damaged_and_not_passed_over() {
     for lost in [
         json!({"action": "trash", "account": "rs", "run": "r2"}),
         json!({"action": "trash", "account": "rs", "run": "r2", "ids": [null]}),
+        json!({"action": "trash", "account": "rs", "run": "r2", "ids": null, "missing": []}),
     ] {
         std::fs::write(d.log(), &whole).unwrap();
         let journal = Journal::at(d.log());

@@ -79,8 +79,14 @@ fn takes_all(what: &str) -> Option<(u16, Value)> {
     }
 }
 
-fn yes(_: &str, _: &str) -> Result<Reply> {
+fn yes(_: &Page) -> Result<Reply> {
     Ok(Answer::Approved.into())
+}
+
+/// The page as one text: `To: Jane`, a line each, then the letter.
+fn whole(page: &Page) -> String {
+    let line = |(k, v): &(String, String)| format!("{}: {v}\n", k.trim_start_matches(['!', '^']));
+    page.facts.iter().map(line).collect::<String>() + "\n" + &page.body
 }
 
 fn letter(body: &str) -> Source<'static> {
@@ -105,11 +111,11 @@ impl World {
         self.dir.path().join("actions.jsonl")
     }
 
-    fn send(&self, source: &Source, confirm: &dyn Fn(&str, &str) -> Result<Reply>) -> Result<Done> {
+    fn send(&self, source: &Source, confirm: &dyn Fn(&Page) -> Result<Reply>) -> Result<Done> {
         self.desk(confirm).handle(source, true)
     }
 
-    fn desk<'a>(&'a self, confirm: &'a dyn Fn(&str, &str) -> Result<Reply>) -> Desk<'a> {
+    fn desk<'a>(&'a self, confirm: &'a dyn Fn(&Page) -> Result<Reply>) -> Desk<'a> {
         Desk {
             acct: &self.acct,
             api: &self.api,
@@ -154,7 +160,7 @@ fn a_letter_whose_answer_was_lost_is_not_sent_again() {
     );
     assert_eq!(w.posts(), 1);
 
-    let asked = |_: &str, _: &str| panic!("asked to approve a letter that may have arrived");
+    let asked = |_: &Page| panic!("asked to approve a letter that may have arrived");
     let (stopped, said) = why(w.send(&letter("Hello"), &asked));
     assert_eq!(stopped, Stopped::NotSent);
     assert!(said.contains("--again"), "{said}");
@@ -212,7 +218,7 @@ fn an_identical_letter_goes_out_once_a_week() {
     assert!(said.contains("was sent at"), "{said}");
     w.send(&letter("Hello again"), &yes).unwrap();
     // Sent by another process while this one waited for approval.
-    let raced = |_: &str, _: &str| {
+    let raced = |_: &Page| {
         w.send(&letter("Race"), &yes)
             .map(|_| Answer::Approved.into())
     };
@@ -291,7 +297,7 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
     let draft = Source::Draft("d1");
 
     // Edited again while the window was open.
-    let edited = |_: &str, _: &str| {
+    let edited = |_: &Page| {
         *held.lock().unwrap() = raw("Another text");
         Ok(Answer::Approved.into())
     };
@@ -300,7 +306,8 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
     assert!(said.contains("changed in Gmail"), "{said}");
     assert_eq!(w.posts(), 0);
 
-    let read = |_: &str, preview: &str| {
+    let read = |page: &Page| {
+        let preview = whole(page);
         for part in [
             "Another text",
             "To: jane@example.org",
@@ -310,7 +317,7 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
         ] {
             assert!(preview.contains(part), "{part} in {preview}");
         }
-        yes("", "")
+        Ok(Answer::Approved.into())
     };
     w.send(&draft, &read).unwrap();
     let approved = json!({"id":"d1", "message":{"raw": raw("Another text")}});
@@ -322,6 +329,80 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
     let text = "From: x@example.org\r\nTo: jane@example.org\r\n\r\nHi";
     *held.lock().unwrap() = URL_SAFE_NO_PAD.encode(text);
     assert!(w.send(&draft, &yes).unwrap_err().is::<InvalidFrom>());
+}
+
+/// The owner corrects the text in the window, and that is the letter: from a file or a draft.
+#[test]
+fn a_text_changed_in_the_window_is_the_one_that_leaves() {
+    let text = "From: Team <team@example.org>\r\nTo: jane@example.org\r\nIn-Reply-To: <x@y>\r\n\
+                Content-Type: text/plain;\r\n charset=utf-8\r\nSubject: Plan\r\n\r\nHelo";
+    let raw = URL_SAFE_NO_PAD.encode(text);
+    let w = world(move |what| match what {
+        "GET drafts/d1" => Some((200, json!({"id":"d1","message":{"raw":raw}}))),
+        "POST drafts/send" => Some((200, json!({"id":"m1"}))),
+        _ => takes_all(what),
+    });
+    let fix = |page: &Page| {
+        assert!(page.editable);
+        let text = Some("Hello, Jane\nПривет".to_string());
+        Ok(Reply {
+            text,
+            ..Reply::from(Answer::Approved)
+        })
+    };
+    for (source, call) in [
+        (letter("Helo"), "POST messages/send"),
+        (Source::Draft("d1"), "POST drafts/send"),
+    ] {
+        w.send(&source, &fix).unwrap();
+        let seen = w.seen.lock().unwrap();
+        let (_, sent) = seen.iter().rev().find(|(what, _)| what == call).unwrap();
+        let message = if call == "POST drafts/send" {
+            &sent["message"]
+        } else {
+            sent
+        };
+        let left = Letter::parse(message).unwrap();
+        assert_eq!(
+            left.body.replace("\r\n", "\n").trim(),
+            "Hello, Jane\nПривет"
+        );
+        assert_eq!(
+            (left.whom().as_str(), left.subject.as_str()),
+            ("jane@example.org", "Plan")
+        );
+        assert_eq!(left.from.email, "team@example.org");
+        let raw = crate::attach::decode_b64(s(message, "raw")).unwrap();
+        let raw = String::from_utf8(raw).unwrap();
+        assert_eq!(raw.matches("Content-Type").count(), 1, "{raw}");
+        assert_eq!(
+            raw.contains("In-Reply-To: <x@y>"),
+            call == "POST drafts/send"
+        );
+        drop(seen);
+        std::fs::remove_file(w.log()).unwrap();
+    }
+    // The letter that left is the one that is not sent twice, and an emptied one does not leave.
+    w.send(&letter("Helo"), &fix).unwrap();
+    assert_eq!(why(w.send(&letter("Helo"), &fix)).0, Stopped::NotSent);
+    let empty = |_: &Page| {
+        let text = Some(" \n".to_string());
+        Ok(Reply {
+            text,
+            ..Reply::from(Answer::Approved)
+        })
+    };
+    assert!(why(w.send(&letter("Other"), &empty)).1.contains("deleted"));
+}
+
+/// Its text is not the whole of a letter with an HTML version or a file.
+#[test]
+fn only_a_plain_letter_can_be_changed_in_the_window() {
+    let of = |head: &str| super::body::editable(format!("To: a@x.org\r\n{head}\r\nHi").as_bytes());
+    assert!(of("") && of("content-type: Text/Plain; charset=utf-8\r\n"));
+    assert!(!of("Content-Type: text/html\r\n"));
+    assert!(!of("Content-Type:\r\n multipart/mixed; boundary=b\r\n"));
+    assert!(!of("Content-Disposition: attachment\r\n"));
 }
 
 /// Both versions of a letter leave, so a price in the plain one cannot hide behind the HTML.
@@ -336,11 +417,11 @@ fn a_draft_that_says_two_things_shows_both() {
              <p>Approved for <b>$100</b>, <a href=\"https://x.org/a\">see here</a></p>\r\n--b--\r\n"
         );
         let raw = URL_SAFE_NO_PAD.encode(text);
-        Letter::parse(&json!({"raw": raw})).unwrap().preview("work")
+        Letter::parse(&json!({"raw": raw})).unwrap().body
     };
     let two = preview("Approved for $10,000, see here");
     assert!(two.contains("$100,") && two.contains("$10,000"), "{two}");
-    for other in ["$1,00", "-$100", "- $100", "€100"] {
+    for other in ["$1,00", "-$100", "- $100", "€100", "$1*00"] {
         let shown = preview(&format!("Approved for {other}, see here"));
         assert!(shown.contains(other), "{shown}");
     }
@@ -395,7 +476,7 @@ fn a_draft_whose_answer_was_lost_is_not_sent_again() {
         let draft = Source::Draft("d1");
         assert_eq!(why(w.send(&draft, &yes)).0, Stopped::Unknown);
         assert_eq!(w.posts(), 1);
-        let asked = |_: &str, _: &str| panic!("asked to approve a letter that may have arrived");
+        let asked = |_: &Page| panic!("asked to approve a letter that may have arrived");
         let (stopped, said) = why(w.send(&draft, &asked));
         assert_eq!(stopped, Stopped::NotSent);
         assert!(said.contains("--again"), "{said}");
@@ -417,7 +498,7 @@ fn a_reviewed_draft_and_its_file_are_one_letter() {
 #[test]
 fn only_delivery_requires_approval_of_the_full_message() {
     let w = world(takes_all);
-    let never = |_: &str, _: &str| panic!("draft asked for approval");
+    let never = |_: &Page| panic!("draft asked for approval");
     w.desk(&never).handle(&letter("Hello"), false).unwrap();
     assert_eq!(w.posts(), 1);
     let m = mail();
@@ -431,7 +512,8 @@ fn only_delivery_requires_approval_of_the_full_message() {
         thread: None,
     };
     let answer = |answer: Answer| {
-        move |title: &str, preview: &str| {
+        move |page: &Page| {
+            let (title, preview) = (page.title.as_str(), whole(page));
             assert_eq!(
                 title,
                 "Send this email to a@example.org, b+work@example.org?"
@@ -440,8 +522,8 @@ fn only_delivery_requires_approval_of_the_full_message() {
             assert_eq!(
                 preview,
                 format!(
-                    "Mailbox: work (me@example.org)\nFrom: {} <team@example.org>\nTo: a@example.org, b+work@example.org\nCc: copy@example.org\nSubject: {}\n\n{}",
-                    m.name, m.subject, m.body
+                    "To: a@example.org, b+work@example.org\nSubject: {}\nCc: copy@example.org\nFrom: {} <team@example.org>\nMailbox: work (me@example.org)\n\n{}",
+                    m.subject, m.name, m.body
                 )
             );
             Ok(answer.clone().into())
@@ -500,10 +582,11 @@ fn a_reply_goes_to_somebody_in_the_thread() {
         );
     }
     assert_eq!(w.posts(), 0);
-    let read = |_: &str, preview: &str| {
+    let read = |page: &Page| {
+        let preview = whole(page);
         let line = "In reply to: Jane <jane@example.org>, Tue, 1 Dec 2026 10:00:00 +0000\n";
         assert!(preview.contains(line), "{preview}");
-        yes("", "")
+        Ok(Answer::Approved.into())
     };
     w.send(&to("jane@example.org"), &read).unwrap();
     w.handover = true;

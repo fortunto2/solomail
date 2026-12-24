@@ -56,7 +56,9 @@ impl Hands<'_> {
             journal: Journal::here(),
             writer: &writer,
             reader: &reader,
-            confirm: &crate::approve::decide,
+            confirm: &|action, title, body| {
+                crate::approve::decide(action, &crate::approve::Page::text(title, body))
+            },
             post: &act::one_click,
         }
     }
@@ -395,16 +397,13 @@ pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
         if g["unsubscribe"] == true {
             // each by its newest letter in the plan: a sender may run several lists, and a letter
             // that came since is not what the owner looked at
-            let mut newest: BTreeMap<(&str, &str), (&str, &str)> = BTreeMap::new();
+            let mut shown: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
             for p in &mine {
-                let this = (s(p, "date"), s(p, "id"));
-                let best = newest
-                    .entry((s(p, "email"), s(p, "account")))
-                    .or_insert(this);
-                *best = this.max(*best);
+                let of = shown.entry((s(p, "email"), s(p, "account"))).or_default();
+                of.push(s(p, "id"));
             }
             // a no to the first half of the group's action is a no to the whole of it
-            if let Err(e) = unsubscribe_all(h, &newest, a.on("yes"), &mut trouble) {
+            if let Err(e) = unsubscribe_all(h, &store, &shown, a.on("yes"), &mut trouble) {
                 trouble.add("unsubscribe", e);
                 continue;
             }
@@ -422,16 +421,21 @@ pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
     trouble.end()
 }
 
-/// Unsubscribe from these (sender, account) by the letter (date, id) the plan showed, less those
+/// Unsubscribe from these (sender, account) by the newest letter the plan showed, less those
 /// that took one already, or say what is there. An error: nobody was asked.
 fn unsubscribe_all(
     h: &Hands,
-    senders: &BTreeMap<(&str, &str), (&str, &str)>,
+    store: &Store,
+    senders: &BTreeMap<(&str, &str), Vec<&str>>,
     yes: bool,
     trouble: &mut Trouble,
 ) -> Result<()> {
     let mut targets = Vec::new();
-    for ((sender, account), (_, id)) in senders {
+    for ((sender, account), ids) in senders {
+        let Some(id) = act::newest_of(&store.db, account, ids)? else {
+            println!("  {sender}: no message from them in the index");
+            continue;
+        };
         if let Some(at) = h.journal.unsubscribed(sender, account)? {
             println!(
                 "  {sender}: unsubscribed at {at}, not asked again (`solomail unsubscribe {sender} --yes` does)"
@@ -441,7 +445,7 @@ fn unsubscribe_all(
         targets.push(Target {
             sender: sender.to_string(),
             account: account.to_string(),
-            id: id.to_string(),
+            id,
         });
     }
     if yes && !targets.is_empty() {

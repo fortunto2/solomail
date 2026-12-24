@@ -879,15 +879,20 @@ impl Writer {
         let remove: Vec<&str> = old.iter().map(String::as_str).collect();
         let add: Vec<&str> = new.iter().map(String::as_str).collect();
         // All of them have moved, whatever the index has to say about one of them below.
+        use crate::act::relabel_local;
         let known = |from: &u32| at.uids.get(from).cloned();
         moved.extend(pairs.iter().filter_map(|(from, _)| known(from)));
+        // One the index does not take must not lose the place of the others.
+        let mut written = Ok(());
         for (from, to) in pairs {
             if let Some(id) = at.uids.get(&from) {
-                locate(&tx, &self.account, id, dest, validity, to)?;
-                crate::act::relabel_local(&tx, &self.account, id, &add, &remove)?;
+                let one = locate(&tx, &self.account, id, dest, validity, to)
+                    .and_then(|()| relabel_local(&tx, &self.account, id, &add, &remove));
+                written = written.and(one);
             }
         }
-        Ok(tx.commit()?)
+        tx.commit()?;
+        written
     }
 
     /// Set or clear `\Seen`. Returns the ids the index knows a place for.

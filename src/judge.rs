@@ -238,7 +238,7 @@ pub fn messages(
         let body: String = known.hide_in(&body).chars().take(1500).collect();
         let state = format!(
             "{}\nSubject: {}\n\n{body}",
-            known.hide_in(&head),
+            crate::secrets::name_for_model(&known.hide_in(&head)),
             known.hide_in(&subject)
         );
         todo.push((account.clone(), id.clone(), state));
@@ -377,7 +377,12 @@ mod tests {
         for (id, from, subject, body) in [
             ("pin", "Bank", "Your PIN", "571204 is it. Do not share."),
             ("bare", "Shop", "630718", "Your code is 630718."),
-            ("name", "749036", "Hello", "Your code is 749036."),
+            (
+                "name",
+                "749036",
+                "Hello",
+                "Your code is the number in the name.",
+            ),
         ] {
             let m = Message {
                 id: id.into(),

@@ -312,12 +312,12 @@ impl Journal {
 /// holds something else, part of it is lost.
 fn says_what(e: &Value) -> bool {
     let changes = e["action"] == "archive" || e["action"] == "trash";
-    let mut lists = ["ids", "intended", "missing", "untouched"]
+    let lists: Vec<&Value> = ["ids", "intended", "missing", "untouched"]
         .iter()
-        .filter_map(|k| e[k].as_array())
-        .peekable();
-    let named = !changes || lists.peek().is_some();
-    named && lists.flatten().all(Value::is_string)
+        .filter_map(|k| e.get(k))
+        .collect();
+    let ids = |l: &&Value| l.as_array().is_some_and(|l| l.iter().all(Value::is_string));
+    (!changes || !lists.is_empty()) && lists.iter().all(ids)
 }
 
 /// The archives and trashes of the log in order, less what was undone.
@@ -752,6 +752,16 @@ pub fn latest_from(
             params![sender, account, json!(except).to_string()],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
+        .optional()?)
+}
+
+/// The newest of these letters of `account`.
+pub(crate) fn newest_of(db: &Connection, account: &str, ids: &[&str]) -> Result<Option<String>> {
+    let sql = "SELECT id FROM messages WHERE account = ? AND id IN (SELECT value FROM json_each(?))
+               ORDER BY date_ms DESC LIMIT 1";
+    let ids = json!(ids).to_string();
+    Ok(db
+        .query_row(sql, params![account, ids], |r| r.get(0))
         .optional()?)
 }
 

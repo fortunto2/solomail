@@ -4,7 +4,7 @@
 //! Gmail answers (`send`, or `send-failed` with what is known), so a send that was cut off
 //! is seen by the next one: the same letter is not sent twice without `--again`.
 
-mod draft;
+mod body;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::act::put_line;
-use crate::approve::{Answer, Reply, note};
+use crate::approve::{Answer, Page, Reply, note};
 use crate::args::Args;
 use crate::cli::{pretty, s};
 use crate::google::{Google, MaybeSubmitted, pct};
@@ -173,7 +173,7 @@ fn run(a: &Args) -> Result<()> {
         acct: &acct,
         api: &api,
         log: crate::act::log_path(),
-        confirm: &|title, preview| crate::approve::decide("send", title, preview),
+        confirm: &|page| crate::approve::decide("send", page),
         again: a.on("again"),
         handover: a.on("handover"),
     };
@@ -277,7 +277,7 @@ struct Desk<'a> {
     acct: &'a crate::Account,
     api: &'a Google,
     log: PathBuf,
-    confirm: &'a dyn Fn(&str, &str) -> Result<Reply>,
+    confirm: &'a dyn Fn(&Page) -> Result<Reply>,
     /// Send even a letter that went out before, or may have.
     again: bool,
     /// Reply in a thread to somebody who took no part in it.
@@ -303,6 +303,28 @@ struct Ready {
     /// The Gmail message to submit; of a draft, the text Gmail held when it was read.
     message: Value,
     letter: Letter,
+}
+
+impl Ready {
+    /// What the approval window shows. A plain text can be changed there.
+    fn page(&self, mailbox: &str) -> Result<Page> {
+        Ok(Page {
+            title: format!("Send this email to {}?", self.letter.whom()),
+            facts: self.letter.facts(mailbox),
+            body: self.letter.body.clone(),
+            editable: body::editable(&crate::attach::decode_b64(s(&self.message, "raw"))?),
+        })
+    }
+
+    /// The same letter with the text the owner left in the window.
+    fn with_text(&self, text: &str) -> Result<Self> {
+        let raw = crate::attach::decode_b64(s(&self.message, "raw"))?;
+        let mut message = self.message.clone();
+        message["raw"] = json!(URL_SAFE_NO_PAD.encode(body::with_text(&raw, text)?));
+        let mut letter = self.letter.clone();
+        letter.body = lf(text);
+        Ok(Self { message, letter })
+    }
 }
 
 impl Desk<'_> {
@@ -440,18 +462,23 @@ impl Desk<'_> {
 
     /// Approval, then one submission between two log entries.
     fn deliver(&self, source: &Source, ready: &Ready, mailbox: &str) -> Result<Value> {
-        let (letter, name) = (&ready.letter, &self.acct.name);
-        let hash = letter.hash(name);
-        self.check_repeat(&hash).context(Stopped::NotSent)?;
-        let title = format!("Send this email to {}?", letter.whom());
-        let preview = letter.preview(&format!("{name} ({mailbox})"));
-        let reply = (self.confirm)(&title, &preview).context(Stopped::NotSent)?;
+        let name = &self.acct.name;
+        self.check_repeat(&ready.letter.hash(name))
+            .context(Stopped::NotSent)?;
+        let page = ready.page(&format!("{name} ({mailbox})"))?;
+        let reply = (self.confirm)(&page).context(Stopped::NotSent)?;
         if let Some(why) = reply.refusal() {
             return Err(anyhow!(why).context(match reply.answer {
                 Answer::Refused => Stopped::Declined,
                 _ => Stopped::NoAnswer,
             }));
         }
+        let edited = reply.text.map(|text| ready.with_text(&text)).transpose();
+        let edited = edited.context(Stopped::NotSent)?;
+        // What Gmail held is compared with what was read, and what leaves is what was approved.
+        let (held, ready) = (&ready.message["raw"], edited.as_ref().unwrap_or(ready));
+        let letter = &ready.letter;
+        let hash = letter.hash(name);
         // From the last look at the log to the answer in it, one send at a time.
         let _turn = crate::approve::turn(
             &self.log.with_file_name(format!("send-{name}.lock")),
@@ -459,7 +486,7 @@ impl Desk<'_> {
         )
         .context(Stopped::NotSent)?;
         let id = self
-            .last_look(source, ready, &hash)
+            .last_look(source, held, letter, &hash)
             .context(Stopped::NotSent)?;
         note(&format!("Submitting the letter to {}", letter.whom()));
         self.api.finish_within(SUBMITTING);
@@ -493,18 +520,24 @@ impl Desk<'_> {
 
     /// The checks the approval wait has made stale, and the log entry without which nothing
     /// is submitted. Returns the attempt's id.
-    fn last_look(&self, source: &Source, ready: &Ready, hash: &str) -> Result<String> {
+    fn last_look(
+        &self,
+        source: &Source,
+        held: &Value,
+        letter: &Letter,
+        hash: &str,
+    ) -> Result<String> {
         self.check_repeat(hash)?;
         self.api.finish_within(READING);
         if let Source::Draft(id) = source {
             let now = self.api.draft(id)?;
             ensure!(
-                now["message"]["raw"] == ready.message["raw"],
+                now["message"]["raw"] == *held,
                 "the draft changed in Gmail while it waited for approval: run this again to approve the new text"
             );
         }
         self.api.ready()?;
-        let (id, letter) = (crate::google::random_state(), &ready.letter);
+        let id = crate::google::random_state();
         self.append(json!({"action":"send-attempt", "attempt":id, "hash":hash,
             "to":joined(&letter.to), "cc":joined(&letter.cc), "subject":letter.subject}))
             .context("the attempt could not be logged")?;
@@ -586,7 +619,7 @@ fn stopped(e: &anyhow::Error) -> Stopped {
 }
 
 /// A letter in the words the owner reads before it goes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Letter {
     from: Addr,
     to: Vec<Addr>,
@@ -653,7 +686,7 @@ impl Letter {
                     (name, p.decoded_len(), sha(p.raw_body()))
                 })
                 .collect(),
-            body: draft::body(&m),
+            body: body::body(&m),
             reply: None,
         };
         ensure!(!letter.to.is_empty(), "the draft has nobody in To");
@@ -675,30 +708,25 @@ impl Letter {
         said
     }
 
-    fn preview(&self, mailbox: &str) -> String {
-        let mut out = format!(
-            "Mailbox: {mailbox}\nFrom: {}\nTo: {}\nCc: {}\n",
-            joined(std::slice::from_ref(&self.from)),
-            joined(&self.to),
-            joined(&self.cc)
-        );
-        let files: Vec<String> = self
-            .files
-            .iter()
-            .map(|(n, size, _)| format!("{n} ({} KB)", size.div_ceil(1024)))
-            .collect();
-        for (name, value) in [
-            ("Bcc", joined(&self.bcc)),
-            ("Reply-To", joined(&self.reply_to)),
-            ("In reply to", self.reply.clone().unwrap_or_default()),
-            ("Attachments", files.join(", ")),
-        ] {
-            if !value.is_empty() {
-                out.push_str(&format!("{name}: {value}\n"));
-            }
-        }
-        out.push_str(&format!("Subject: {}\n\n{}", self.subject, self.body));
-        out
+    /// What the window says about the letter besides its text, the recipients and the subject first.
+    fn facts(&self, mailbox: &str) -> Vec<(String, String)> {
+        let file = |(name, size, _): &(String, usize, String)| {
+            format!("{name} ({} KB)", size.div_ceil(1024))
+        };
+        let files: Vec<String> = self.files.iter().map(file).collect();
+        let all = [
+            ("!To", joined(&self.to)),
+            ("^Subject", self.subject.clone()),
+            ("!Cc", joined(&self.cc)),
+            ("!Bcc", joined(&self.bcc)),
+            ("!Reply-To", joined(&self.reply_to)),
+            ("!In reply to", self.reply.clone().unwrap_or_default()),
+            ("!Attachments", files.join(", ")),
+            ("From", joined(std::slice::from_ref(&self.from))),
+            ("Mailbox", mailbox.to_string()),
+        ];
+        let said = all.into_iter().filter(|(_, v)| !v.is_empty());
+        said.map(|(k, v)| (k.to_string(), v)).collect()
     }
 
     /// The same for the same letter, whether it comes from a file or from its draft.
@@ -813,14 +841,7 @@ impl Mail<'_> {
         if let Some(thread) = thread {
             raw.push_str(&reply_headers(thread)?);
         }
-        raw.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
-        let body = lf(self.body).replace('\n', "\r\n");
-        // 57 bytes give exactly 76 base64 characters per MIME line.
-        for chunk in body.as_bytes().chunks(57) {
-            STANDARD.encode_string(chunk, &mut raw);
-            raw.push_str("\r\n");
-        }
-        Ok(raw)
+        Ok(raw + &body::written(self.body))
     }
 }
 

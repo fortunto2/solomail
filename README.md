@@ -178,7 +178,8 @@ solomail send --account work --draft DRAFT_ID --yes
 It sends the draft as Gmail holds it, with the human's edits, and exactly the text the approval
 window showed: a draft changed while the window was open is not sent. When its plain-text version
 says something else than the HTML one, the window shows both. Gmail then removes it from
-Drafts. The first command with `--yes` sends the file at once, without a draft.
+Drafts. A plain-text letter without files can be corrected in the window, and what is left there
+is what is sent (solo-factory `tools/approve` from 2026-12-24 on; an older one only shows it). The first command with `--yes` sends the file at once, without a draft.
 
 What `--yes` checks before anything leaves:
 

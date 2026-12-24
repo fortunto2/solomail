@@ -489,14 +489,17 @@ fn what_the_server_moved_is_known_even_when_the_index_fails() {
     });
     let index = |sql: &str| w.inner.lock().unwrap().1.db.execute_batch(sql).unwrap();
     index(
-        "CREATE TEMP TRIGGER full BEFORE INSERT ON imap_uids
+        "CREATE TEMP TRIGGER full BEFORE INSERT ON imap_uids WHEN new.id = 'five'
          BEGIN SELECT raise(ABORT, 'disk full'); END;",
     );
     let ids = ["five".to_string(), "six".to_string()];
     let e = w.move_to(&ids, "Archive").unwrap_err();
     assert_eq!(e.downcast_ref::<Partly>().unwrap().0, ids, "{e:#}");
-    // The index still has both in the inbox, where the server finds neither.
+    let six = location(&w.inner.lock().unwrap().1.db, "icloud", "six").unwrap();
+    assert_eq!(six, Some(("Archive".into(), 3, 51)), "its place is kept");
+    // The index still has the other in the inbox, where the server does not find it.
     index("DROP TRIGGER full;");
+    let ids = ["five".to_string()];
     assert!(w.modify(&ids, &["INBOX"], &[]).unwrap().is_empty());
     assert_eq!(w.untrash("five", Some("INBOX")).unwrap(), None);
     let said = said.lock().unwrap();

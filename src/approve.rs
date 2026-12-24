@@ -95,12 +95,28 @@ pub enum Answer {
 pub struct Reply {
     pub answer: Answer,
     pub comment: String,
+    /// The text as the owner changed it in the window; None when it stayed as it was.
+    pub text: Option<String>,
+}
+
+/// What the window shows: the title, facts as (key, value) and the text itself. A key that starts
+/// with `!` stands out, the first of them as the headline; one with `^` stands above the text.
+#[derive(Debug, Default)]
+pub struct Page {
+    pub title: String,
+    pub facts: Vec<(String, String)>,
+    pub body: String,
+    /// The owner may change the text, and `Reply::text` is what goes.
+    pub editable: bool,
 }
 
 impl From<Answer> for Reply {
     fn from(answer: Answer) -> Self {
-        let comment = String::new();
-        Self { answer, comment }
+        Self {
+            answer,
+            comment: String::new(),
+            text: None,
+        }
     }
 }
 
@@ -124,7 +140,7 @@ impl Reply {
 
 /// `decide` as a yes or no. A window nobody answered is an error, not a no.
 pub fn confirm(action: &str, title: &str, body: &str) -> Result<bool> {
-    let reply = decide(action, title, body)?;
+    let reply = decide(action, &Page::text(title, body))?;
     match reply.answer {
         Answer::Approved => Ok(true),
         Answer::Refused => Ok(false),
@@ -132,9 +148,20 @@ pub fn confirm(action: &str, title: &str, body: &str) -> Result<bool> {
     }
 }
 
+impl Page {
+    /// A page of text alone.
+    pub fn text(title: &str, body: &str) -> Self {
+        Self {
+            title: title.into(),
+            body: body.into(),
+            ..Self::default()
+        }
+    }
+}
+
 /// Ask in the window, one window at a time. Approved without asking when the action is not
-/// one that asks, or there is no window. `body` is what they read before deciding.
-pub fn decide(action: &str, title: &str, body: &str) -> Result<Reply> {
+/// one that asks, or there is no window.
+pub fn decide(action: &str, page: &Page) -> Result<Reply> {
     let config = config();
     if !wanted_in(config.as_deref(), action) {
         return Ok(Answer::Approved.into());
@@ -144,7 +171,7 @@ pub fn decide(action: &str, title: &str, body: &str) -> Result<Reply> {
     };
     let kind = if action == "trash" { "delete" } else { action };
     let lock = crate::db_path().with_file_name("approve.lock");
-    let reply = in_turn(&lock, &tool, title, body, kind)?;
+    let reply = in_turn(&lock, &tool, page, kind)?;
     if reply.answer == Answer::Approved && !reply.comment.is_empty() {
         note(&format!(
             "Approved with the owner's comment: {}",
@@ -154,8 +181,10 @@ pub fn decide(action: &str, title: &str, body: &str) -> Result<Reply> {
     Ok(reply)
 }
 
-/// Seconds the window stays open, then the time left for its Touch ID step to end.
+/// Seconds the window stays open, the most it may while its text is being changed (the tool's own
+/// limit), then the time left for its Touch ID step to end.
 const WAIT_SECS: u64 = 180;
+const EDIT_SECS: u64 = 900;
 const GRACE_SECS: u64 = 60;
 
 /// Wait for this process's turn at `path`, saying `waiting` when another holds it. The turn
@@ -181,37 +210,42 @@ pub(crate) fn turn(path: &Path, waiting: &str) -> Result<File> {
 }
 
 /// Show the window once no other one is open.
-fn in_turn(lock: &Path, tool: &Path, title: &str, body: &str, kind: &str) -> Result<Reply> {
+fn in_turn(lock: &Path, tool: &Path, page: &Page, kind: &str) -> Result<Reply> {
     let turn = turn(
         lock,
         "Queued behind another approval window, nothing done yet",
     )?;
     note(&format!(
-        "Waiting for approval, up to {WAIT_SECS} s, nothing done yet: {title}"
+        "Waiting for approval, up to {WAIT_SECS} s, nothing done yet: {}",
+        page.title
     ));
-    let limit = Duration::from_secs(WAIT_SECS + GRACE_SECS);
-    show(tool, title, body, kind, Some(turn), limit)
+    let open = if page.editable { EDIT_SECS } else { WAIT_SECS };
+    let limit = Duration::from_secs(open + GRACE_SECS);
+    show(tool, page, kind, Some(turn), limit)
 }
 
 /// Run the window tool; approved only on exit 0 with `"approved": true`.
 pub fn ask(tool: &Path, title: &str, body: &str, kind: &str) -> Result<bool> {
     let limit = Duration::from_secs(WAIT_SECS + GRACE_SECS);
-    Ok(show(tool, title, body, kind, None, limit)?.answer == Answer::Approved)
+    let page = Page::text(title, body);
+    Ok(show(tool, &page, kind, None, limit)?.answer == Answer::Approved)
 }
 
 fn show(
     tool: &Path,
-    title: &str,
-    body: &str,
+    page: &Page,
     kind: &str,
     turn: Option<File>,
     limit: Duration,
 ) -> Result<Reply> {
     let wait = WAIT_SECS.to_string();
+    let facts = page.facts.iter().map(|(k, v)| format!("{k}={v}"));
     let mut child = Command::new(tool)
+        .args(facts.flat_map(|fact| ["--meta".to_string(), fact]))
+        .args(page.editable.then_some("--editable"))
         .args([
             "--title",
-            title,
+            &page.title,
             "--action",
             "Yes",
             "--cancel",
@@ -229,7 +263,7 @@ fn show(
         .spawn()
         .with_context(|| format!("starting {}", tool.display()))?;
     let mut stdin = child.stdin.take().context("approve stdin")?;
-    let text = body.as_bytes().to_vec();
+    let text = page.body.clone().into_bytes();
     // On its own thread: a tool that never reads must not hold this one past `limit`.
     let read = std::thread::spawn(move || stdin.write_all(&text).is_ok());
     let end = Instant::now() + limit;
@@ -243,11 +277,14 @@ fn show(
     }
     let out = child.wait_with_output()?;
     let read = read.join().unwrap_or(false);
-    Ok(reply(
+    let mut reply = reply(
         out.status.success(),
         &String::from_utf8_lossy(&out.stdout),
         read,
-    ))
+    );
+    let kept = |text: &String| page.editable && *text != page.body;
+    reply.text = reply.text.filter(kept);
+    Ok(reply)
 }
 
 /// The tool's JSON line, its exit status and whether it took the whole text.
@@ -275,6 +312,7 @@ fn reply(success: bool, stdout: &str, read: bool) -> Reply {
     Reply {
         answer,
         comment: v["comment"].as_str().unwrap_or("").trim().to_string(),
+        text: v["text"].as_str().map(String::from),
     }
 }
 
@@ -298,7 +336,14 @@ mod tests {
 
     fn shown(script: &str, limit: Duration) -> Reply {
         let d = tempfile::tempdir().unwrap();
-        show(&fake(d.path(), script), "t", "b", "send", None, limit).unwrap()
+        show(
+            &fake(d.path(), script),
+            &Page::text("t", "b"),
+            "send",
+            None,
+            limit,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -332,6 +377,32 @@ mod tests {
     }
 
     #[test]
+    fn the_window_gets_the_facts_and_gives_the_changed_text_back() {
+        let d = tempfile::tempdir().unwrap();
+        let tool = d.path().join("approve");
+        let args = d.path().join("args");
+        let said = r#"{"approved": true, "how": "touch-id", "text": "Hi, Jane"}"#;
+        fake(
+            d.path(),
+            &format!("printf '%s\\n' \"$@\" > {}\necho '{said}'", args.display()),
+        );
+        let mut page = Page::text("t", "Hi");
+        page.facts = vec![("!To".into(), "a=b@x.org".into())];
+        let text = |page: &Page| {
+            let limit = Duration::from_secs(60);
+            show(&tool, page, "send", None, limit).unwrap().text
+        };
+        assert_eq!(text(&page), None, "a text nobody was asked to change");
+        page.editable = true;
+        assert_eq!(text(&page).unwrap(), "Hi, Jane");
+        let args = std::fs::read_to_string(args).unwrap();
+        assert!(
+            args.contains("--meta\n!To=a=b@x.org\n") && args.contains("--editable\n"),
+            "{args}"
+        );
+    }
+
+    #[test]
     fn a_configured_tool_that_is_missing_is_an_error() {
         let d = tempfile::tempdir().unwrap();
         let (gone, there) = (d.path().join("gone"), fake(d.path(), ""));
@@ -359,7 +430,7 @@ mod tests {
         std::thread::scope(|s| {
             for _ in 0..3 {
                 s.spawn(|| {
-                    let r = in_turn(&lock, &tool, "t", "b", "send").unwrap();
+                    let r = in_turn(&lock, &tool, &Page::text("t", "b"), "send").unwrap();
                     assert_eq!(r.answer, Answer::Approved);
                 });
             }
@@ -373,7 +444,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let tool = fake(d.path(), "sleep 2 < /dev/null > /dev/null &");
         let lock = d.path().join("approve.lock");
-        in_turn(&lock, &tool, "t", "b", "send").unwrap();
+        in_turn(&lock, &tool, &Page::text("t", "b"), "send").unwrap();
         let next = File::open(&lock).unwrap();
         assert!(next.try_lock().is_err(), "the tool's copy is still open");
     }

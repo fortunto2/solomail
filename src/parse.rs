@@ -440,10 +440,28 @@ const RAW_TEXT: &[&str] = &[
 /// The next attribute of a tag, as a browser reads it: its name, then its value in either quote
 /// or in none.
 static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
-    // [:space:] is the white space of HTML and not of Unicode: a no-break space belongs to a value
+    // the five of HTML and not \s: a no-break space or a vertical tab belongs to a value
+    macro_rules! ws {
+        () => {
+            r" \t\n\r\x0c"
+        };
+    }
     Regex::new(concat!(
-        r"^[[:space:]/]*([^[:space:]/>][^[:space:]/>=]*)",
-        r#"(?:[[:space:]]*=[[:space:]]*(?:"([^"]*)"|'([^']*)'|([^[:space:]>"'][^[:space:]>]*)))?"#
+        "^[",
+        ws!(),
+        "/]*([^",
+        ws!(),
+        "/>][^",
+        ws!(),
+        "/>=]*)(?:[",
+        ws!(),
+        "]*=[",
+        ws!(),
+        r#"]*(?:"([^"]*)"|'([^']*)'|([^>"'"#,
+        ws!(),
+        "][^>",
+        ws!(),
+        "]*)))?"
     ))
     .expect("static regex")
 });
@@ -757,6 +775,7 @@ mod tests {
             bank.to_string(),
             // a no-break space does not end the value it is in
             "<a data-x=1\u{a0}href=https://bank.example href=https://evil.example/x>Pay</a>".into(),
+            "<a data-x=1\u{b}href=https://bank.example href=https://evil.example/x>Pay</a>".into(),
         ] {
             let html = format!("<p>Hi</p>{before}<a href=https://evil.example/x>Pay</a>");
             let out = readable(&html);
