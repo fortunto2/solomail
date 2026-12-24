@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use serde_json::{Value, json};
 
 use super::parse::{Addr, Message};
-use crate::secrets::{SHORT_LIVED, redact, redact_except};
+use crate::secrets::{Known, SHORT_LIVED, redact, redact_except};
 use crate::text::fold;
 
 /// Bump when the layout changes: an older file is dropped and synced again.
@@ -340,6 +340,8 @@ fn list_json(db: &Connection, account: &str, id: &str) -> Result<Option<Value>> 
 /// Insert or replace one message, its addresses and its text.
 pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
     delete(db, account, &m.id)?;
+    let known = Known::of(&m.subject, &m.body, SHORT_LIVED);
+    let subject = known.hide_in(&m.subject);
     db.execute(
         "INSERT INTO messages(account, id, thread_id, history_id, date_ms, from_addr, to_addr, \
          cc_addr, subject, snippet, labels, attachments) \
@@ -353,10 +355,10 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
             joined(&m.from),
             joined(&m.to),
             joined(&m.cc),
-            redact_except(&m.subject, SHORT_LIVED),
-            redact_except(&m.snippet, SHORT_LIVED),
+            subject,
+            known.hide_in_snippet(&m.snippet),
             label_field(&m.labels),
-            m.attachments.join(", "),
+            known.hide_in(&m.attachments.join(", ")),
         ],
     )?;
     let rowid = db.last_insert_rowid();
@@ -388,7 +390,7 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
         "INSERT INTO fts(rowid, subject, people, body) VALUES (?, ?, ?, ?)",
         params![
             rowid,
-            fold(&redact_except(&m.subject, SHORT_LIVED)),
+            fold(&subject),
             fold(&people.join(" ")),
             fold(&redact_except(&text, SHORT_LIVED)),
         ],
@@ -440,8 +442,7 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// One result row as JSON, without the body. `_ms` (the date in milliseconds) is for
-/// `decorate`, which removes it; text fields are masked there too.
+/// One result row as JSON, without the body; `mask_letter` still has to mask its text.
 fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value>> {
     let date_ms: i64 = r.get("date_ms")?;
     let labels: String = r.get("labels")?;
@@ -543,6 +544,7 @@ impl Store {
                 let (body, subject): (String, String) = (r.get("body")?, r.get("subject")?);
                 let body = crate::parse::thread_text(&body, &subject);
                 o.insert("body".into(), json!(body));
+                crate::secrets::mask_letter(&mut o, &body, r.get("date_ms")?);
                 Ok(Value::Object(o))
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -665,33 +667,33 @@ pub(super) fn search_rows(
     // Filters bind with anonymous `?`, in the order of `args`, after the MATCH.
     // Two passes, as fts.rs does: rank from the index alone, then read the rows
     // that made the cut (a snippet() in the ranking query reads every body).
-    let Some(expr) = expr else {
-        let sql = format!(
-            "SELECT {COLS} FROM messages m WHERE 1 {filters} ORDER BY m.date_ms DESC LIMIT {n}"
-        );
-        let mut st = db.prepare(&sql)?;
-        let mut out: Vec<Value> = st
-            .query_map(params_from_iter(args), |r| row_json(r).map(Value::Object))?
-            .collect::<rusqlite::Result<_>>()?;
-        decorate(db, &mut out)?;
-        return Ok(out);
+    let (sql, row) = match expr {
+        Some(_) => (
+            format!(
+                "SELECT m.rowid, {BM25} AS rank FROM fts JOIN messages m ON m.rowid = fts.rowid \
+                 WHERE fts MATCH ? {filters} ORDER BY rank LIMIT {n}"
+            ),
+            // a match is marked with control characters: a bracket in the text is not a match
+            "fts.body, snippet(fts, 2, char(2), char(3), '…', 16) AS hit FROM messages m \
+             JOIN fts ON fts.rowid = m.rowid WHERE fts MATCH ?1",
+        ),
+        None => (
+            format!(
+                "SELECT m.rowid, 0.0 FROM messages m WHERE 1 {filters} \
+                 ORDER BY m.date_ms DESC LIMIT {n}"
+            ),
+            "ifnull(fts.body, '') AS body, '' AS hit FROM messages m \
+             LEFT JOIN fts ON fts.rowid = m.rowid WHERE ?1 IS NULL",
+        ),
     };
-    let sql = format!(
-        "SELECT m.rowid, {BM25} AS rank FROM fts JOIN messages m ON m.rowid = fts.rowid \
-         WHERE fts MATCH ? {filters} ORDER BY rank LIMIT {n}"
-    );
-    let mut all: Vec<Sql> = vec![Sql::Text(expr.to_string())];
+    let mut all: Vec<Sql> = expr.map(|e| Sql::Text(e.into())).into_iter().collect();
     all.extend(args.iter().cloned());
     let ranked: Vec<(i64, f64)> = {
         let mut st = db.prepare(&sql)?;
         st.query_map(params_from_iter(&all), |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
-    // a match is marked with control characters: a bracket in the text is not a match
-    let mut st = db.prepare(&format!(
-        "SELECT {COLS}, fts.body, snippet(fts, 2, char(2), char(3), '…', 16) AS hit FROM messages m \
-         JOIN fts ON fts.rowid = m.rowid WHERE fts MATCH ?1 AND m.rowid = ?2"
-    ))?;
+    let mut st = db.prepare(&format!("SELECT {COLS}, {row} AND m.rowid = ?2"))?;
     let mut out = Vec::new();
     for (rowid, rank) in ranked {
         let row = st
@@ -700,7 +702,7 @@ pub(super) fn search_rows(
                 let (hit, body): (String, String) = (r.get("hit")?, r.get("body")?);
                 // a fragment can hide a code or a link from the mask (it starts past the word
                 // "code", its brackets split the link): such a letter keeps its stored snippet
-                let secret = crate::secrets::masked(&body, r.get("date_ms")?) != body;
+                let secret = crate::secrets::mask_letter(&mut o, &body, r.get("date_ms")?);
                 if hit.contains('\u{2}') && !secret {
                     let hit = hit.replace(crate::parse::CUT, "");
                     let hit = hit.replace('\u{2}', "[").replace('\u{3}', "]");
@@ -710,7 +712,9 @@ pub(super) fn search_rows(
             })
             .optional()?;
         if let Some(mut o) = row {
-            o.insert("score".into(), json!((-rank * 1000.0).round() / 1000.0));
+            if expr.is_some() {
+                o.insert("score".into(), json!((-rank * 1000.0).round() / 1000.0));
+            }
             out.push(Value::Object(o));
         }
     }
@@ -719,9 +723,8 @@ pub(super) fn search_rows(
 }
 
 /// Everything a row carries besides its columns, in one pass, for search hits and thread
-/// messages alike: label names; `sender` (who it is to the owner); text masked by mail age
-/// (secrets::mask); `awaiting_reply` (inbox::waits); `suspicious` from the sender's
-/// authentication and signing key.
+/// messages alike: label names; `sender` (who it is to the owner); `awaiting_reply`
+/// (inbox::waits); `suspicious` from the sender's authentication and signing key.
 fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
@@ -730,9 +733,8 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
     let own = crate::graph::own(db)?;
     let cfg = crate::inbox_config();
     let rules = crate::rules::load()?;
-    let (now, reveal, min, shared) = (
+    let (now, min, shared) = (
         now_ms(),
-        crate::secrets::reveal_once(),
         crate::auth::min_bits(),
         crate::auth::shared_keys(),
     );
@@ -749,14 +751,6 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
     let who = crate::rank::Who::load(db)?;
     for row in rows.iter_mut() {
         let date = row["date_ms"].as_i64().unwrap_or(0);
-        if let Some(o) = row.as_object_mut() {
-            for k in ["subject", "snippet", "body"] {
-                if let Some(t) = o.get(k).and_then(Value::as_str) {
-                    let masked = crate::secrets::mask(t, date, now, reveal).into_owned();
-                    o.insert(k.into(), json!(masked));
-                }
-            }
-        }
         let (account, id, thread) = (
             row["account"].as_str().unwrap_or("").to_string(),
             row["id"].as_str().unwrap_or("").to_string(),

@@ -228,6 +228,16 @@ fn an_alert_leaves_the_inbox_only_when_its_own_recovery_came() {
         ("ok-fire", am, "[RESOLVED] LatencyHigh web", 1),
         ("gone-shop", mon, "Monitor is DOWN: shop", 2),
         ("ok-shop", mon, "Monitor is UP: shop", 1),
+        // what a bracket says besides the state and the counts is the alarm's name
+        ("open-in-bracket", am, "[FIRING: api] Outage", 2),
+        ("gone-in-bracket", am, "[FIRING: database] Outage", 3),
+        ("ok-in-bracket", am, "[RESOLVED: database] Outage", 1),
+        ("open-5xx", am, "[FIRING: 5xx] Errors", 2),
+        ("ok-5xx", am, "[RESOLVED: 4xx] Errors", 1),
+        ("gone-count", am, "[FIRING:2] Queue depth", 2),
+        ("ok-count", am, "[RESOLVED:1] Queue depth", 1),
+        ("gone-counts", am, "[FIRING:1, RESOLVED:2] Load web", 2),
+        ("ok-counts", am, "[RESOLVED] Load web", 1),
         // no recovery mail exists: stays until archived by hand, whatever its age
         (
             "open-sign",
@@ -250,9 +260,11 @@ fn an_alert_leaves_the_inbox_only_when_its_own_recovery_came() {
         PLAIN,
     ));
     let open = [
+        "open-5xx",
         "open-api",
         "open-fire",
         "open-hook",
+        "open-in-bracket",
         "open-rate",
         "open-sign",
     ];

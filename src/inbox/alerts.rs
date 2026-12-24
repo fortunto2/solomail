@@ -115,6 +115,13 @@ static FAMILIES: LazyLock<[Family; 3]> = LazyLock::new(|| {
     ]
 });
 
+/// What a bracket may hold besides its state and is no name: how many fire and are resolved
+/// ("[FIRING:2]", Grafana's "[FIRING:1, RESOLVED:2]").
+static COUNTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^([\s:,;/#()]|\d+\b|\b(firing|alerting|triggered|resolved|recovered|ok)\b)*$")
+        .expect("static regex")
+});
+
 /// "Error rate is up" gives a direction, and up may be the bad one: a quantity right before
 /// "up" or "down", or with only its "of ..." between.
 static QUANTITY: LazyLock<Regex> = LazyLock::new(|| {
@@ -170,7 +177,14 @@ fn alarm(subject: &str) -> Option<Alarm> {
         if (up_down.ends_with("up") || up_down.ends_with("down")) && QUANTITY.is_match(before) {
             return None;
         }
-        let name = format!("{before} {after}").to_lowercase();
+        // "[FIRING: api] Outage" and "[RESOLVED: database] Outage" are two alarms
+        let bracket = m.as_str().strip_prefix('[').unwrap_or("");
+        let said = bracket
+            .trim_end_matches(']')
+            .trim_start_matches(char::is_alphabetic);
+        let said = if COUNTS.is_match(said) { "" } else { said };
+        let said = said.trim_matches(|c: char| !c.is_alphanumeric());
+        let name = format!("{before} {said} {after}").to_lowercase();
         Some(Alarm {
             family,
             recovered,
