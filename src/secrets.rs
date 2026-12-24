@@ -291,7 +291,8 @@ impl Known {
 }
 
 /// Mask what a search hit or a thread shows of a letter beside its body, as its age allows now.
-/// True when the letter holds a secret.
+/// True when the letter holds a secret. A masked file name is no loss: `attach` finds a file by
+/// its number in Gmail's own list.
 pub(crate) fn mask_letter(
     o: &mut serde_json::Map<String, serde_json::Value>,
     body: &str,
@@ -300,7 +301,7 @@ pub(crate) fn mask_letter(
     let age = chrono::Utc::now().timestamp_millis() - date_ms;
     let subject = o.get("subject").and_then(|s| s.as_str()).unwrap_or("");
     let known = Known::of(subject, body, kept(age, reveal_once()));
-    for k in ["subject", "snippet"] {
+    for k in ["subject", "snippet", "attachments"] {
         if let Some(text) = o.get(k).and_then(|v| v.as_str()) {
             let text = known.hide_in(text);
             o.insert(k.into(), text.into());

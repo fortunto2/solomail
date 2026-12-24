@@ -358,7 +358,7 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
             subject,
             known.hide_in(&m.snippet),
             label_field(&m.labels),
-            m.attachments.join(", "),
+            known.hide_in(&m.attachments.join(", ")),
         ],
     )?;
     let rowid = db.last_insert_rowid();

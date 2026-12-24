@@ -236,6 +236,33 @@ fn a_letter_known_to_hold_a_secret_shows_no_piece_of_it() {
     assert_eq!(snippet("from:bare@bank.example"), "[redacted:login-code]");
 }
 
+#[test]
+fn a_secret_in_a_file_name_is_masked_wherever_the_letter_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Message {
+        attachments: vec![
+            "card 4111 1111 1111 1111.pdf".into(),
+            "login code 482915.txt".into(),
+            "plan 2027.pdf".into(),
+        ],
+        ..letter("m1", "ann@x.example", "Papers", "Here is the walrus.")
+    };
+    index(dir.path(), &[m]);
+    let shown =
+        "card [redacted:card-number].pdf, login code [redacted:login-code].txt, plan 2027.pdf";
+    for q in ["walrus", "has:attachment"] {
+        let v = solomail(dir.path(), &["search", q], &[]);
+        assert_eq!(v[0]["attachments"], shown, "{q}");
+    }
+    let v = solomail(dir.path(), &["thread", "m1"], &[]);
+    assert_eq!(v["messages"][0]["attachments"], shown);
+    // the index itself keeps only what expires, as for the subject and the body
+    let db = Store::open(&dir.path().join("mail.db")).unwrap().db;
+    let sql = "SELECT attachments FROM messages";
+    let kept: String = db.query_row(sql, [], |r| r.get(0)).unwrap();
+    assert!(!kept.contains("4111") && kept.contains("482915"), "{kept}");
+}
+
 /// The body holds a bracket of its own (the mark of cut quoted mail): that is no highlight.
 #[test]
 fn a_snippet_highlights_matches_and_never_shows_the_mark_of_a_cut_quote() {
