@@ -61,8 +61,11 @@ pub(crate) fn http(secs: u64) -> ureq::Agent {
         .into()
 }
 
+/// The longest one Gmail request may take.
+const REQUEST: Duration = Duration::from_secs(60);
+
 fn agent() -> ureq::Agent {
-    http(60)
+    http(REQUEST.as_secs())
 }
 
 // ---- The refresh token, in the OS keystore (see keystore.rs) ------------------
@@ -297,6 +300,8 @@ pub struct Google {
     scope: Mutex<&'static str>,
     /// Where the API is: `API`, or a test's server.
     api: String,
+    /// When every request has to be over, however many there are (see `finish_within`).
+    deadline: Mutex<Option<Instant>>,
 }
 
 /// On the error of a submission Gmail may have taken: it left here, and no answer to trust
@@ -340,7 +345,32 @@ impl Google {
             access: Mutex::new(None),
             scope: Mutex::new(SCOPE),
             api: API.into(),
+            deadline: Mutex::new(None),
         }
+    }
+
+    /// Give every request from now on, retries included, `limit` in all.
+    pub(crate) fn finish_within(&self, limit: Duration) {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + limit);
+    }
+
+    /// The time the next request may take; an error when the deadline has passed.
+    fn left(&self) -> Result<Duration> {
+        let deadline = *self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(end) = deadline else {
+            return Ok(REQUEST);
+        };
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("Gmail did not answer in the time allowed");
+        }
+        Ok(left.min(REQUEST))
+    }
+
+    /// Wait before a retry, never past the deadline.
+    fn pause(&self, millis: u64) -> Result<()> {
+        std::thread::sleep(Duration::from_millis(millis).min(self.left()?));
+        Ok(())
     }
 
     /// The account's API, from its Keychain token.
@@ -390,7 +420,8 @@ impl Google {
         }
         let mut scope = self.scope.lock().unwrap_or_else(|e| e.into_inner());
         let v = loop {
-            let mut resp = self.agent.post(&self.token_uri).send_form([
+            let req = self.agent.post(&self.token_uri).config();
+            let mut resp = req.timeout_global(Some(self.left()?)).build().send_form([
                 ("client_id", self.id.as_str()),
                 ("client_secret", self.secret.as_str()),
                 ("refresh_token", self.refresh.as_str()),
@@ -463,11 +494,15 @@ impl Google {
         for attempt in 0..6u32 {
             let token = self.token(force)?;
             let url = format!("{}/{path}", self.api);
+            let left = self.left()?;
             let sent = match body {
                 None => {
                     let mut req = self
                         .agent
                         .get(&url)
+                        .config()
+                        .timeout_global(Some(left))
+                        .build()
                         .header("Authorization", format!("Bearer {token}"));
                     for (k, v) in query {
                         req = req.query(*k, *v);
@@ -479,8 +514,9 @@ impl Google {
                         .agent
                         .post(&url)
                         .config()
+                        .timeout_global(Some(left))
                         // Below the whole limit, so a connection never made reads as one.
-                        .timeout_connect(Some(Duration::from_secs(30)))
+                        .timeout_connect(Some(left / 2))
                         .build()
                         .header("Authorization", format!("Bearer {token}"));
                     if b.is_null() {
@@ -494,7 +530,7 @@ impl Google {
                 Ok(r) => r,
                 // A dropped connection or a timeout: the same backoff as a 5xx.
                 Err(_) if replayable && attempt < 5 => {
-                    std::thread::sleep(Duration::from_millis(500 << attempt));
+                    self.pause(500 << attempt)?;
                     continue;
                 }
                 Err(e) if never_left(&e) => return Err(e.into()),
@@ -530,7 +566,7 @@ impl Google {
                 || status >= 500
                 || (status == 403 && text.to_lowercase().contains("ratelimit"));
             if replayable && retry && attempt < 5 {
-                std::thread::sleep(Duration::from_millis(1000 << attempt));
+                self.pause(1000 << attempt)?;
                 continue;
             }
             let short: String = text.chars().take(300).collect();
@@ -820,6 +856,27 @@ mod tests {
                 .unwrap_err()
                 .is::<MaybeSubmitted>()
         );
+    }
+
+    #[test]
+    fn a_silent_server_ends_within_the_deadline() {
+        let (api, _) = fake::gmail(|w, _| {
+            if w != "POST token" {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            Some((404, Value::Null))
+        });
+        api.finish_within(Duration::from_millis(700));
+        let start = Instant::now();
+        assert!(api.send_as().is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        // A new allowance starts afresh.
+        api.finish_within(Duration::from_secs(60));
+        assert!(api.left().unwrap() > Duration::from_secs(50));
     }
 
     #[test]

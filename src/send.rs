@@ -3,6 +3,7 @@
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{
@@ -148,6 +149,11 @@ pub(crate) fn send(a: &Args) -> Result<()> {
     }
 }
 
+/// The most time the reads before a submission may take together.
+const READING: Duration = Duration::from_secs(30);
+/// The most time the submission itself may take.
+const SUBMITTING: Duration = Duration::from_secs(60);
+
 fn run(a: &Args) -> Result<()> {
     let required = |key: &str| a.val(key).with_context(|| format!("send needs --{key}"));
     let account = required("account")?;
@@ -167,7 +173,12 @@ fn run(a: &Args) -> Result<()> {
     ensure!(accts.len() == 1, "send needs one account, not a group");
     let acct = accts.remove(0);
     let api = Google::connect_write(&acct)?;
-    let list = api.send_as()?;
+    api.finish_within(READING);
+    note(&format!(
+        "Reading account {account} from Gmail, up to {} s, nothing sent yet",
+        READING.as_secs()
+    ));
+    let list = api.send_as().context(Stopped::NotSent)?;
     let (aliases, primary) = checked_aliases(&list, &acct)?;
     let alias = sender(aliases, from)?;
     let message = Mail {
@@ -188,7 +199,7 @@ fn run(a: &Args) -> Result<()> {
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
                 "invalid thread id"
             );
-            api.thread_headers(id)
+            api.thread_headers(id).context(Stopped::NotSent)
         })
         .transpose()?;
     if let Some(thread) = &thread {
@@ -200,6 +211,8 @@ fn run(a: &Args) -> Result<()> {
     let request = message.request(thread.as_ref())?;
     let send = a.on("yes");
     message.confirm_send(send, crate::approve::decide)?;
+    note(&format!("Submitting the letter to {to}"));
+    api.finish_within(SUBMITTING);
     let response = api.submit(request, send).map_err(|e| {
         let stopped = stopped(&e);
         e.context(format!("to {to}, \"{subject}\""))
