@@ -282,6 +282,29 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
 }
 
 #[test]
+fn a_draft_whose_answer_was_lost_is_not_sent_again() {
+    for answer in [None, Some((503, json!({"error":"backendError"})))] {
+        let w = world(move |what| match what {
+            "GET drafts/d1" => {
+                let text = "From: team@example.org\r\nTo: jane@example.org\r\n\r\nHello";
+                let raw = URL_SAFE_NO_PAD.encode(text);
+                Some((200, json!({"id":"d1","message":{"id":"m0","raw":raw}})))
+            }
+            "POST drafts/send" => answer.clone(),
+            _ => NOT_HERE,
+        });
+        let draft = Source::Draft("d1");
+        assert_eq!(why(w.send(&draft, &yes)).0, Stopped::Unknown);
+        assert_eq!(w.posts(), 1);
+        let asked = |_: &str, _: &str| panic!("asked to approve a letter that may have arrived");
+        let (stopped, said) = why(w.send(&draft, &asked));
+        assert_eq!(stopped, Stopped::NotSent);
+        assert!(said.contains("--again"), "{said}");
+        assert_eq!(w.posts(), 1);
+    }
+}
+
+#[test]
 fn a_reviewed_draft_and_its_file_are_one_letter() {
     let m = mail();
     let request = m.request(None).unwrap();
