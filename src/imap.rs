@@ -48,19 +48,38 @@ pub trait Mailbox {
 }
 
 /// The labels a folder gives its messages, Gmail's names where Gmail has one.
-/// Spam and trash come out as SPAM and TRASH, which the index leaves out.
+/// Spam and trash come out as SPAM and TRASH, which the index leaves out. The names are whole
+/// ones: "Sentry" is not Sent, "Deleted projects" is not the trash.
 pub fn folder_labels(f: &Folder) -> Vec<String> {
     let special = f.special.as_deref().unwrap_or("").to_ascii_lowercase();
     let name = f.name.to_ascii_lowercase();
+    let is = |names: &[&str]| names.contains(&name.as_str());
     let label = match () {
         _ if name == "inbox" => "INBOX",
-        _ if special == "\\sent" || name.starts_with("sent") => "SENT",
-        _ if special == "\\drafts" || name == "drafts" => "DRAFT",
-        _ if special == "\\junk" || name == "junk" || name == "spam" => "SPAM",
-        _ if special == "\\trash" || name.starts_with("deleted") || name == "trash" => "TRASH",
-        _ => return vec![f.name.clone()],
+        _ if special == "\\sent" || is(&["sent", "sent messages", "sent items", "sent mail"]) => {
+            "SENT"
+        }
+        _ if special == "\\drafts" || is(&["drafts"]) => "DRAFT",
+        _ if special == "\\junk" || is(&["junk", "spam"]) => "SPAM",
+        _ if special == "\\trash"
+            || is(&["trash", "deleted", "deleted messages", "deleted items"]) =>
+        {
+            "TRASH"
+        }
+        _ => return vec![label_id(&f.name)],
     };
     vec![label.to_string()]
+}
+
+/// A folder's label: its name when that is one word. The index keeps labels as words in one
+/// field, where "Old Inbox" would also be INBOX, so such a folder gets a one-word id, and `sync`
+/// records its name for it, as Gmail's user labels have theirs.
+fn label_id(folder: &str) -> String {
+    let words: Vec<&str> = folder.split_whitespace().collect();
+    match words[..] {
+        [w] if w == folder => w.to_string(),
+        _ => format!("folder:{}", words.join("_")),
+    }
 }
 
 /// Folders worth indexing: not `\All` (a copy of everything, as Gmail's All Mail),
@@ -263,6 +282,9 @@ pub fn sync(
         let base = folder_labels(&folder);
         if excluded(&base) {
             continue;
+        }
+        if base[0].starts_with("folder:") {
+            store.put_labels(account, &[(base[0].clone(), folder.name.clone())])?;
         }
         let (validity, uids) = api
             .uids(&folder.name)
@@ -506,12 +528,16 @@ pub fn uid_set(s: &str) -> Option<Vec<u32>> {
     Some(out)
 }
 
-/// The named header fields of a raw header block, unfolded, in order.
+/// The named header fields of a raw message or header block, unfolded, in order. The first
+/// blank line ends the headers: what the body says is not a header.
 pub fn header_fields(raw: &[u8], names: &[&str]) -> Vec<(String, String)> {
     let text = String::from_utf8_lossy(raw);
     let mut out: Vec<(String, String)> = Vec::new();
     let mut current: Option<(String, String)> = None;
     for line in text.split("\r\n").flat_map(|l| l.split('\n')) {
+        if line.is_empty() {
+            break;
+        }
         if line.starts_with([' ', '\t']) {
             if let Some((_, v)) = current.as_mut() {
                 v.push(' ');

@@ -230,3 +230,39 @@ fn a_message_solomail_moved_keeps_its_id_and_is_not_fetched_again() {
     assert_eq!(hit[0]["id"], id.as_str());
     assert!(!hit[0]["labels"].to_string().contains("INBOX"), "{hit:?}");
 }
+
+#[test]
+fn a_folder_is_sent_or_trash_by_its_whole_name() {
+    let f = |name: &str| folder_labels(&folder(name, None));
+    assert_eq!(f("Sentry"), ["Sentry"]);
+    assert_eq!(f("Deleted projects"), ["folder:Deleted_projects"]);
+    assert_eq!(f("Sent Items"), ["SENT"]);
+    assert_eq!(f("Deleted Items"), ["TRASH"]);
+}
+
+#[test]
+fn a_folder_of_two_words_is_one_label_with_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("m.db");
+    let mut store = Store::open(&db).unwrap();
+    let mut api = Fake {
+        fetched: 0,
+        boxes: vec![(
+            folder("Old Inbox", None),
+            7,
+            vec![(1, vec![], FIRST.to_vec())],
+        )],
+    };
+    sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
+    let find = |q: &str| crate::search_at(&db, q, None, 10).unwrap();
+    assert!(find("contract in:inbox").is_empty());
+    let hit = find("contract label:\"old inbox\"");
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0]["labels"][0], "Old Inbox");
+}
+
+#[test]
+fn a_header_quoted_in_the_body_is_not_a_header() {
+    let raw = b"Subject: hi\r\n\r\nList-Unsubscribe: <https://x/u>\r\n";
+    assert!(header_fields(raw, &["List-Unsubscribe"]).is_empty());
+}
