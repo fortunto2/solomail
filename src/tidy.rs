@@ -235,6 +235,33 @@ fn say_done(action: Action, done: &Applied) {
     }
 }
 
+/// The first `n` letters of a list of the view, of `total`.
+fn show_mail(items: &[Value], total: usize, n: usize) {
+    for m in items.iter().take(n) {
+        let verdict = m["verdict"]["action"]
+            .as_str()
+            .map(|x| format!("  [{x}]"))
+            .unwrap_or_default();
+        // one alarm in many letters is one line of the view
+        let times = match m["messages"].as_u64() {
+            Some(k) if k > 1 => format!("  x{k}"),
+            _ => String::new(),
+        };
+        println!(
+            "{}  {:4} {}  {}{verdict}{times}\n    {}",
+            s(m, "date"),
+            s(m, "account"),
+            s(m, "id"),
+            s(m, "from"),
+            s(m, "subject")
+        );
+    }
+    let shown = items.len().min(n);
+    if total > shown {
+        println!("… and {} more (-n to see them)", total - shown);
+    }
+}
+
 pub fn inbox(a: &Args) -> Result<()> {
     let days = a.val("days").map(str::parse).transpose()?.unwrap_or(3i64);
     let store = graph_store()?;
@@ -247,29 +274,30 @@ pub fn inbox(a: &Args) -> Result<()> {
         return Ok(());
     }
     let n = a.num("limit", 15)?;
-    let important = v["important"].as_array().cloned().unwrap_or_default();
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let important = list(&v["important"]);
     println!(
         "Inbox, last {days} day(s): {} new, {} that matter\n",
         v["new_in_inbox"],
         important.len()
     );
-    for m in important.iter().take(n) {
-        let verdict = m["verdict"]["action"]
-            .as_str()
-            .map(|x| format!("  [{x}]"))
-            .unwrap_or_default();
-        println!(
-            "{}  {:4} {}  {}{}\n    {}",
-            s(m, "date"),
-            s(m, "account"),
-            s(m, "id"),
-            s(m, "from"),
-            verdict,
-            s(m, "subject")
-        );
-    }
-    if important.len() > n {
-        println!("… and {} more (-n to see them)", important.len() - n);
+    show_mail(&important, important.len(), n);
+    // each of these is in no group below, so without a list of its own it would be in none
+    let older = &v["important_older"];
+    let (alerts, waiting) = (list(&v["open_alerts"]), list(&v["awaiting_reply"]));
+    for (title, items, total) in [
+        ("Alerts still firing", &alerts, alerts.len()),
+        ("Waiting for your reply", &waiting, waiting.len()),
+        (
+            "Important, older",
+            &list(&older["newest"]),
+            older["messages"].as_u64().unwrap_or(0) as usize,
+        ),
+    ] {
+        if total > 0 {
+            println!("\n{title} ({total}):");
+            show_mail(items, total, n);
+        }
     }
     let groups = v["groups"].as_array().cloned().unwrap_or_default();
     if !groups.is_empty() {

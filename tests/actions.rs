@@ -562,3 +562,67 @@ fn a_person_nobody_answered_is_no_candidate_for_unsubscribing() {
     ];
     assert_eq!(who, news);
 }
+
+#[test]
+fn the_terminal_view_lists_what_waits_fires_or_matters_at_any_age() {
+    let d = Desk::new();
+    let starred = &["INBOX", "IMPORTANT", "STARRED", "CATEGORY_UPDATES"][..];
+    let alarm = "ALARM: \"api-5xx\" in US East (N. Virginia)";
+    d.add(
+        "rs/fire1",
+        "AWS <no-reply@sns.amazonaws.com>",
+        alarm,
+        &["INBOX"],
+        1,
+    );
+    d.add(
+        "rs/fire2",
+        "AWS <no-reply@sns.amazonaws.com>",
+        alarm,
+        &["INBOX"],
+        2,
+    );
+    d.add(
+        "rs/waits",
+        "Ann <ann@acme.org>",
+        "The contract",
+        &["INBOX"],
+        10,
+    );
+    d.add(
+        "rs/bill",
+        "Bank <statements@bank.example>",
+        "Statement",
+        starred,
+        12,
+    );
+    let config = d.dir.path().join("accounts.toml");
+    let shell = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_solomail"))
+            .args(args)
+            .env("SOLOMAIL_ACCOUNTS", &config)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let view = shell(&["--days", "3"]);
+    let under = |title: &str| {
+        let from = view
+            .find(title)
+            .unwrap_or_else(|| panic!("no {title}: {view}"));
+        view[from..].split("\n\n").next().unwrap().to_string()
+    };
+    let alerts = under("Alerts still firing (1)");
+    assert!(
+        alerts.contains("api-5xx") && alerts.contains("x2"),
+        "{alerts}"
+    );
+    assert!(
+        under("Waiting for your reply (1)").contains("The contract"),
+        "{view}"
+    );
+    assert!(
+        under("Important, older (1)").contains("Statement"),
+        "{view}"
+    );
+}

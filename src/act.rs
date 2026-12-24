@@ -132,8 +132,9 @@ pub fn log_path() -> PathBuf {
 ///
 /// A run writes what it is about to change (`intended`) before the first call, then the `ids`
 /// that did change as they do, so a run that was cut off is still undone. `missing` are the
-/// letters the mailbox no longer has, `from` is where a trashed one was. An `undo` line names what it `undoes` and the ids it
-/// brought back. Entries from before run ids stand alone, one an account.
+/// letters the mailbox no longer has, `from` is where a trashed one was. An `undo` line names
+/// what it `undoes` and the ids it brought back. Entries from before run ids stand alone, one
+/// an account.
 pub struct Journal {
     path: PathBuf,
     run: String,
@@ -228,8 +229,8 @@ impl Journal {
     }
 
     /// The newest run with something left to undo (in `account`, when given), one change per
-    /// account and action; empty when there is none. A damaged line newer than that run is an error: it may be the
-    /// change the owner means.
+    /// account and action; empty when there is none. A damaged line newer than that run is an
+    /// error: it may be the change the owner means.
     pub fn last_run(&self, account: Option<&str>) -> Result<Vec<Change>> {
         let (entries, damaged) = self.entries()?;
         let mut run = changes(&entries);
@@ -250,9 +251,7 @@ impl Journal {
         }
         Ok(run)
     }
-}
 
-impl Journal {
     /// When `sender` last took an unsubscribe for `account`. Older entries name no account and
     /// stand for all of them.
     pub fn unsubscribed(&self, sender: &str, account: &str) -> Result<Option<String>> {
@@ -509,9 +508,9 @@ pub struct Undone {
 }
 
 /// Reverse a run in every account it changed: back into the inbox, or out of the trash to where
-/// each letter was (and queued, so the next sync puts it back in the index). An account that fails does not stop
-/// the others, and what it did not restore stays to be undone. Letters nothing is recorded
-/// about are left alone.
+/// each letter was (and queued, so the next sync puts it back in the index). An account that
+/// fails does not stop the others, and what it did not restore stays to be undone. Letters
+/// nothing is recorded about are left alone.
 pub fn undo(
     journal: &Journal,
     store: &mut Store,
@@ -608,7 +607,8 @@ fn restore(
 
 /// Senders worth unsubscribing from: bulk senders you never wrote to, ranked by
 /// how much of their mail stays unread. Production alerts (`inbox::is_alert` on the sender or
-/// any of its subjects) and people (`inbox::Senders`) are never candidates. Needs the graph current (for `own`, `edges`).
+/// any of its subjects) and people (`inbox::Senders`) are never candidates. Needs the graph
+/// current (for `own`, `edges`).
 pub fn unsubscribe_candidates(db: &Connection, days: i64, n: usize) -> Result<Vec<Value>> {
     unsubscribe_candidates_in(db, None, days, n)
 }
