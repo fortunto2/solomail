@@ -3,81 +3,378 @@
 //! By default, `send`, `trash` and `unsubscribe` with `--yes` open the approval
 //! window if installed. Drafts never ask. Set `SOLOMAIL_APPROVE` to a tool path
 //! or `off` to disable it. The default tool is `~/.solo/bin/approve` (solo-factory
-//! `tools/approve`). Without a window tool, `--yes` works as before.
+//! `tools/approve`). Where it was never installed, `--yes` goes ahead with a warning; a
+//! tool or a window list that is configured without the tool being there is an error.
+//! One window shows at a time, across every solomail on the machine.
 //!
 //! ```toml
 //! [approve]
 //! window = ["trash", "unsubscribe", "send"]   # [] disables the window
 //! ```
 
+use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
 
 use crate::paths::home;
 
-/// The window tool to run, or None when there is none (or it is switched off).
-pub fn tool() -> Option<PathBuf> {
-    match std::env::var("SOLOMAIL_APPROVE") {
-        Ok(v) if v == "off" => None,
-        Ok(v) if !v.is_empty() => Some(crate::paths::expand(&v)).filter(|p| p.exists()),
-        _ => Some(home().join(".solo/bin/approve")).filter(|p| p.exists()),
-    }
-}
-
-/// Whether `action` (trash, unsubscribe, send, archive) asks in the window.
-pub fn wanted(action: &str) -> bool {
-    wanted_in(
-        std::fs::read_to_string(crate::config_path())
-            .ok()
-            .as_deref(),
-        action,
+/// The window tool to run, or None when it is switched off or was never set up (then a
+/// line on stderr says so). A tool that was asked for, by `SOLOMAIL_APPROVE` or by
+/// `asked` (the config lists the action), and is not there is an error: the owner
+/// believes a window guards the change.
+pub fn tool(asked: bool) -> Result<Option<PathBuf>> {
+    tool_in(
+        std::env::var("SOLOMAIL_APPROVE").ok().as_deref(),
+        home().join(".solo/bin/approve"),
+        asked,
     )
 }
 
-/// `wanted` for the accounts file's text (None: no file).
+fn tool_in(set: Option<&str>, default: PathBuf, asked: bool) -> Result<Option<PathBuf>> {
+    let (path, asked) = match set {
+        Some("off") => return Ok(None),
+        Some(v) if !v.is_empty() => (crate::paths::expand(v), true),
+        _ => (default, asked),
+    };
+    if path.is_file() {
+        return Ok(Some(path));
+    }
+    ensure!(
+        !asked,
+        "the approval tool {} is missing: install it, or set SOLOMAIL_APPROVE=off to work without a window",
+        path.display()
+    );
+    note(&format!(
+        "Warning: no approval tool at {}, so --yes goes ahead without a window (SOLOMAIL_APPROVE=off silences this)",
+        path.display()
+    ));
+    Ok(None)
+}
+
+/// `[approve] window` in the accounts file's text; None when it is not set.
+fn listed(config: Option<&str>) -> Option<Vec<toml::Value>> {
+    toml::from_str::<toml::Value>(config?)
+        .ok()?
+        .get("approve")?
+        .get("window")?
+        .as_array()
+        .cloned()
+}
+
+fn config() -> Option<String> {
+    std::fs::read_to_string(crate::config_path()).ok()
+}
+
+/// Whether `action` (trash, unsubscribe, send, archive) asks in the window, by the
+/// accounts file's text (None: no file).
 pub fn wanted_in(config: Option<&str>, action: &str) -> bool {
-    let listed = config
-        .and_then(|raw| toml::from_str::<toml::Value>(raw).ok())
-        .and_then(|v| v.get("approve")?.get("window")?.as_array().cloned());
-    match listed {
+    match listed(config) {
         Some(a) => a.iter().any(|x| x.as_str() == Some(action)),
         None => matches!(action, "trash" | "unsubscribe" | "send"),
     }
 }
 
-/// True when the action may go ahead: not one that asks, no window installed, or the
-/// person approved in it. `body` is what they read before deciding.
-pub fn confirm(action: &str, title: &str, body: &str) -> Result<bool> {
-    if !wanted(action) {
-        return Ok(true);
-    }
-    let kind = if action == "trash" { "delete" } else { action };
-    match tool() {
-        Some(tool) => ask(&tool, title, body, kind),
-        None => Ok(true),
+/// What came back from the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Approved,
+    Refused,
+    /// The window closed by itself: nobody answered.
+    TimedOut,
+    /// No answer from a person: the window did not open or broke off, and why.
+    NotShown(String),
+}
+
+/// The answer and what the owner typed in the window's comment field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    pub answer: Answer,
+    pub comment: String,
+}
+
+impl From<Answer> for Reply {
+    fn from(answer: Answer) -> Self {
+        let comment = String::new();
+        Self { answer, comment }
     }
 }
 
+impl Reply {
+    /// Why the change does not go ahead; None when it was approved.
+    pub fn refusal(&self) -> Option<String> {
+        let mut said = match &self.answer {
+            Answer::Approved => return None,
+            Answer::Refused => "the owner declined it in the approval window".to_string(),
+            Answer::TimedOut => {
+                format!("nobody answered the approval window in {WAIT_SECS} s; it was not declined")
+            }
+            Answer::NotShown(why) => format!("the approval window gave no answer: {why}"),
+        };
+        if !self.comment.is_empty() {
+            said.push_str(&format!(". The owner's comment: {}", self.comment));
+        }
+        Some(said)
+    }
+}
+
+/// `decide` as a yes or no. A window nobody answered is an error, not a no.
+pub fn confirm(action: &str, title: &str, body: &str) -> Result<bool> {
+    let reply = decide(action, title, body)?;
+    match reply.answer {
+        Answer::Approved => Ok(true),
+        Answer::Refused => Ok(false),
+        _ => bail!("Not done: {}", reply.refusal().unwrap_or_default()),
+    }
+}
+
+/// Ask in the window, one window at a time. Approved without asking when the action is not
+/// one that asks, or there is no window. `body` is what they read before deciding.
+pub fn decide(action: &str, title: &str, body: &str) -> Result<Reply> {
+    let config = config();
+    if !wanted_in(config.as_deref(), action) {
+        return Ok(Answer::Approved.into());
+    }
+    let Some(tool) = tool(listed(config.as_deref()).is_some())? else {
+        return Ok(Answer::Approved.into());
+    };
+    let kind = if action == "trash" { "delete" } else { action };
+    let lock = crate::db_path().with_file_name("approve.lock");
+    let reply = in_turn(&lock, &tool, title, body, kind)?;
+    if reply.answer == Answer::Approved && !reply.comment.is_empty() {
+        note(&format!(
+            "Approved with the owner's comment: {}",
+            reply.comment
+        ));
+    }
+    Ok(reply)
+}
+
+/// Seconds the window stays open, then the time left for its Touch ID step to end.
+const WAIT_SECS: u64 = 180;
+const GRACE_SECS: u64 = 60;
+
+/// Wait for this process's turn at `path`, saying `waiting` when another holds it. The turn
+/// lasts while any copy of the file is open.
+pub(crate) fn turn(path: &Path, waiting: &str) -> Result<File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut make = File::options();
+    make.create(true).append(true);
+    make.open(path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    // Read-only, so what the window tool prints on this handle goes nowhere.
+    let turn = File::open(path)?;
+    match turn.try_lock() {
+        Ok(()) => return Ok(turn),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+    }
+    note(waiting);
+    turn.lock()?;
+    Ok(turn)
+}
+
+/// Show the window once no other one is open.
+fn in_turn(lock: &Path, tool: &Path, title: &str, body: &str, kind: &str) -> Result<Reply> {
+    let turn = turn(
+        lock,
+        "Queued behind another approval window, nothing done yet",
+    )?;
+    note(&format!(
+        "Waiting for approval, up to {WAIT_SECS} s, nothing done yet: {title}"
+    ));
+    let limit = Duration::from_secs(WAIT_SECS + GRACE_SECS);
+    show(tool, title, body, kind, Some(turn), limit)
+}
+
 /// Run the window tool; approved only on exit 0 with `"approved": true`.
-pub fn ask(tool: &std::path::Path, title: &str, body: &str, kind: &str) -> Result<bool> {
+pub fn ask(tool: &Path, title: &str, body: &str, kind: &str) -> Result<bool> {
+    let limit = Duration::from_secs(WAIT_SECS + GRACE_SECS);
+    Ok(show(tool, title, body, kind, None, limit)?.answer == Answer::Approved)
+}
+
+fn show(
+    tool: &Path,
+    title: &str,
+    body: &str,
+    kind: &str,
+    turn: Option<File>,
+    limit: Duration,
+) -> Result<Reply> {
+    let wait = WAIT_SECS.to_string();
     let mut child = Command::new(tool)
         .args([
-            "--title", title, "--action", "Yes", "--cancel", "No", "--kind", kind,
+            "--title",
+            title,
+            "--action",
+            "Yes",
+            "--cancel",
+            "No",
+            "--kind",
+            kind,
+            "--timeout",
+            &wait,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        // The window holds the queue's lock through this handle, so when solomail is killed
+        // the next window still waits until this one has closed.
+        .stderr(turn.map_or_else(Stdio::null, Stdio::from))
         .spawn()
         .with_context(|| format!("starting {}", tool.display()))?;
-    child
-        .stdin
-        .take()
-        .context("approve stdin")?
-        .write_all(body.as_bytes())?;
+    let mut stdin = child.stdin.take().context("approve stdin")?;
+    let text = body.as_bytes().to_vec();
+    // On its own thread: a tool that never reads must not hold this one past `limit`.
+    let read = std::thread::spawn(move || stdin.write_all(&text).is_ok());
+    let end = Instant::now() + limit;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Answer::NotShown(format!("no answer in {} s", limit.as_secs())).into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let out = child.wait_with_output()?;
-    let said = String::from_utf8_lossy(&out.stdout);
-    Ok(out.status.success() && said.contains("\"approved\": true"))
+    let read = read.join().unwrap_or(false);
+    Ok(reply(
+        out.status.success(),
+        &String::from_utf8_lossy(&out.stdout),
+        read,
+    ))
+}
+
+/// The tool's JSON line, its exit status and whether it took the whole text.
+fn reply(success: bool, stdout: &str, read: bool) -> Reply {
+    let Some(v) = stdout
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|v| v["approved"].is_boolean())
+    else {
+        return Answer::NotShown("the tool ended without a word".into()).into();
+    };
+    let how = v["how"].as_str().unwrap_or("");
+    let answer = match (v["approved"] == true, how) {
+        (true, _) if success && read => Answer::Approved,
+        (true, _) if !read => Answer::NotShown("it did not show the whole text".into()),
+        (true, _) => Answer::NotShown("the tool said yes and failed".into()),
+        (false, "timeout") => Answer::TimedOut,
+        (false, "refused" | "") => Answer::Refused,
+        (false, "auth-failed") => {
+            Answer::NotShown("Touch ID or the password failed or was cancelled".into())
+        }
+        (false, other) => Answer::NotShown(other.into()),
+    };
+    Reply {
+        answer,
+        comment: v["comment"].as_str().unwrap_or("").trim().to_string(),
+    }
+}
+
+/// One line on stderr. A closed stderr must not stop a change half-way, as `eprintln!` would.
+pub(crate) fn note(line: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A window tool that reads the text and then runs `script`.
+    fn fake(dir: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("approve");
+        std::fs::write(&p, format!("#!/bin/sh\ncat > /dev/null\n{script}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    fn shown(script: &str, limit: Duration) -> Reply {
+        let d = tempfile::tempdir().unwrap();
+        show(&fake(d.path(), script), "t", "b", "send", None, limit).unwrap()
+    }
+
+    #[test]
+    fn a_window_nobody_answered_is_not_a_refusal() {
+        let long = Duration::from_secs(60);
+        let r = shown(
+            r#"echo '{"approved": false, "how": "timeout", "scope": null, "comment": ""}'; exit 1"#,
+            long,
+        );
+        assert_eq!(r.answer, Answer::TimedOut);
+        assert!(r.refusal().unwrap().contains("nobody answered"));
+        let r = shown(
+            r#"echo '{"approved": false, "how": "refused", "comment": "wrong Jane"}'; exit 1"#,
+            long,
+        );
+        assert_eq!(r.answer, Answer::Refused);
+        assert!(r.refusal().unwrap().contains("wrong Jane"));
+        for broken in [
+            "exit 1",
+            r#"echo '{"approved": false, "how": "auth-failed"}'; exit 2"#,
+            r#"echo '{"approved": true, "how": "button"}'; exit 1"#,
+        ] {
+            let r = shown(broken, long);
+            assert!(matches!(r.answer, Answer::NotShown(_)), "{broken}: {r:?}");
+        }
+        let yes = r#"echo '{"approved": true, "how": "touch-id"}'"#;
+        assert_eq!(shown(yes, long).refusal(), None);
+        // A tool that hangs is stopped.
+        let r = shown("exec sleep 30", Duration::from_millis(300));
+        assert!(matches!(r.answer, Answer::NotShown(_)), "{r:?}");
+    }
+
+    #[test]
+    fn a_configured_tool_that_is_missing_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let (gone, there) = (d.path().join("gone"), fake(d.path(), ""));
+        let set = gone.to_str().unwrap();
+        assert!(tool_in(Some(set), there.clone(), false).is_err());
+        assert!(tool_in(None, gone.clone(), true).is_err());
+        // Never set up: it goes on without a window, and says so.
+        assert_eq!(tool_in(None, gone.clone(), false).unwrap(), None);
+        assert_eq!(tool_in(Some("off"), there.clone(), true).unwrap(), None);
+        assert_eq!(tool_in(Some(""), there.clone(), true).unwrap(), Some(there));
+    }
+
+    #[test]
+    fn two_windows_are_never_open_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().display();
+        let tool = fake(
+            d.path(),
+            &format!(
+                "mkdir {dir}/open || touch {dir}/overlap\nsleep 0.3\nrmdir {dir}/open\n\
+                 echo '{{\"approved\": true, \"how\": \"button\"}}'"
+            ),
+        );
+        let lock = d.path().join("approve.lock");
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    let r = in_turn(&lock, &tool, "t", "b", "send").unwrap();
+                    assert_eq!(r.answer, Answer::Approved);
+                });
+            }
+        });
+        assert!(!d.path().join("overlap").exists());
+    }
+
+    /// When solomail is killed its window stays: the queue has to wait for the window.
+    #[test]
+    fn the_window_itself_holds_the_queue() {
+        let d = tempfile::tempdir().unwrap();
+        let tool = fake(d.path(), "sleep 2 < /dev/null > /dev/null &");
+        let lock = d.path().join("approve.lock");
+        in_turn(&lock, &tool, "t", "b", "send").unwrap();
+        let next = File::open(&lock).unwrap();
+        assert!(next.try_lock().is_err(), "the tool's copy is still open");
+    }
 }

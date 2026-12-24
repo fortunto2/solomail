@@ -61,8 +61,11 @@ pub(crate) fn http(secs: u64) -> ureq::Agent {
         .into()
 }
 
+/// The longest one Gmail request may take.
+const REQUEST: Duration = Duration::from_secs(60);
+
 fn agent() -> ureq::Agent {
-    http(60)
+    http(REQUEST.as_secs())
 }
 
 // ---- The refresh token, in the OS keystore (see keystore.rs) ------------------
@@ -127,7 +130,7 @@ fn query_param(url: &str, key: &str) -> Option<String> {
     })
 }
 
-fn random_state() -> String {
+pub(crate) fn random_state() -> String {
     let mut buf = [0u8; 16];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         let _ = std::io::Read::read_exact(&mut f, &mut buf);
@@ -295,6 +298,38 @@ pub struct Google {
     /// The scope access tokens are narrowed to: SCOPE, or MODIFY once Google
     /// answered invalid_scope for SCOPE.
     scope: Mutex<&'static str>,
+    /// Where the API is: `API`, or a test's server.
+    api: String,
+    /// When every request has to be over, however many there are (see `finish_within`).
+    deadline: Mutex<Option<Instant>>,
+}
+
+/// On the error of a submission Gmail may have taken: it left here, and no answer to trust
+/// came back. An error without this mark means Gmail did not take it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MaybeSubmitted;
+
+impl std::fmt::Display for MaybeSubmitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gmail may have taken the submission")
+    }
+}
+
+/// Whether a request failed before a connection existed, so nothing of it left.
+fn never_left(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::{
+        AddrNotAvailable, ConnectionRefused, HostUnreachable, NetworkUnreachable,
+    };
+    match e {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
+        ureq::Error::Io(e) => matches!(
+            e.kind(),
+            ConnectionRefused | HostUnreachable | NetworkUnreachable | AddrNotAvailable
+        ),
+        _ => false,
+    }
 }
 
 impl Google {
@@ -309,7 +344,42 @@ impl Google {
             query: None,
             access: Mutex::new(None),
             scope: Mutex::new(SCOPE),
+            api: API.into(),
+            deadline: Mutex::new(None),
         }
+    }
+
+    /// Give every request from now on, retries included, `limit` in all.
+    pub(crate) fn finish_within(&self, limit: Duration) {
+        *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + limit);
+    }
+
+    /// The time the next request may take; an error when the deadline has passed.
+    fn left(&self) -> Result<Duration> {
+        let deadline = *self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(end) = deadline else {
+            return Ok(REQUEST);
+        };
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            bail!("Gmail did not answer in the time allowed");
+        }
+        Ok(left.min(REQUEST))
+    }
+
+    /// Wait before a retry. False, at once, when the deadline would leave it no time.
+    fn pause(&self, millis: u64) -> bool {
+        let wait = Duration::from_millis(millis);
+        let fits = self.left().is_ok_and(|left| left > wait);
+        if fits {
+            std::thread::sleep(wait);
+        }
+        fits
+    }
+
+    /// Have an access token in hand, so that a submission starts with the submission.
+    pub(crate) fn ready(&self) -> Result<()> {
+        self.token(false).map(drop)
     }
 
     /// The account's API, from its Keychain token.
@@ -359,7 +429,8 @@ impl Google {
         }
         let mut scope = self.scope.lock().unwrap_or_else(|e| e.into_inner());
         let v = loop {
-            let mut resp = self.agent.post(&self.token_uri).send_form([
+            let req = self.agent.post(&self.token_uri).config();
+            let mut resp = req.timeout_global(Some(self.left()?)).build().send_form([
                 ("client_id", self.id.as_str()),
                 ("client_secret", self.secret.as_str()),
                 ("refresh_token", self.refresh.as_str()),
@@ -420,16 +491,36 @@ impl Google {
     ) -> Result<Option<Value>> {
         // A timeout or 5xx can follow a successful submission. Replaying it
         // could deliver the same mail twice or create a second draft.
-        let replayable = !matches!(path, "messages/send" | "drafts");
+        let replayable = !matches!(path, "messages/send" | "drafts" | "drafts/send");
+        let unsure = |e: anyhow::Error| {
+            if replayable {
+                e
+            } else {
+                e.context(MaybeSubmitted)
+            }
+        };
         let mut force = false;
+        // Gmail's last answer that led to a retry: a later timeout alone would hide it.
+        let mut refused = None;
+        let after = |e: anyhow::Error, refused: Option<anyhow::Error>| match refused {
+            Some(said) => e.context(said),
+            None => e,
+        };
         for attempt in 0..6u32 {
-            let token = self.token(force)?;
-            let url = format!("{API}/{path}");
+            let url = format!("{}/{path}", self.api);
+            let ready = self.token(force).and_then(|t| Ok((t, self.left()?)));
+            let (token, left) = match ready {
+                Ok(ready) => ready,
+                Err(e) => return Err(after(e, refused)),
+            };
             let sent = match body {
                 None => {
                     let mut req = self
                         .agent
                         .get(&url)
+                        .config()
+                        .timeout_global(Some(left))
+                        .build()
                         .header("Authorization", format!("Bearer {token}"));
                     for (k, v) in query {
                         req = req.query(*k, *v);
@@ -440,6 +531,11 @@ impl Google {
                     let req = self
                         .agent
                         .post(&url)
+                        .config()
+                        .timeout_global(Some(left))
+                        // Below the whole limit, so a connection never made reads as one.
+                        .timeout_connect(Some(left / 2))
+                        .build()
                         .header("Authorization", format!("Bearer {token}"));
                     if b.is_null() {
                         req.send_empty()
@@ -451,11 +547,15 @@ impl Google {
             let mut resp = match sent {
                 Ok(r) => r,
                 // A dropped connection or a timeout: the same backoff as a 5xx.
-                Err(_) if replayable && attempt < 5 => {
-                    std::thread::sleep(Duration::from_millis(500 << attempt));
-                    continue;
+                Err(e) if replayable => {
+                    if attempt < 5 && self.pause(500 << attempt) {
+                        continue;
+                    }
+                    let e = self.left().err().unwrap_or_else(|| e.into());
+                    return Err(after(e, refused));
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) if never_left(&e) => return Err(e.into()),
+                Err(e) => return Err(unsure(e.into())),
             };
             let status = resp.status().as_u16();
             match status {
@@ -464,11 +564,12 @@ impl Google {
                         .body_mut()
                         .with_config()
                         .limit(64 * 1024 * 1024)
-                        .read_to_string()?;
+                        .read_to_string()
+                        .map_err(|e| unsure(e.into()))?;
                     return Ok(Some(if text.trim().is_empty() {
                         Value::Null
                     } else {
-                        serde_json::from_str(&text)?
+                        serde_json::from_str(&text).map_err(|e| unsure(e.into()))?
                     }));
                 }
                 404 => return Ok(None),
@@ -485,12 +586,18 @@ impl Google {
             let retry = status == 429
                 || status >= 500
                 || (status == 403 && text.to_lowercase().contains("ratelimit"));
-            if replayable && retry && attempt < 5 {
-                std::thread::sleep(Duration::from_millis(1000 << attempt));
+            let short: String = text.chars().take(300).collect();
+            let e = anyhow::anyhow!("Gmail API {path}: HTTP {status}: {short}");
+            if replayable && retry && attempt < 5 && self.pause(1000 << attempt) {
+                refused = Some(e);
                 continue;
             }
-            let short: String = text.chars().take(300).collect();
-            bail!("Gmail API {path}: HTTP {status}: {short}");
+            // A 4xx is Gmail's no. After anything else the submission may have gone through.
+            return Err(if (400..500).contains(&status) {
+                e
+            } else {
+                unsure(e)
+            });
         }
         bail!("Gmail API {path}: gave up after retries")
     }
@@ -513,6 +620,11 @@ impl Google {
                 ("metadataHeaders", "Message-ID"),
                 ("metadataHeaders", "References"),
                 ("metadataHeaders", "In-Reply-To"),
+                ("metadataHeaders", "From"),
+                ("metadataHeaders", "Reply-To"),
+                ("metadataHeaders", "To"),
+                ("metadataHeaders", "Cc"),
+                ("metadataHeaders", "Date"),
             ],
         )
     }
@@ -535,10 +647,31 @@ impl Google {
         crate::attach::decode_b64(v["data"].as_str().unwrap_or(""))
     }
 
+    /// Send `message` or save it as a draft; the answer has an id. See `MaybeSubmitted`.
     pub(crate) fn submit(&self, message: Value, send: bool) -> Result<Value> {
         let (path, body) = submission(message, send);
-        self.post_json(path, &body)?
-            .with_context(|| format!("Gmail API {path}: 404"))
+        self.accepted(path, &body)
+    }
+
+    /// A draft as it is now: its id, and its message with the whole text in `raw`.
+    pub(crate) fn draft(&self, id: &str) -> Result<Value> {
+        self.get_json(&format!("drafts/{}", pct(id)), &[("format", "raw")])?
+            .with_context(|| format!("no draft {id} in Gmail: deleted, or sent already"))
+    }
+
+    /// Send a draft as Gmail holds it.
+    pub(crate) fn submit_draft(&self, id: &str) -> Result<Value> {
+        self.accepted("drafts/send", &serde_json::json!({"id": id}))
+    }
+
+    fn accepted(&self, path: &str, body: &Value) -> Result<Value> {
+        let answer = self
+            .post_json(path, body)?
+            .with_context(|| format!("Gmail API {path}: 404"))?;
+        if answer["id"].as_str().is_none_or(str::is_empty) {
+            return Err(anyhow::anyhow!("Gmail returned no id").context(MaybeSubmitted));
+        }
+        Ok(answer)
     }
 }
 
@@ -629,9 +762,197 @@ impl crate::act::GmailWrite for Google {
     }
 }
 
+/// Gmail on a local port, for tests: each request goes to a closure that answers with a
+/// status and a body, or None to hang up without an answer.
+#[cfg(test)]
+pub(crate) mod fake {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+
+    use super::{Google, MODIFY};
+
+    pub(crate) type Answer = Option<(u16, Value)>;
+    pub(crate) type Seen = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// An API client for a server that answers with `on("POST messages/send", body)`, and the
+    /// requests it got. A 404 for "POST token" stands for a token as usual.
+    pub(crate) fn gmail(
+        on: impl Fn(&str, &Value) -> Answer + Send + Sync + 'static,
+    ) -> (Google, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Seen::default();
+        let (log, on) = (seen.clone(), Arc::new(on));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (log, on) = (log.clone(), on.clone());
+                std::thread::spawn(move || serve(stream, &log, &*on));
+            }
+        });
+        let client = super::Client {
+            id: "id".into(),
+            secret: "secret".into(),
+            auth_uri: String::new(),
+            token_uri: format!("{base}/token"),
+        };
+        let mut api = Google::new(&client, "refresh".into(), "work");
+        api.api = base;
+        *api.scope.lock().unwrap() = MODIFY;
+        (api, seen)
+    }
+
+    fn serve(mut stream: TcpStream, log: &Seen, on: &dyn Fn(&str, &Value) -> Answer) {
+        let mut read = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        read.read_line(&mut line).unwrap();
+        let mut words = line.split_whitespace();
+        let method = words.next().unwrap_or("").to_string();
+        let path = words.next().unwrap_or("").trim_start_matches('/');
+        let what = format!("{method} {}", path.split('?').next().unwrap_or(""));
+        let mut length = 0;
+        loop {
+            let mut h = String::new();
+            read.read_line(&mut h).unwrap();
+            let h = h.trim().to_ascii_lowercase();
+            if h.is_empty() {
+                break;
+            }
+            if let Some(n) = h.strip_prefix("content-length:") {
+                length = n.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        read.read_exact(&mut body).unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let mut answer = on(&what, &body);
+        if what == "POST token" && answer.as_ref().is_some_and(|a| a.0 == 404) {
+            answer = Some((
+                200,
+                json!({"access_token":"t","expires_in":3600,"scope":MODIFY}),
+            ));
+        } else {
+            log.lock().unwrap().push((what, body));
+        }
+        if let Some((status, body)) = answer {
+            let body = body.to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_submission_gmail_may_have_taken_is_marked() {
+        let mark = |on: fn(&str, &Value) -> Option<(u16, Value)>, send: bool| {
+            let (api, _) = fake::gmail(on);
+            let e = api
+                .submit(serde_json::json!({"raw":"x"}), send)
+                .unwrap_err();
+            e.is::<MaybeSubmitted>()
+        };
+        for send in [true, false] {
+            // Gmail's no, or no request at all.
+            assert!(!mark(
+                |w, _| Some((if w == "POST token" { 404 } else { 429 }, Value::Null)),
+                send
+            ));
+            assert!(!mark(
+                |w, _| Some((if w == "POST token" { 400 } else { 200 }, Value::Null)),
+                send
+            ));
+            // It left, and no answer to trust came back.
+            assert!(mark(
+                |w, _| (w == "POST token").then_some((404, Value::Null)),
+                send
+            ));
+            assert!(mark(
+                |w, _| Some((if w == "POST token" { 404 } else { 503 }, Value::Null)),
+                send
+            ));
+            assert!(mark(
+                |w, _| Some((if w == "POST token" { 404 } else { 200 }, Value::Null)),
+                send
+            ));
+        }
+        let (mut api, _) = fake::gmail(|_, _| Some((404, Value::Null)));
+        api.ready().unwrap();
+        // Nothing listens there: the request never left.
+        api.api = "http://127.0.0.1:1".into();
+        assert!(
+            !api.submit(Value::Null, true)
+                .unwrap_err()
+                .is::<MaybeSubmitted>()
+        );
+    }
+
+    #[test]
+    fn a_silent_server_ends_within_the_deadline() {
+        let (api, _) = fake::gmail(|w, _| {
+            if w != "POST token" {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            Some((404, Value::Null))
+        });
+        api.finish_within(Duration::from_millis(700));
+        let start = Instant::now();
+        assert!(api.send_as().is_err());
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        // A new allowance starts afresh.
+        api.finish_within(Duration::from_secs(60));
+        assert!(api.left().unwrap() > Duration::from_secs(50));
+    }
+
+    #[test]
+    fn out_of_time_still_says_what_gmail_answered() {
+        for (status, body) in [
+            (503, "backendError"),
+            (429, "slow down"),
+            (403, "rateLimitExceeded"),
+        ] {
+            let (api, _) = fake::gmail(move |w, _| match w {
+                "POST token" => Some((404, Value::Null)),
+                _ => Some((status, body.into())),
+            });
+            api.finish_within(Duration::from_millis(700));
+            let said = format!("{:#}", api.send_as().unwrap_err());
+            assert!(
+                said.contains(&format!("HTTP {status}")) && said.contains(body),
+                "{said}"
+            );
+        }
+        // One answer, then silence until the end.
+        let asked = std::sync::atomic::AtomicBool::new(false);
+        let (api, seen) = fake::gmail(move |w, _| {
+            if w == "POST token" {
+                return Some((404, Value::Null));
+            }
+            if asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            Some((503, "backendError".into()))
+        });
+        api.finish_within(Duration::from_secs(3));
+        let said = format!("{:#}", api.send_as().unwrap_err());
+        assert!(
+            said.contains("HTTP 503") && said.contains("in the time allowed"),
+            "{said}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1, "the second got no answer");
+    }
 
     #[test]
     fn only_explicit_yes_delivers_the_message() {
