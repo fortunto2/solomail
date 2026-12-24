@@ -68,7 +68,8 @@ static ALERT_SUBJECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::n
 });
 
 /// Mail from production monitoring: never a candidate for unsubscribing, whatever its volume
-/// or how much of it stays unread (silencing it silences the alarm). Archived once resolved.
+/// or how much of it stays unread (silencing it silences the alarm). Archived once resolved
+/// (`Item::open_alert`).
 pub fn is_alert(email: &str, subject: &str) -> bool {
     let email = email.to_ascii_lowercase();
     let host = email.rsplit('@').next().unwrap_or("");
@@ -77,8 +78,98 @@ pub fn is_alert(email: &str, subject: &str) -> bool {
 
 pub const ALERTS: (&str, &str) = (
     "alerts",
-    "production alerts: archive when OK (resolved); never unsubscribe",
+    "production alerts that are resolved: archive; never unsubscribe",
 );
+
+/// How the families of alerts that send a recovery say so: the alarm's words, the recovery's,
+/// and whether the recovery's words are a state nobody writes by chance. CloudWatch and the
+/// bracketed tags are; "is up" is not ("error rate is up"), so it needs its alarm to count.
+static RECOVERIES: std::sync::LazyLock<[(regex::Regex, regex::Regex, bool); 2]> =
+    std::sync::LazyLock::new(|| {
+        let re = |r: &str| regex::Regex::new(&format!("(?i){r}")).expect("static regex");
+        [
+            (
+                re(
+                    r#"\b(alarm|insufficient_data)\s*:\s*"|\[(firing|alerting|triggered)\b[^\]]*\]"#,
+                ),
+                re(r#"\bok\s*:\s*"|\[(resolved|ok|recovered)\b[^\]]*\]"#),
+                true,
+            ),
+            (
+                re(r"\b((is|are|went|gone)\s+)?(now\s+)?(down|offline)\b"),
+                re(r"\b((is|are|went|came)\s+)?(now\s+)?(back\s+)?(up|online)\b"),
+                false,
+            ),
+        ]
+    });
+
+/// An alert's state and its own name: the subject without the words of the state, so an alarm
+/// and its recovery share a name and two alarms of one sender do not.
+#[derive(PartialEq, Eq)]
+struct Alarm {
+    family: usize,
+    recovered: bool,
+    name: String,
+}
+
+/// None for an alert of a family that sends no recovery (a new sign-in, a failed backup).
+fn alarm(subject: &str) -> Option<Alarm> {
+    RECOVERIES
+        .iter()
+        .enumerate()
+        .find_map(|(family, (firing, back, _))| {
+            let (recovered, m) = match firing.find_iter(subject).last() {
+                Some(m) => (false, m),
+                None => (true, back.find_iter(subject).last()?),
+            };
+            let name = format!("{} {}", &subject[..m.start()], &subject[m.end()..]).to_lowercase();
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            Some(Alarm {
+                family,
+                recovered,
+                name,
+            })
+        })
+}
+
+/// Mark the alerts nothing has resolved yet: an alarm with no later recovery of the same name
+/// from the same sender, anywhere in the index (the recovery may be archived already), and
+/// every alert of a family that sends none. The latter wait for the owner's hand (decided
+/// 2026-12-24).
+fn mark_open(db: &Connection, items: &mut [Item]) -> Result<()> {
+    let mut st = db.prepare(
+        "SELECT m.subject, m.date_ms FROM addrs a JOIN messages m ON m.rowid = a.msg \
+         WHERE a.email = ?1 AND a.role = 'from' AND m.account = ?2",
+    )?;
+    let mut mail: HashMap<(String, String), Vec<(Alarm, i64)>> = HashMap::new();
+    for it in items.iter_mut().filter(|i| is_alert(&i.email, &i.subject)) {
+        let Some(own) = alarm(&it.subject) else {
+            it.open_alert = true;
+            continue;
+        };
+        if own.recovered && RECOVERIES[own.family].2 {
+            continue;
+        }
+        let key = (it.email.clone(), it.account.clone());
+        if !mail.contains_key(&key) {
+            let theirs = st
+                .query_map([&key.0, &key.1], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let theirs = theirs.iter().filter_map(|(s, t)| Some((alarm(s)?, *t)));
+            mail.insert(key.clone(), theirs.collect());
+        }
+        // the other half: a recovery after its alarm, or the alarm before its recovery
+        it.open_alert = !mail[&key].iter().any(|(a, t)| {
+            a.family == own.family
+                && a.name == own.name
+                && a.recovered != own.recovered
+                && (*t >= it.date_ms) == a.recovered
+        });
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -109,6 +200,9 @@ pub struct Item {
     /// Counted as bulk by volume alone: no letter of this sender had its headers read yet, so it
     /// may be a person. `keep` names these senders.
     pub headers_unread: bool,
+    /// A production alert that is still firing, as far as the mail says (`mark_open`): it stays
+    /// in the inbox, in no group of the plan, and outside `keep`'s cap.
+    pub open_alert: bool,
 }
 
 impl Item {
@@ -245,10 +339,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             score += w.starred;
             why.push("starred".into());
         }
-        if ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"]
-            .iter()
-            .any(|c| has(c))
-        {
+        if crate::rank::promotional(&labels) {
             score += w.promotions;
             why.push("promotions/social/forums".into());
         } else if has("CATEGORY_UPDATES") {
@@ -295,6 +386,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
         });
         out.push(Item {
             headers_unread: who.unread.contains(&email),
+            open_alert: false, // mark_open below, which sees them all
             via: rank.via.map(|(s, p)| format!("{p} via {s}")),
             kind: rank.kind,
             addressed: rank.addressed,
@@ -315,6 +407,8 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             waiting,
         });
     }
+
+    mark_open(db, &mut out)?;
     Ok(out)
 }
 
@@ -423,11 +517,12 @@ pub fn robot_address(email: &str) -> bool {
     ROBOT.iter().any(|r| email.contains(r))
 }
 
-/// Mail from a machine (a robot address, a bulk sender or a Gmail category), which never
+/// Mail from a machine (a robot address, a monitor, a bulk sender or a Gmail category), which never
 /// waits for a reply.
 pub fn machine(email: &str, labels: &[String], bulk: bool) -> bool {
     bulk || robot_address(email)
         || crate::rank::notifier(email).is_some()
+        || is_alert(email, "")
         || labels.iter().any(|l| {
             matches!(
                 l.as_str(),
@@ -497,7 +592,8 @@ fn group_of(it: &Item, unsub: &HashSet<String>) -> (&'static str, &'static str) 
 /// The owner's rule (2026-12-04): at most `max` messages wait in each inbox, and only ones
 /// that need them. What stays, per account: messages under an `[inbox] important` label
 /// count like important ones, then the most important by score and date, people's mail before
-/// machines', up to `max` conversations. Everything else is archived, never trashed: it stays in All Mail and in search.
+/// machines', up to `max` conversations. Alerts still firing stay besides, outside the cap, so
+/// they push nobody out. Everything else is archived, never trashed: it stays in All Mail and in search.
 /// Returns (kept, archived with the group it came from).
 /// What stays in the inbox, and what goes with the group it came from.
 pub type KeepPlan = (Vec<Item>, Vec<(Item, &'static str)>);
@@ -523,10 +619,11 @@ pub fn keep_plan(db: &Connection, max: usize) -> Result<KeepPlan> {
         // important (or under a protected label), then other people's mail; newest first.
         // A protected label only keeps a message out of the trash: it counts against `max` too.
         let rank = |it: &Item, g: &str| match (it.protected, g) {
+            _ if it.open_alert => 3,
             _ if it.waiting && matches!(g, "important" | "other") => 0,
             (_, "important") | (true, "other") => 1,
             (_, "other") => 2,
-            _ => 3,
+            _ => 4,
         };
         list.sort_by_cached_key(|(it, g)| {
             (
@@ -544,7 +641,7 @@ pub fn keep_plan(db: &Connection, max: usize) -> Result<KeepPlan> {
             }
         }
         for (it, g) in list {
-            if rank(&it, g) <= 2 && threads.contains(&it.thread) {
+            if it.open_alert || rank(&it, g) <= 2 && threads.contains(&it.thread) {
                 kept.push(it);
             } else {
                 gone.push((it, g));
@@ -552,6 +649,26 @@ pub fn keep_plan(db: &Connection, max: usize) -> Result<KeepPlan> {
         }
     }
     Ok((kept, gone))
+}
+
+/// Mail listed one line per subject: how many, and the newest of them. Newest first, as `items`.
+fn by_subject<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<Value> {
+    let mut out: Vec<(&Item, usize)> = Vec::new();
+    let mut at: HashMap<(&str, &str, &str), usize> = HashMap::new();
+    for it in items {
+        let key = (it.account.as_str(), it.email.as_str(), it.subject.as_str());
+        let i = *at.entry(key).or_insert(out.len());
+        match out.get_mut(i) {
+            Some((_, n)) => *n += 1,
+            None => out.push((it, 1)),
+        }
+    }
+    out.iter()
+        .map(|(it, n)| {
+            json!({"subject": it.subject, "from": it.from, "account": it.account, "messages": n,
+                   "id": it.id, "date": iso(it.date_ms), "date_ms": it.date_ms})
+        })
+        .collect()
 }
 
 pub fn plan_path() -> PathBuf {
@@ -565,7 +682,9 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
     let old_cut = now_ms - 30 * 86_400_000;
     // one read of the inbox, split by date (items() builds its sender sets each call)
     let (mut recent, mut old) = (Vec::new(), Vec::new());
-    for it in items(db, 0, i64::MAX)? {
+    let all = items(db, 0, i64::MAX)?;
+    let open_alerts = by_subject(all.iter().filter(|i| i.open_alert));
+    for it in all {
         if it.date_ms >= since {
             recent.push(it);
         } else if it.date_ms < old_cut {
@@ -583,11 +702,14 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
     });
 
     let mut groups: BTreeMap<&str, (&str, Vec<&Item>)> = BTreeMap::new();
-    for it in recent.iter().filter(|i| i.score < bar) {
+    for it in recent.iter().filter(|i| i.score < bar && !i.open_alert) {
         let (g, action) = group_of(it, &unsub);
         groups.entry(g).or_insert((action, Vec::new())).1.push(it);
     }
-    let stale: Vec<&Item> = old.iter().filter(|i| i.score < bar).collect();
+    let stale: Vec<&Item> = old
+        .iter()
+        .filter(|i| i.score < bar && !i.open_alert)
+        .collect();
     if !stale.is_empty() {
         groups.insert(
             "old",
@@ -636,6 +758,7 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
         "awaiting_reply": recent.iter().chain(old.iter()).filter(|i| i.waiting)
             .map(|i| { let mut j = i.json(); j["waiting_hours"] = json!((now_ms - i.date_ms) / 3_600_000); j })
             .collect::<Vec<_>>(),
+        "open_alerts": open_alerts,
         "groups": out_groups,
     }))
 }

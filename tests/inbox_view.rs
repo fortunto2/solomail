@@ -15,7 +15,7 @@ static ENV: Mutex<()> = Mutex::new(());
 struct Box_ {
     s: Store,
     now: i64,
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     _env: MutexGuard<'static, ()>,
 }
 
@@ -47,7 +47,7 @@ impl Box_ {
         Self {
             s,
             now: chrono::Utc::now().timestamp_millis(),
-            dir,
+            _dir: dir,
             _env: env,
         }
     }
@@ -142,4 +142,101 @@ fn a_person_who_writes_often_and_is_never_answered_is_not_a_newsletter() {
         assert_eq!(it.headers_unread, it.id.starts_with("unread"), "{}", it.id);
     }
     assert_eq!(gone.len(), 12);
+}
+
+#[test]
+fn an_alert_leaves_the_inbox_only_when_its_own_recovery_came() {
+    let mut b = Box_::new();
+    let sns = "AWS <no-reply@sns.amazonaws.com>";
+    let am = "Alertmanager <am@alertmanager.ops.example>";
+    let mon = "Monitor <alert@uptimerobot.com>";
+    let app = "App <noreply@service.example>";
+    for (id, from, subject, age) in [
+        // still firing: another alarm's OK, another region's, or one from before says nothing
+        (
+            "open-api",
+            sns,
+            "ALARM: \"api-5xx\" in US East (N. Virginia)",
+            2,
+        ),
+        ("ok-eu", sns, "OK: \"api-5xx\" in EU (Ireland)", 1),
+        (
+            "ok-queue",
+            sns,
+            "OK: \"queue-depth\" in US East (N. Virginia)",
+            1,
+        ),
+        (
+            "ok-before",
+            sns,
+            "OK: \"api-5xx\" in US East (N. Virginia)",
+            3,
+        ),
+        ("open-fire", am, "[FIRING:1] HighErrorRate api", 2),
+        // resolved, each family in its own words
+        ("gone-disk", sns, "ALARM: \"disk\" in EU (Ireland)", 2),
+        ("ok-disk", sns, "OK: \"disk\" in EU (Ireland)", 1),
+        ("gone-fire", am, "[FIRING:3] LatencyHigh web", 2),
+        ("ok-fire", am, "[RESOLVED] LatencyHigh web", 1),
+        ("gone-shop", mon, "Monitor is DOWN: shop", 2),
+        ("ok-shop", mon, "Monitor is UP: shop", 1),
+        // no recovery mail exists: stays until archived by hand, whatever its age
+        (
+            "open-sign",
+            app,
+            "Unrecognised device signed in to your account",
+            45,
+        ),
+        ("open-hook", app, "Your webhook endpoint is failing", 1),
+        // "is up" with no alarm before it is not a recovery
+        ("open-rate", app, "Health alert: error rate is up", 1),
+    ] {
+        b.add(Letter(id, from, subject, &["INBOX", "UNREAD"], age, PLAIN));
+    }
+    b.add(Letter(
+        "person",
+        "Ann <ann@corp.example>",
+        "Plan",
+        &["INBOX"],
+        1,
+        PLAIN,
+    ));
+    let open = [
+        "open-api",
+        "open-fire",
+        "open-hook",
+        "open-rate",
+        "open-sign",
+    ];
+
+    let (kept, gone) = inbox::keep_plan(&b.s.db, 1).unwrap();
+    let stay: Vec<&str> = ids(&kept);
+    assert_eq!(stay, [&open[..], &["person"]].concat(), "outside the cap");
+    assert!(gone.iter().all(|(_, g)| *g == "alerts"));
+
+    let v = b.view(5);
+    let mut listed: Vec<&str> = v["open_alerts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    listed.sort();
+    assert_eq!(listed, open);
+    let plan: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(inbox::plan_path()).unwrap()).unwrap();
+    let mut picks: Vec<&str> = plan["groups"]
+        .as_object()
+        .unwrap()
+        .values()
+        .flat_map(|g| g["picks"].as_array().unwrap())
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    picks.sort();
+    let mut resolved: Vec<&str> = gone.iter().map(|(i, _)| i.id.as_str()).collect();
+    resolved.sort();
+    assert_eq!(
+        picks, resolved,
+        "the plan archives what is resolved, no more"
+    );
 }

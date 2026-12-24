@@ -139,6 +139,16 @@ pub fn person_via(email: &str, name: &str) -> Option<(&'static str, String)> {
     (n.chars().any(char::is_alphabetic) && !bot && !n.contains('@')).then_some((service, n))
 }
 
+/// Under Gmail's promotions, social or forums tab.
+pub(crate) fn promotional(labels: &[String]) -> bool {
+    labels.iter().any(|l| {
+        matches!(
+            l.as_str(),
+            "CATEGORY_PROMOTIONS" | "CATEGORY_SOCIAL" | "CATEGORY_FORUMS"
+        )
+    })
+}
+
 pub(crate) fn domain(email: &str) -> &str {
     email.rsplit_once('@').map_or("", |(_, d)| d)
 }
@@ -220,15 +230,12 @@ impl Who {
     pub fn rank(&self, m: &Msg) -> Rank {
         let kind = self.kind(m.account, m.email);
         let addressed = self.addressed(&m.to, &m.cc);
-        let has = |l: &str| m.labels.iter().any(|x| x == l);
         let person = matches!(kind, "colleague" | "known");
         let machine = kind == "bulk"
             || m.list
             || crate::inbox::is_alert(m.email, m.subject)
-            || ["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS"]
-                .iter()
-                .any(|c| has(c))
-            || (has("CATEGORY_UPDATES") && !person);
+            || promotional(m.labels)
+            || (m.labels.iter().any(|l| l == "CATEGORY_UPDATES") && !person);
         let tier = match (machine, kind, addressed) {
             (true, ..) => 5,
             (_, "colleague", "to") => 1,
