@@ -279,6 +279,33 @@ fn a_script_that_reads_the_view_leaves_no_plan_for_a_bare_apply() {
 }
 
 #[test]
+fn me_is_asked_only_of_the_accounts_a_bulk_action_changes() {
+    let d = Desk::new();
+    let known = |account: &str| {
+        let state = solomail::store::State {
+            email: "me@corp.example".into(),
+            ..Default::default()
+        };
+        d.store().set_state(account, &state).unwrap();
+    };
+    known("rs");
+    d.add("rs/mine", "me@corp.example", "Note", &["INBOX"], 400);
+    d.add("rs/theirs", "a@acme.org", "Note", &["INBOX"], 400);
+    // Mailroom gives no address
+    d.add("room/c", "a@acme.org", "Note", &["INBOX"], 400);
+    d.archive(&["--yes", "--", "older_than:1y", "-from:me"])
+        .unwrap();
+    d.trash(&["from:me", "--yes"]).unwrap();
+    assert_eq!(d.calls(), ["archive rs/theirs", "trash rs/mine"]);
+
+    // An account that would be changed still has to say who `me` is there.
+    d.add("l2f/d", "a@acme.org", "Note", &["INBOX"], 400);
+    let e = d.trash(&["--yes", "--", "-from:me"]).unwrap_err();
+    assert!(e.to_string().contains("your address in l2f"), "{e:#}");
+    assert!(d.calls().is_empty());
+}
+
+#[test]
 fn one_account_that_fails_does_not_stop_the_others_and_mailroom_is_left_out() {
     let d = Desk::new();
     let promo = &["INBOX", "CATEGORY_PROMOTIONS"][..];

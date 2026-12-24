@@ -57,6 +57,8 @@ pub struct Query {
     strict: bool,
     /// The one mailbox the query is limited to, if it is.
     account: Option<String>,
+    /// The mailboxes it leaves out (`-account:`).
+    left_out: Vec<String>,
 }
 
 /// Labels Gmail gives every mailbox, whether or not the index holds mail with them.
@@ -227,8 +229,9 @@ impl Query {
             "newer_than" => self.filter(" AND m.date_ms >= ?", [ago_ms(v, now_ms)?.into()]),
             "older_than" => self.filter(" AND m.date_ms < ?", [ago_ms(v, now_ms)?.into()]),
             "account" => {
-                if !neg {
-                    self.account = Some(v.to_string());
+                match neg {
+                    true => self.left_out.push(v.to_string()),
+                    false => self.account = Some(v.to_string()),
                 }
                 self.filter(" AND m.account = ?", [Arg::Account(v.to_string())]);
             }
@@ -354,12 +357,14 @@ impl Query {
         )
     }
 
-    /// An account searched whose own address the index does not have (Mailroom gives none).
+    /// An account searched whose own address the index does not have (Mailroom gives none). One
+    /// the query leaves out (`-account:`) is not searched.
     fn account_without_address(&self, db: &Connection) -> Result<Option<String>> {
         Ok(db.query_row(
             "SELECT min(account) FROM messages WHERE (?1 IS NULL OR account = ?1) \
-             AND account NOT IN (SELECT account FROM accounts WHERE email <> '')",
-            [self.account.as_deref()],
+             AND account NOT IN (SELECT account FROM accounts WHERE email <> '') \
+             AND account NOT IN (SELECT value FROM json_each(?2))",
+            rusqlite::params![self.account, serde_json::to_string(&self.left_out)?],
             |r| r.get(0),
         )?)
     }
