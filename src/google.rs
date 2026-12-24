@@ -751,10 +751,25 @@ impl crate::act::GmailWrite for Google {
             .is_some())
     }
 
-    fn untrash(&self, id: &str) -> Result<bool> {
-        Ok(self
-            .post_json(&format!("messages/{id}/untrash"), &Value::Null)?
-            .is_some())
+    fn untrash(&self, id: &str, to: Option<&str>) -> Result<Option<String>> {
+        let answer = self.post_json(&format!("messages/{id}/untrash"), &Value::Null)?;
+        let Some(message) = answer else {
+            return Ok(None);
+        };
+        let labels = crate::parse::label_ids(&message["labelIds"]);
+        let now = labels.iter().any(|l| l == "INBOX");
+        // Whether the inbox label comes back is Gmail's choice; the letter goes where it was.
+        let inbox = to.map_or(now, |to| to == "INBOX");
+        if inbox != now {
+            let (add, remove): (&[&str], &[&str]) = match inbox {
+                true => (&["INBOX"], &[]),
+                false => (&[], &["INBOX"]),
+            };
+            if self.modify(&[id.to_string()], add, remove)?.is_empty() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(if inbox { "INBOX" } else { "" }.to_string()))
     }
 
     fn headers(&self, id: &str, names: &[&str]) -> Result<Vec<(String, String)>> {

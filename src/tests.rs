@@ -607,9 +607,9 @@ impl crate::act::GmailWrite for FakeWrite {
         self.calls.lock().unwrap().push(format!("trash {id}"));
         Ok(id != "gone")
     }
-    fn untrash(&self, id: &str) -> Result<bool> {
+    fn untrash(&self, id: &str, _: Option<&str>) -> Result<Option<String>> {
         self.calls.lock().unwrap().push(format!("untrash {id}"));
-        Ok(true)
+        Ok(Some("INBOX".into()))
     }
     fn headers(&self, _id: &str, _names: &[&str]) -> Result<Vec<(String, String)>> {
         Ok(vec![])
@@ -660,8 +660,8 @@ fn archive_trash_and_undo_change_gmail_and_the_index_and_log() {
                 fn trash(&self, id: &str) -> Result<bool> {
                     self.0.trash(id)
                 }
-                fn untrash(&self, id: &str) -> Result<bool> {
-                    self.0.untrash(id)
+                fn untrash(&self, id: &str, to: Option<&str>) -> Result<Option<String>> {
+                    self.0.untrash(id, to)
                 }
                 fn headers(&self, id: &str, n: &[&str]) -> Result<Vec<(String, String)>> {
                     self.0.headers(id, n)
@@ -1689,8 +1689,8 @@ impl crate::act::GmailWrite for ListHeaders {
     fn trash(&self, _: &str) -> Result<bool> {
         Ok(true)
     }
-    fn untrash(&self, _: &str) -> Result<bool> {
-        Ok(true)
+    fn untrash(&self, _: &str, _: Option<&str>) -> Result<Option<String>> {
+        Ok(None)
     }
     fn headers(&self, id: &str, _names: &[&str]) -> Result<Vec<(String, String)>> {
         Ok(if id == "old-list" {

@@ -1,5 +1,7 @@
 //! google.rs against a Gmail on a local port.
 
+use serde_json::json;
+
 use super::*;
 
 #[test]
@@ -68,6 +70,34 @@ fn a_letter_gone_from_gmail_is_not_among_the_changed() {
     });
     let e = api.modify(&ids, &["INBOX"], &[]).unwrap_err();
     assert_eq!(e.downcast_ref::<Partly>().unwrap().0, ["a"]);
+}
+
+#[test]
+fn a_letter_out_of_the_trash_goes_where_it_was() {
+    use crate::act::GmailWrite;
+    // What Gmail says of the inbox on untrash, where the letter was, and what has to follow.
+    let cases = [
+        (false, Some("INBOX"), "INBOX", Some(json!(["INBOX"])), None),
+        (true, Some(""), "", None, Some(json!(["INBOX"]))),
+        (true, Some("INBOX"), "INBOX", None, None),
+        (false, None, "", None, None),
+    ];
+    for (back, was, now, add, remove) in cases {
+        let (api, seen) = fake::gmail(move |w, _| match w {
+            "POST token" => Some((404, Value::Null)),
+            "POST messages/a/untrash" if back => Some((200, json!({"labelIds": ["INBOX", "X"]}))),
+            "POST messages/a/untrash" => Some((200, json!({"labelIds": ["X"]}))),
+            _ => Some((200, Value::Null)),
+        });
+        assert_eq!(api.untrash("a", was).unwrap().as_deref(), Some(now));
+        let seen = seen.lock().unwrap();
+        let follow = seen.get(1).map(|(_, body)| body.clone());
+        let label = |v: Option<Value>| v.unwrap_or(json!([]));
+        let want = (add.is_some() || remove.is_some()).then(
+            || json!({"addLabelIds": label(add), "removeLabelIds": label(remove), "ids": ["a"]}),
+        );
+        assert_eq!(follow, want, "{was:?}");
+    }
 }
 
 #[test]

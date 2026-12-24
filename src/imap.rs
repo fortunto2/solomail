@@ -658,13 +658,15 @@ fn still_numbered(folder: &str, validity: u32, now: &imap::types::Mailbox) -> Re
 
 /// The write side for an IMAP box, behind the same trait as Gmail's: archive is a
 /// move to the Archive folder, trash a move to the trash folder (the server's own
-/// 30 days apply), undo a move back to INBOX. A move is UID COPY, \Deleted and UID
+/// 30 days apply), undo a move back to INBOX, or to the folder a trashed letter was in. A move is UID COPY, \Deleted and UID
 /// EXPUNGE of those UIDs only (iCloud has no MOVE); UIDPLUS gives the new UIDs.
 pub struct Writer {
     account: String,
     inner: std::sync::Mutex<(Server, Store)>,
     archive: String,
     trash: String,
+    /// Every folder the server has, to put a letter back where it was.
+    folders: Vec<String>,
     /// Without UIDPLUS a server neither says which letters a COPY took nor expunges by UID, so
     /// a move could not tell a letter moved from one that was gone. Reading does not need it.
     uidplus: bool,
@@ -702,6 +704,7 @@ impl Writer {
             inner: std::sync::Mutex::new((server, store)),
             archive,
             trash,
+            folders: folders.into_iter().map(|f| f.name).collect(),
             uidplus,
         })
     }
@@ -863,8 +866,18 @@ impl crate::act::GmailWrite for Writer {
         Ok(!self.move_to(&[id.to_string()], &self.trash)?.is_empty())
     }
 
-    fn untrash(&self, id: &str) -> Result<bool> {
-        Ok(!self.move_to(&[id.to_string()], "INBOX")?.is_empty())
+    fn untrash(&self, id: &str, to: Option<&str>) -> Result<Option<String>> {
+        let to = to
+            .filter(|to| self.folders.iter().any(|f| f == to))
+            .unwrap_or("INBOX");
+        let at = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            location(&guard.1.db, &self.account, id)?
+        };
+        // there already: an undo that was cut off before it could say so
+        let there = at.is_some_and(|(folder, ..)| folder == to);
+        let back = there || !self.move_to(&[id.to_string()], to)?.is_empty();
+        Ok(back.then(|| to.to_string()))
     }
 
     fn headers(&self, id: &str, names: &[&str]) -> Result<Vec<(String, String)>> {

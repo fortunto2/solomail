@@ -348,6 +348,11 @@ pub fn by_query(a: &Args, action: Action) -> Result<()> {
         "a query (words and Gmail operators, e.g. 'in:inbox from:shop.com')",
     )?;
     let n = a.num("limit", 500)?;
+    // archiving takes mail out of the inbox and undo puts it back there: nothing else is meant
+    let q = match action {
+        Action::Archive => format!("in:inbox {q}"),
+        Action::Trash => q,
+    };
     let hits = crate::search_at(&crate::db_path(), &q, a.val("account"), n)?;
     let picks: Vec<Pick> = hits.iter().map(Pick::from_hit).collect();
     let mut store = Store::open(&crate::db_path())?;
@@ -384,6 +389,9 @@ pub fn undo_with(a: &Args, h: &Hands) -> Result<()> {
         println!("Undone: {} ({} restored).", what(&u.change), u.back.len());
         if !u.missing.is_empty() {
             println!("  no longer in the mailbox: {}", u.missing.join(" "));
+        }
+        for (id, folder) in &u.elsewhere {
+            println!("  {id}: folder {folder} is gone, it is in the inbox now");
         }
         say_unrecorded(&u.change);
         let account = &u.change.account;

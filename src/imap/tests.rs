@@ -395,6 +395,7 @@ fn writer(answer: fn(&str) -> &'static str) -> (tempfile::TempDir, Writer, Said)
         inner: std::sync::Mutex::new((server, store)),
         archive: "Archive".into(),
         trash: "Deleted Messages".into(),
+        folders: ["INBOX", "Clients"].map(String::from).to_vec(),
         uidplus: true,
     };
     (dir, w, said)
@@ -543,6 +544,55 @@ fn a_letter_gone_from_the_archive_does_not_block_the_others_way_back() {
     put("seven", "Old", 7);
     let e = w.modify(&ids, &["INBOX"], &[]).unwrap_err();
     assert_eq!(e.downcast_ref::<Partly>().unwrap().0, ["six"]);
+}
+
+/// Trash `five` out of `folder` and undo it: the undo, and the folder it is in after that.
+fn trash_and_undo(folder: &str) -> (crate::act::Undone, String) {
+    use crate::act::{Action, GmailWrite, Journal, Pick, apply, undo};
+    let (d, w, _) = writer(|c| match c {
+        c if c.starts_with("SELECT") => INBOX_OPEN,
+        "UID COPY 5 \"Deleted Messages\"" => "TAG OK [COPYUID 1 5 50] done\r\n",
+        c if c.starts_with("UID COPY 50") => "TAG OK [COPYUID 1 50 8] done\r\n",
+        _ => "TAG OK done\r\n",
+    });
+    let mut store = Store::open(&d.path().join("m.db")).unwrap();
+    locate(&store.db, "icloud", "five", folder, 1, 5).unwrap();
+    let w = std::sync::Arc::new(w);
+    struct Shared(std::sync::Arc<Writer>);
+    impl GmailWrite for Shared {
+        fn modify(&self, i: &[String], a: &[&str], r: &[&str]) -> Result<Vec<String>> {
+            self.0.modify(i, a, r)
+        }
+        fn trash(&self, id: &str) -> Result<bool> {
+            self.0.trash(id)
+        }
+        fn untrash(&self, id: &str, to: Option<&str>) -> Result<Option<String>> {
+            self.0.untrash(id, to)
+        }
+        fn headers(&self, id: &str, n: &[&str]) -> Result<Vec<(String, String)>> {
+            self.0.headers(id, n)
+        }
+    }
+    let api = |_: &str| -> Result<Box<dyn GmailWrite>> { Ok(Box::new(Shared(w.clone()))) };
+    let log = Journal::at(d.path().join("actions.jsonl"));
+    let pick = Pick::from_hit(&serde_json::json!({"account": "icloud", "id": "five"}));
+    let done = apply(&log, &mut store, &[pick], Action::Trash, &api);
+    assert_eq!(done.whole().unwrap(), 1);
+    let run = log.last_run().unwrap();
+    let undone = undo(&log, &mut store, &run, &api).remove(0);
+    let at = location(&store.db, "icloud", "five").unwrap().unwrap().0;
+    (undone, at)
+}
+
+#[test]
+fn undo_takes_a_letter_back_to_the_folder_it_was_in() {
+    let (undone, at) = trash_and_undo("Clients");
+    assert_eq!((undone.back, at.as_str()), (vec!["five".into()], "Clients"));
+    assert!(undone.elsewhere.is_empty());
+    // The folder was deleted since: the inbox, and the owner is told.
+    let (undone, at) = trash_and_undo("Projects");
+    assert_eq!(at, "INBOX");
+    assert_eq!(undone.elsewhere, [("five".into(), "Projects".into())]);
 }
 
 #[test]

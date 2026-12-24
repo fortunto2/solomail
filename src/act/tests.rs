@@ -57,8 +57,9 @@ impl GmailWrite for Boxes {
     fn trash(&self, id: &str) -> Result<bool> {
         self.put(id, "Trash")
     }
-    fn untrash(&self, id: &str) -> Result<bool> {
-        self.put(id, "INBOX")
+    fn untrash(&self, id: &str, to: Option<&str>) -> Result<Option<String>> {
+        let to = to.unwrap_or("INBOX");
+        Ok(self.put(id, to)?.then(|| to.to_string()))
     }
     fn headers(&self, _: &str, _: &[&str]) -> Result<Vec<(String, String)>> {
         Ok(vec![])
@@ -195,6 +196,29 @@ fn an_archive_counts_logs_and_undoes_only_what_moved() {
     let u = d.undo().remove(0);
     assert_eq!(u.back, ["c"]);
     assert!(u.change.unrecorded.contains("d") && u.change.unrecorded.len() == 1);
+}
+
+#[test]
+fn undo_puts_only_what_was_in_the_inbox_into_it() {
+    let mut d = Desk::new(&["rs/inbox", "rs/archived"]);
+    let put_away = |d: &mut Desk| {
+        relabel_local(&d.store.db, "rs", "archived", &[], &["INBOX"]).unwrap();
+        d.mail.put("archived", "").unwrap();
+    };
+    put_away(&mut d);
+    assert_eq!(d.run(Action::Archive, 0..2).whole().unwrap(), 1);
+    assert_eq!(d.undo()[0].back, ["inbox"]);
+    assert_eq!(
+        (d.mail.at("inbox"), d.mail.at("archived")),
+        ("INBOX".into(), "".into())
+    );
+
+    assert_eq!(d.run(Action::Trash, 0..2).whole().unwrap(), 2);
+    assert_eq!(d.undo()[0].back, ["inbox", "archived"]);
+    assert_eq!(
+        (d.mail.at("inbox"), d.mail.at("archived")),
+        ("INBOX".into(), "".into())
+    );
 }
 
 #[test]

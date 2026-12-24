@@ -25,8 +25,9 @@ pub trait GmailWrite: Sync {
     fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<Vec<String>>;
     /// `messages.trash`; false on 404.
     fn trash(&self, id: &str) -> Result<bool>;
-    /// `messages.untrash`; false on 404.
-    fn untrash(&self, id: &str) -> Result<bool>;
+    /// Out of the trash, to where the letter was: a folder, INBOX, or "" for no inbox (None:
+    /// not known). Returns where it is now, None when it is gone.
+    fn untrash(&self, id: &str, to: Option<&str>) -> Result<Option<String>>;
     /// `messages.get` format=metadata with only these headers.
     fn headers(&self, id: &str, names: &[&str]) -> Result<Vec<(String, String)>>;
 }
@@ -116,7 +117,7 @@ pub fn log_path() -> PathBuf {
 ///
 /// A run writes what it is about to change (`intended`) before the first call, then the `ids`
 /// that did change as they do, so a run that was cut off is still undone. `missing` are the
-/// letters the mailbox no longer has. An `undo` line names what it `undoes` and the ids it
+/// letters the mailbox no longer has, `from` is where a trashed one was. An `undo` line names what it `undoes` and the ids it
 /// brought back. Entries from before run ids stand alone, one an account.
 pub struct Journal {
     path: PathBuf,
@@ -136,6 +137,8 @@ pub struct Change {
     pub ids: Vec<String>,
     /// Meant to change, and nothing says whether they did: the run was cut off.
     pub unrecorded: BTreeSet<String>,
+    /// Where the trashed ones were (`place`), when the entry says.
+    from: HashMap<String, String>,
     /// The run id, or the time of an entry without one.
     key: String,
     line: usize,
@@ -269,6 +272,7 @@ fn changes(entries: &[Entry]) -> Vec<Change> {
                 account,
                 ids: Vec::new(),
                 unrecorded: BTreeSet::new(),
+                from: HashMap::new(),
                 key,
                 line: *line,
                 settled: false,
@@ -281,6 +285,9 @@ fn changes(entries: &[Entry]) -> Vec<Change> {
         }
         for id in strings(&e["ids"]) {
             c.unrecorded.remove(&id);
+            if let Some(from) = e["from"].as_str() {
+                c.from.insert(id.clone(), from.to_string());
+            }
             c.ids.push(id);
             c.settled = true;
         }
@@ -297,6 +304,20 @@ fn raw_labels(db: &Connection, account: &str, id: &str) -> Result<Option<Vec<Str
         )
         .optional()?;
     Ok(l.map(|l| l.split_whitespace().map(String::from).collect()))
+}
+
+/// Where a letter is before it is trashed, as `untrash` takes it back: its IMAP folder, or
+/// whether Gmail has it in the inbox. None when the index does not know the letter.
+fn place(db: &Connection, account: &str, id: &str) -> Result<Option<String>> {
+    if let Some((folder, ..)) = crate::imap::location(db, account, id)? {
+        return Ok(Some(folder));
+    }
+    let labels = raw_labels(db, account, id)?;
+    Ok(labels.map(|l| String::from(if has_inbox(&l) { "INBOX" } else { "" })))
+}
+
+fn has_inbox(labels: &[String]) -> bool {
+    labels.iter().any(|l| l == "INBOX")
 }
 
 /// Add and remove labels on the local copy, as Gmail just did.
@@ -380,6 +401,20 @@ fn apply_to(
     api: &dyn Fn(&str) -> Result<Box<dyn GmailWrite>>,
     out: &mut Applied,
 ) -> Result<()> {
+    // Undo puts an archived letter into the inbox, so only what is there may be archived.
+    let mut there = Vec::new();
+    for id in ids {
+        let inbox = || -> Result<bool> {
+            Ok(raw_labels(&store.db, account, id)?.is_some_and(|l| has_inbox(&l)))
+        };
+        if action == Action::Trash || inbox()? {
+            there.push(id.clone());
+        }
+    }
+    if there.is_empty() {
+        return Ok(());
+    }
+    let ids = &there[..];
     let g = api(account)?;
     journal
         .change(action, account, json!({"intended": ids}))
@@ -402,10 +437,11 @@ fn apply_to(
         }
         Action::Trash => {
             for id in ids {
+                let from = place(&store.db, account, id)?;
                 if g.trash(id)? {
                     out.changed += 1;
                     journal
-                        .change(action, account, json!({"ids": [id]}))
+                        .change(action, account, json!({"ids": [id], "from": from}))
                         .with_context(|| format!("{id} is in the trash and not in the log"))?;
                     store::delete(&store.db, account, id)?;
                 } else {
@@ -425,12 +461,14 @@ pub struct Undone {
     pub back: Vec<String>,
     /// Letters the mailbox no longer has: they are not tried again.
     pub missing: Vec<String>,
+    /// Letters that did not go back to where they were, and that place: it is gone.
+    pub elsewhere: Vec<(String, String)>,
     /// Why the rest is still to be undone.
     pub failed: Option<anyhow::Error>,
 }
 
-/// Reverse a run in every account it changed: back into the inbox, or out of the trash (and
-/// queued, so the next sync puts it back in the index). An account that fails does not stop
+/// Reverse a run in every account it changed: back into the inbox, or out of the trash to where
+/// each letter was (and queued, so the next sync puts it back in the index). An account that fails does not stop
 /// the others, and what it did not restore stays to be undone. Letters nothing is recorded
 /// about are left alone.
 pub fn undo(
@@ -445,6 +483,7 @@ pub fn undo(
             change: change.clone(),
             back: Vec::new(),
             missing: Vec::new(),
+            elsewhere: Vec::new(),
             failed: None,
         };
         let restored = restore(store, api, &mut u);
@@ -498,12 +537,16 @@ fn restore(
         Action::Trash => {
             let mut in_a_row = 0;
             for id in ids {
-                match g.untrash(id) {
-                    Ok(true) => {
+                let from = u.change.from.get(id);
+                match g.untrash(id, from.map(String::as_str)) {
+                    Ok(Some(to)) => {
                         u.back.push(id.clone());
+                        if let Some(from) = from.filter(|from| **from != to) {
+                            u.elsewhere.push((id.clone(), from.clone()));
+                        }
                         store::queue(&store.db, account, id, false)?;
                     }
-                    Ok(false) => u.missing.push(id.clone()),
+                    Ok(None) => u.missing.push(id.clone()),
                     Err(e) => {
                         failed = Err(e.context(id.clone()));
                         in_a_row += 1;
