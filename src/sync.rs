@@ -319,6 +319,10 @@ type Fetched = (String, bool, Result<Option<Value>>);
 
 /// Fetch the queue `opt.workers` at a time, writing each batch in one transaction. Each id is
 /// tried once a run; one that fails stays queued for the next.
+///
+/// A run cut short by an outage leaves the names of the letters it failed on (`Stuck`). The
+/// next runs try those last, so that they cannot stand before the others for ever, and take
+/// their failing again for an outage only if Gmail does not answer the simplest request either.
 fn drain(
     store: &mut Store,
     account: &str,
@@ -330,6 +334,7 @@ fn drain(
     let mut done = 0usize;
     let mut failed_in_a_row = 0usize;
     let mut failed: HashSet<String> = HashSet::new();
+    let stuck = Stuck::load(store, account)?;
     loop {
         let room = opt
             .limit
@@ -337,9 +342,10 @@ fn drain(
         if room == 0 {
             return Ok(());
         }
-        // What failed earlier in this run is still queued: read past it.
-        let mut batch = store.pending_batch(account, room + failed.len())?;
+        // What failed earlier in this run is still queued: read past it, and past the stuck.
+        let mut batch = store.pending_batch(account, room + failed.len() + stuck.0.len())?;
         batch.retain(|(id, _)| !failed.contains(id));
+        batch.sort_by_key(|(id, _)| stuck.0.contains(id));
         batch.truncate(room);
         if batch.is_empty() {
             return Ok(());
@@ -387,7 +393,11 @@ fn drain(
         if ok < batch.len() {
             let e = first_err.unwrap_or_else(|| anyhow!("a fetch worker stopped"));
             if failed_in_a_row >= OUTAGE {
-                return Err(e.context(format!("{account}: every fetch in a batch failed")));
+                if !failed.is_subset(&stuck.0) || api.profile().is_err() {
+                    stuck.save(store, account, failed)?;
+                    return Err(e.context(format!("{account}: every fetch in a batch failed")));
+                }
+                failed_in_a_row = 0;
             }
             eprintln!(
                 "{account}: {} not fetched, still queued: {e:#}",
@@ -401,6 +411,38 @@ fn drain(
                 eprintln!();
             }
         }
+    }
+}
+
+/// The letters that failed in runs an outage ended, kept in `meta` for the next run.
+struct Stuck(HashSet<String>);
+
+impl Stuck {
+    fn key(account: &str) -> String {
+        format!("sync-stuck:{account}")
+    }
+
+    fn load(store: &Store, account: &str) -> Result<Self> {
+        let mut st = store.db.prepare("SELECT v FROM meta WHERE k = ?")?;
+        let mut rows = st.query_map([Self::key(account)], |r| r.get::<_, String>(0))?;
+        let ids = rows.next().transpose()?.unwrap_or_default();
+        Ok(Self(ids.split_whitespace().map(str::to_string).collect()))
+    }
+
+    /// Add `failed`, and drop what is no longer queued.
+    fn save(mut self, store: &Store, account: &str, failed: HashSet<String>) -> Result<()> {
+        self.0.extend(failed);
+        let queued = store.pending_batch(account, i64::MAX as usize)?;
+        let ids: Vec<&str> = queued
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .filter(|id| self.0.contains(*id))
+            .collect();
+        store.db.execute(
+            "INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)",
+            [Self::key(account), ids.join(" ")],
+        )?;
+        Ok(())
     }
 }
 
@@ -464,6 +506,8 @@ mod tests {
     struct Fake {
         ids: Mutex<Vec<String>>,
         bad: Vec<String>,
+        /// Gmail answers nothing but listings.
+        down: Mutex<bool>,
         names: Mutex<Vec<(String, String)>>,
         gets: Mutex<usize>,
         /// Pages to answer a listing with, messages or history, before the true ones.
@@ -489,6 +533,9 @@ mod tests {
 
     impl Gmail for Fake {
         fn profile(&self) -> Result<Value> {
+            if *self.down.lock().unwrap() {
+                return Err(anyhow!("HTTP 503"));
+            }
             Ok(json!({"emailAddress": "me@example.com", "historyId": self.at()}))
         }
         fn labels(&self) -> Result<Value> {
@@ -642,6 +689,34 @@ mod tests {
         };
         assert!(sync(&mut s, "rs", &api, &opt).is_err());
         assert_eq!(*api.gets.lock().unwrap(), OUTAGE);
+    }
+
+    #[test]
+    fn letters_that_always_fail_do_not_stand_before_the_others_for_ever() {
+        let (_d, mut s) = store();
+        // More than one outage's worth of them, and they sort first.
+        let bad: Vec<String> = (0..OUTAGE + 5).map(|i| format!("a{i:02}")).collect();
+        let bad: Vec<&str> = bad.iter().map(String::as_str).collect();
+        let api = Fake::new(&[&bad[..], &["good"]].concat(), &bad);
+        let opt = Options {
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert!(sync(&mut s, "rs", &api, &opt).is_err(), "said once");
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.fetched, r.failed), (1, 5), "the good one was reached");
+        // Five are new to the list of the stuck: said once more, and then known.
+        assert!(sync(&mut s, "rs", &api, &opt).is_err());
+        *api.down.lock().unwrap() = true;
+        assert!(sync(&mut s, "rs", &api, &opt).is_err(), "a real outage");
+        *api.down.lock().unwrap() = false;
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.failed, r.pending), (bad.len(), bad.len() as i64));
+        assert!(s.state("rs").unwrap().full_done, "the import is over");
+        // New mail is seen again, and comes before them.
+        api.ids.lock().unwrap().push("new".into());
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.mode, r.fetched, r.failed), ("incremental", 1, 0));
     }
 
     #[test]
