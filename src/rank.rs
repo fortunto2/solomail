@@ -48,7 +48,8 @@ pub struct Who {
     pub own: HashSet<String>,
     /// account -> its own domain, when that is not free mail
     domains: HashMap<String, String>,
-    contacts: HashSet<String>,
+    /// those the owner has written to
+    pub contacts: HashSet<String>,
     robots: HashSet<String>,
     pub bulk: HashSet<String>,
     /// the part of `bulk` counted by volume alone, their headers not read yet

@@ -74,6 +74,23 @@ impl Box_ {
         solomail::graph::refresh(&mut self.s).unwrap();
     }
 
+    /// The owner writes to them, which makes them a contact.
+    fn wrote_to(&mut self, email: &str) {
+        let m = Message {
+            id: format!("to-{email}"),
+            thread_id: format!("t-to-{email}"),
+            date_ms: self.now - 9 * DAY,
+            labels: vec!["SENT".into()],
+            from: addresses("me@corp.example"),
+            to: addresses(email),
+            subject: "Hi".into(),
+            body: "Text.".into(),
+            ..Default::default()
+        };
+        upsert(&self.s.db, "rs", &m).unwrap();
+        solomail::graph::refresh(&mut self.s).unwrap();
+    }
+
     fn view(&self, days: i64) -> serde_json::Value {
         inbox::view(&self.s.db, days, self.now).unwrap()
     }
@@ -81,6 +98,27 @@ impl Box_ {
 
 fn ids(items: &[Item]) -> Vec<&str> {
     let mut v: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
+    v.sort();
+    v
+}
+
+/// The ids of a list of the view, sorted.
+fn listed(list: &serde_json::Value) -> Vec<&str> {
+    let list = list.as_array().unwrap().iter();
+    let mut v: Vec<&str> = list.map(|i| i["id"].as_str().unwrap()).collect();
+    v.sort();
+    v
+}
+
+/// The ids the saved plan would archive, sorted.
+fn picks() -> Vec<String> {
+    let plan = std::fs::read_to_string(inbox::plan_path()).unwrap();
+    let plan: serde_json::Value = serde_json::from_str(&plan).unwrap();
+    let groups = plan["groups"].as_object().unwrap().values();
+    let mut v: Vec<String> = groups
+        .flat_map(|g| g["picks"].as_array().unwrap())
+        .map(|p| p["id"].as_str().unwrap().to_string())
+        .collect();
     v.sort();
     v
 }
@@ -215,30 +253,197 @@ fn an_alert_leaves_the_inbox_only_when_its_own_recovery_came() {
     assert!(gone.iter().all(|(_, g)| *g == "alerts"));
 
     let v = b.view(5);
-    let mut listed: Vec<&str> = v["open_alerts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["id"].as_str().unwrap())
-        .collect();
-    listed.sort();
-    assert_eq!(listed, open);
-    let plan: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(inbox::plan_path()).unwrap()).unwrap();
-    let mut picks: Vec<&str> = plan["groups"]
-        .as_object()
-        .unwrap()
-        .values()
-        .flat_map(|g| g["picks"].as_array().unwrap())
-        .map(|p| p["id"].as_str().unwrap())
-        .collect();
-    picks.sort();
+    assert_eq!(listed(&v["open_alerts"]), open);
+    let picks = picks();
     let mut resolved: Vec<&str> = gone.iter().map(|(i, _)| i.id.as_str()).collect();
     resolved.sort();
     assert_eq!(
         picks, resolved,
         "the plan archives what is resolved, no more"
     );
+}
+
+#[test]
+fn a_state_word_in_a_monitors_own_name_is_not_its_state() {
+    let mon = "Monitor <alert@uptimerobot.com>";
+    let app = "App <noreply@service.example>";
+    for (from, alarm, recovery) in [
+        (mon, "Monitor is DOWN: shop", "Monitor is UP: shop"),
+        (
+            mon,
+            "Monitor is DOWN: online-shop",
+            "Monitor is UP: online-shop",
+        ),
+        (
+            mon,
+            "Monitor is DOWN: sign-up page",
+            "Monitor is UP: sign-up page",
+        ),
+        (
+            mon,
+            "Monitor is DOWN: offline-worker",
+            "Monitor is UP: offline-worker",
+        ),
+        (
+            mon,
+            "Monitor is DOWN: Offline Shop",
+            "Monitor is UP: Offline Shop",
+        ),
+        (
+            mon,
+            "Monitor is DOWN: up.shop.example",
+            "Monitor is UP: up.shop.example",
+        ),
+        (mon, "DOWN | Online Shop", "UP | Online Shop"),
+        (mon, "Online Shop: Offline", "Online Shop: Online"),
+        (
+            mon,
+            "Rate limiter is DOWN (load balancer)",
+            "Rate limiter is UP (load balancer)",
+        ),
+        (
+            app,
+            "Your camera went offline",
+            "Your camera is back online",
+        ),
+        (
+            app,
+            "Webhook failing: https://api.example.com/errors",
+            "Webhook recovered: https://api.example.com/errors",
+        ),
+        (
+            app,
+            "Your webhook endpoint is failing",
+            "Your webhook endpoint has recovered",
+        ),
+    ] {
+        let mut b = Box_::new();
+        b.add(Letter("alarm", from, alarm, &["INBOX"], 2, PLAIN));
+        assert_eq!(listed(&b.view(5)["open_alerts"]), ["alarm"], "{alarm}");
+        assert!(picks().is_empty(), "{alarm}");
+        b.add(Letter("recovery", from, recovery, &["INBOX"], 1, PLAIN));
+        let open = b.view(5)["open_alerts"].clone();
+        assert!(listed(&open).is_empty(), "{recovery}: {open}");
+        assert_eq!(picks(), ["alarm", "recovery"], "{recovery}");
+    }
+}
+
+#[test]
+fn an_alarm_that_only_looks_resolved_stays() {
+    let mon = "Monitor <alert@uptimerobot.com>";
+    let app = "App <noreply@service.example>";
+    // oldest first, all of them still open
+    for (from, subjects) in [
+        // two monitors whose names differ by a state word
+        (
+            mon,
+            &[
+                "Monitor is DOWN: offline-shop",
+                "Monitor is DOWN: online-shop",
+            ][..],
+        ),
+        (mon, &["DOWN | Offline Shop", "DOWN | Online Shop"]),
+        // here "up" is the bad state, and the last letter is the alarm that fires now
+        (
+            app,
+            &[
+                "Health alert: error rate is up",
+                "Health alert: error rate is down",
+                "Health alert: error rate is up",
+            ],
+        ),
+        (
+            app,
+            &[
+                "Health alert: latency of the api is down",
+                "Health alert: latency of the api is up",
+            ],
+        ),
+        // the recovery of another endpoint; its own says so by itself and is not listed
+        (app, &["Webhook failing: https://a.example"]),
+    ] {
+        let mut b = Box_::new();
+        let ids = ["0", "1", "2"];
+        for (i, subject) in subjects.iter().enumerate() {
+            let age = 5 - i as i64;
+            b.add(Letter(ids[i], from, subject, &["INBOX"], age, PLAIN));
+        }
+        b.add(Letter(
+            "other",
+            app,
+            "Webhook recovered: https://b.example",
+            &["INBOX"],
+            1,
+            PLAIN,
+        ));
+        let v = b.view(9);
+        assert_eq!(
+            listed(&v["open_alerts"]),
+            ids[..subjects.len()],
+            "{subjects:?}"
+        );
+        assert_eq!(picks(), ["other"], "{subjects:?}");
+    }
+}
+
+#[test]
+fn a_person_at_a_monitoring_vendor_waits_for_a_reply_and_is_no_alarm() {
+    let mut b = Box_::new();
+    b.wrote_to("ann@datadoghq.com");
+    b.wrote_to("incidents@pagerduty.com");
+    for (id, from, subject) in [
+        (
+            "contact",
+            "Ann Lee <ann@datadoghq.com>",
+            "Contract renewal, please answer",
+        ),
+        ("stranger", "Bo <bo@sentry.io>", "Can we talk on Monday?"),
+        // the vendor's machines, whatever the subject and whoever wrote to them
+        ("box", "PagerDuty <incidents@pagerduty.com>", "Checkout"),
+        ("own-name", "Datadog <datadog@datadoghq.com>", "Checkout"),
+        ("host", "AM <am@alertmanager.ops.example>", "Checkout"),
+    ] {
+        b.add(Letter(id, from, subject, &["INBOX"], 1, PLAIN));
+    }
+    let v = b.view(5);
+    assert_eq!(listed(&v["awaiting_reply"]), ["contact", "stranger"]);
+    assert_eq!(listed(&v["open_alerts"]), ["box", "host", "own-name"]);
+    assert_eq!(listed(&v["important"]), ["contact"]);
+    assert_eq!(v["important"][0]["alert"], false);
+    assert!(picks().is_empty(), "nothing of it is archived");
+}
+
+#[test]
+fn a_bill_under_updates_does_not_make_its_sender_a_newsletter() {
+    let mut b = Box_::new();
+    let ids = ["0", "1", "2", "3", "4", "bill"];
+    for (i, id) in ids.iter().enumerate() {
+        let labels: &[&str] = if *id == "bill" {
+            &["INBOX", "CATEGORY_UPDATES"]
+        } else {
+            &["INBOX"]
+        };
+        let from = "Accountant <acc@books.example>";
+        b.add(Letter(id, from, "March", labels, i as i64, PLAIN));
+        // the shop tab still says what its sender is
+        let shop = ["s0", "s1", "s2", "s3", "s4", "s5"][i];
+        let labels = &["INBOX", "CATEGORY_PROMOTIONS"];
+        let from = "Shop <deals@shop.example>";
+        b.add(Letter(shop, from, "Deals", labels, i as i64, PLAIN));
+    }
+    let v = b.view(9);
+    assert_eq!(listed(&v["awaiting_reply"]), ids[..5]);
+    let (kept, gone) = inbox::keep_plan(&b.s.db, 10).unwrap();
+    assert_eq!(crate::ids(&kept), ids[..5]);
+    for (it, group) in &gone {
+        let expected = if it.id == "bill" {
+            "notifications"
+        } else {
+            "unsubscribe"
+        };
+        assert_eq!(*group, expected, "{}", it.id);
+    }
+    assert_eq!(gone.len(), 7);
 }
 
 #[test]

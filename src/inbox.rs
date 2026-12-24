@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 
 use crate::store::iso;
 
+mod alerts;
+pub use alerts::{ALERTS, is_alert};
+
 const ROBOT: &[&str] = &[
     "noreply",
     "no-reply",
@@ -34,143 +37,6 @@ const ROBOT: &[&str] = &[
     "marketing",
     "updates@",
 ];
-
-/// Hosts that send only monitoring mail: every message from them is a production alert.
-const ALERT_HOSTS: &[&str] = &[
-    "sns.amazonaws.com",
-    "cloudwatch",
-    "pagerduty.com",
-    "opsgenie",
-    "sentry.io",
-    "uptimerobot.com",
-    "betteruptime.com",
-    "betterstack.com",
-    "healthchecks.io",
-    "cronitor.io",
-    "datadoghq.com",
-    "grafana.net",
-    "honeybadger.io",
-    "rollbar.com",
-    "bugsnag.com",
-    "alertmanager",
-];
-
-/// Subjects of production alerts from any sender: CloudWatch's ALARM:/OK:/INSUFFICIENT_DATA:,
-/// Alertmanager's [FIRING]/[RESOLVED], a failing webhook (Stripe), a monitor that went down,
-/// an integration, sync or backup that warns or fails, a certificate about to expire, a site
-/// unavailable (5xx), a device or service gone offline, a [ALERT]/[WARNING] tag, a security
-/// alert, new sign-in or unrecognised device, a spend or usage threshold, an 'Error on <site>
-/// (Live)' notice, a health alert or a rise in failed requests.
-static ALERT_SUBJECT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(
-        r#"(?i)^\s*(\[[^\]]*\]\s*)?(alarm|ok|insufficient_data)\s*:\s*"|\[(firing|resolved)\b|\bwebhooks?\b.{0,60}\b(fail|failing|failed|failures?|errors?|disabled)\b|\b(fail|failing|failed|failures?|errors?)\b.{0,60}\bwebhooks?\b|\b(monitor|site|service|endpoint|server|website)\b.{0,40}\b(is|went|are)\s+(down|up|back up)\b|\b(integration|connector|sync|pipeline|backup|certificate|ssl)\b.{0,40}\b(warning|failed|failing|failure|error|disconnected|expired|expiring|expires)\b|\bwebhooks?\b.{0,60}\b(issues?|problems?|recovered|restored|resumed)\b|\b(unavailable|unreachable|offline|is down)\b.{0,30}\b5\d\d\b|\b(site|website|service|server|app|api)\b.{0,30}\b(is |was |became )?(unavailable|unreachable)\b|^\s*\[(alert|warning|critical|error|incident)\]|\b(went|is|are|gone|now) offline\b|:\s*offline\s*$|\bsecurity alert\b|\bnew sign-?in\b|\bsign-?in attempt\b|\bnew login\b|\b(spend|spending|usage|billing|budget|cost)\s+(alert|limit|threshold)\b|\bnotification threshold\b|\bthreshold (reached|exceeded|crossed)\b|^\s*error on\b|\berror on\b.{1,80}\((live|production|prod|staging)\)|\bunrecogni[sz]ed (device|login|sign-?in|access)\b|\bhealth (alert|check failed)\b|\bincrease in (failed|errors?|error rate)\b"#,
-    )
-    .expect("static regex")
-});
-
-/// Mail from production monitoring: never a candidate for unsubscribing, whatever its volume
-/// or how much of it stays unread (silencing it silences the alarm). Archived once resolved
-/// (`Item::open_alert`).
-pub fn is_alert(email: &str, subject: &str) -> bool {
-    let email = email.to_ascii_lowercase();
-    let host = email.rsplit('@').next().unwrap_or("");
-    ALERT_HOSTS.iter().any(|h| host.contains(h)) || ALERT_SUBJECT.is_match(subject)
-}
-
-pub const ALERTS: (&str, &str) = (
-    "alerts",
-    "production alerts that are resolved: archive; never unsubscribe",
-);
-
-/// How the families of alerts that send a recovery say so: the alarm's words, the recovery's,
-/// and whether the recovery's words are a state nobody writes by chance. CloudWatch and the
-/// bracketed tags are; "is up" is not ("error rate is up"), so it needs its alarm to count.
-static RECOVERIES: std::sync::LazyLock<[(regex::Regex, regex::Regex, bool); 2]> =
-    std::sync::LazyLock::new(|| {
-        let re = |r: &str| regex::Regex::new(&format!("(?i){r}")).expect("static regex");
-        [
-            (
-                re(
-                    r#"\b(alarm|insufficient_data)\s*:\s*"|\[(firing|alerting|triggered)\b[^\]]*\]"#,
-                ),
-                re(r#"\bok\s*:\s*"|\[(resolved|ok|recovered)\b[^\]]*\]"#),
-                true,
-            ),
-            (
-                re(r"\b((is|are|went|gone)\s+)?(now\s+)?(down|offline)\b"),
-                re(r"\b((is|are|went|came)\s+)?(now\s+)?(back\s+)?(up|online)\b"),
-                false,
-            ),
-        ]
-    });
-
-/// An alert's state and its own name: the subject without the words of the state, so an alarm
-/// and its recovery share a name and two alarms of one sender do not.
-#[derive(PartialEq, Eq)]
-struct Alarm {
-    family: usize,
-    recovered: bool,
-    name: String,
-}
-
-/// None for an alert of a family that sends no recovery (a new sign-in, a failed backup).
-fn alarm(subject: &str) -> Option<Alarm> {
-    RECOVERIES
-        .iter()
-        .enumerate()
-        .find_map(|(family, (firing, back, _))| {
-            let (recovered, m) = match firing.find_iter(subject).last() {
-                Some(m) => (false, m),
-                None => (true, back.find_iter(subject).last()?),
-            };
-            let name = format!("{} {}", &subject[..m.start()], &subject[m.end()..]).to_lowercase();
-            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-            Some(Alarm {
-                family,
-                recovered,
-                name,
-            })
-        })
-}
-
-/// Mark the alerts nothing has resolved yet: an alarm with no later recovery of the same name
-/// from the same sender, anywhere in the index (the recovery may be archived already), and
-/// every alert of a family that sends none. The latter wait for the owner's hand (decided
-/// 2026-12-24).
-fn mark_open(db: &Connection, items: &mut [Item]) -> Result<()> {
-    let mut st = db.prepare(
-        "SELECT m.subject, m.date_ms FROM addrs a JOIN messages m ON m.rowid = a.msg \
-         WHERE a.email = ?1 AND a.role = 'from' AND m.account = ?2",
-    )?;
-    let mut mail: HashMap<(String, String), Vec<(Alarm, i64)>> = HashMap::new();
-    for it in items.iter_mut().filter(|i| is_alert(&i.email, &i.subject)) {
-        let Some(own) = alarm(&it.subject) else {
-            it.open_alert = true;
-            continue;
-        };
-        if own.recovered && RECOVERIES[own.family].2 {
-            continue;
-        }
-        let key = (it.email.clone(), it.account.clone());
-        if !mail.contains_key(&key) {
-            let theirs = st
-                .query_map([&key.0, &key.1], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let theirs = theirs.iter().filter_map(|(s, t)| Some((alarm(s)?, *t)));
-            mail.insert(key.clone(), theirs.collect());
-        }
-        // the other half: a recovery after its alarm, or the alarm before its recovery
-        it.open_alert = !mail[&key].iter().any(|(a, t)| {
-            a.family == own.family
-                && a.name == own.name
-                && a.recovered != own.recovered
-                && (*t >= it.date_ms) == a.recovered
-        });
-    }
-    Ok(())
-}
 
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -201,7 +67,10 @@ pub struct Item {
     /// Counted as bulk by volume alone: no letter of this sender had its headers read yet, so it
     /// may be a person. `keep` names these senders.
     pub headers_unread: bool,
-    /// A production alert that is still firing, as far as the mail says (`mark_open`): it stays
+    /// A production alert, by its subject or its sender (`is_alert`), a person at a monitoring
+    /// vendor left out.
+    pub alert: bool,
+    /// A production alert that is still firing, as far as the mail says (`alerts::mark`): it stays
     /// in the inbox, in no group of the plan, and outside `keep`'s cap.
     pub open_alert: bool,
     /// When the owner last wrote in its thread.
@@ -214,7 +83,7 @@ impl Item {
                "date_iso": crate::store::rfc3339(self.date_ms), "date_ms": self.date_ms, "from": self.from,
                "subject": self.subject, "score": self.score, "why": self.why,
                "kind": self.kind, "addressed": self.addressed, "tier": self.tier, "via": self.via,
-               "alert": is_alert(&self.email, &self.subject),
+               "alert": self.alert,
                "verdict": self.verdict.as_ref().map(|(a, p)| json!({"action": a, "p": p}))})
     }
 }
@@ -248,10 +117,6 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
     let rules = crate::rules::load()?;
     let w = &rules.weights;
     let names = label_names(db)?;
-    let contacts = set(
-        db,
-        "SELECT e.dst FROM edges e JOIN own o ON o.email = e.src",
-    )?;
     let sent = last_sent(db)?;
     let who = crate::rank::Who::load(db)?;
     let mut st = db.prepare(
@@ -290,7 +155,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
         let has = |l: &str| labels.iter().any(|x| x == l);
         let mut score = 0;
         let mut why = Vec::new();
-        if contacts.contains(&email) {
+        if who.contacts.contains(&email) {
             score += w.contact;
             why.push("you write to them".into());
         }
@@ -388,7 +253,8 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
         });
         out.push(Item {
             headers_unread: who.unread.contains(&email),
-            open_alert: false, // mark_open below, which sees them all
+            alert: false, // both by alerts::mark below, which sees them all
+            open_alert: false,
             via: rank.via.map(|(s, p)| format!("{p} via {s}")),
             kind: rank.kind,
             addressed: rank.addressed,
@@ -410,7 +276,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             replied,
         });
     }
-    mark_open(db, &mut out)?;
+    alerts::mark(db, &mut out, &who)?;
     mask_subjects(&mut out);
     Ok(out)
 }
@@ -432,15 +298,17 @@ fn mask_subjects(items: &mut [Item]) {
 pub enum Sender {
     /// A colleague, or every letter whose headers were read is plain mail.
     Person,
-    /// A robot address, list headers, or a Gmail category of machine mail.
+    /// A robot address, list headers, or Gmail's promotions, social or forums. Not its updates:
+    /// a bill or a statement a person sends lands there too, and only that letter is machine mail.
     Machine,
     /// No sign either way: no letter of theirs had its headers read yet.
     Unread,
 }
 
 /// The one test of whether a frequent sender is a person: writing often and never being
-/// answered by mail does not make a landlord a newsletter. Anything that treats senders as
-/// bulk or offers to unsubscribe from them asks here.
+/// answered by mail does not make a landlord a newsletter. The inbox view, `keep` and the rank
+/// of a hit ask here (`rank::Who::bulk`). AI-TODO: `store::decorate` still counts letters on its
+/// own for a hit's `awaiting_reply`; it should read `who.bulk`.
 pub struct Senders<'a> {
     db: &'a Connection,
     domains: HashSet<String>,
@@ -477,8 +345,7 @@ impl<'a> Senders<'a> {
                                   ON l.account = t.account AND l.id = t.id \
                                 WHERE l.is_list OR t.labels LIKE '% CATEGORY_PROMOTIONS %' \
                                   OR t.labels LIKE '% CATEGORY_SOCIAL %' \
-                                  OR t.labels LIKE '% CATEGORY_FORUMS %' \
-                                  OR t.labels LIKE '% CATEGORY_UPDATES %'), \
+                                  OR t.labels LIKE '% CATEGORY_FORUMS %'), \
                         EXISTS (SELECT 1 FROM theirs t JOIN lists l \
                                   ON l.account = t.account AND l.id = t.id)",
             )?
@@ -537,7 +404,7 @@ pub fn robot_address(email: &str) -> bool {
 pub fn machine(email: &str, labels: &[String], bulk: bool) -> bool {
     bulk || robot_address(email)
         || crate::rank::notifier(email).is_some()
-        || is_alert(email, "")
+        || alerts::monitor(email)
         || labels.iter().any(|l| {
             matches!(
                 l.as_str(),
@@ -577,7 +444,7 @@ pub fn last_sent(db: &Connection) -> Result<HashMap<String, i64>> {
 /// Where a message that does not matter goes, and what to do with it.
 fn group_of(it: &Item, unsub: &HashSet<String>) -> (&'static str, &'static str) {
     let has = |l: &str| it.labels.iter().any(|x| x == l);
-    if is_alert(&it.email, &it.subject) {
+    if it.alert {
         return ALERTS;
     }
     if let Some((a, p)) = &it.verdict {

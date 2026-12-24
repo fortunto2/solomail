@@ -11,6 +11,7 @@ place = [
   { glob = "skills/solomail/SKILL.md", who = "Claude Code through the plugin", whose = "docs" },
   { glob = "src/tests.rs", who = "cargo test: sync against a fake Gmail API, the write actions, search, parsing", whose = "engine" },
   { glob = "src/*.rs", who = "the binary: sync, store, search, inbox, people, auth, send, MCP (README How it works)", whose = "engine" },
+  { glob = "src/inbox/*.rs", who = "the binary: src/inbox.rs, its parts (which production alerts are still open)", whose = "engine" },
   { glob = "tests/*.rs", who = "cargo test: the CLI and the MCP server end to end", whose = "engine" },
   { glob = "examples/*.rs", who = "cargo run --example: body cleaning measured on real mail, locally", whose = "tool" },
 ]
@@ -26,4 +27,4 @@ maps = ["CLAUDE.md"]   # a path the map names has to be there
 "src/tests.rs" = 1837
 "src/store.rs" = 1068
 "src/cli.rs::sync_cmd" = 162
-"src/inbox.rs::items" = 170
+"src/inbox.rs::items" = 167
