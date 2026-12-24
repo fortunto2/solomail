@@ -228,15 +228,19 @@ pub fn prune(root: &Path, cutoff: std::time::SystemTime) -> usize {
     gone
 }
 
-fn sibling(orig: &Path, suffix: &str) -> PathBuf {
+/// Save what was made from `orig` next to it, as its stem and `suffix`: never over a file that
+/// was there before (`save_original`).
+fn save_sibling(orig: &Path, suffix: &str, bytes: &[u8]) -> Result<PathBuf> {
     let stem = orig.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-    orig.with_file_name(format!("{stem}{suffix}"))
+    let dir = orig.parent().unwrap_or(Path::new("."));
+    save_original(dir, &format!("{stem}{suffix}"), bytes)
 }
 
 /// A preview of an image: aspect kept, never upscaled, long side at most PREVIEW_PX. JPEG
 /// stays JPEG (q80); anything else, screenshots above all, becomes PNG so text stays sharp.
-/// Returns the file and its size in pixels, or None when the format cannot be decoded.
-fn preview_image(bytes: &[u8], jpeg: bool, out_base: &Path) -> Option<(PathBuf, u32, u32)> {
+/// Returns the bytes, their extension and the size in pixels, or None when the format cannot
+/// be decoded.
+fn preview_image(bytes: &[u8], jpeg: bool) -> Option<(Vec<u8>, &'static str, u32, u32)> {
     // a small file can declare a huge canvas (a decompression bomb): cap what decoding allocates
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -265,9 +269,7 @@ fn preview_image(bytes: &[u8], jpeg: bool, out_base: &Path) -> Option<(PathBuf, 
         img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
         "png"
     };
-    let path = sibling(out_base, &format!(".preview.{ext}"));
-    std::fs::write(&path, buf.into_inner()).ok()?;
-    Some((path, img.width(), img.height()))
+    Some((buf.into_inner(), ext, img.width(), img.height()))
 }
 
 /// Decoding caps for an attachment image: 16k pixels a side, 512 MB of pixels.
@@ -352,13 +354,28 @@ fn pdf_pages(pdf: &Path) -> Option<Vec<String>> {
     Some(pages)
 }
 
-/// Render one page (from 1) to a PNG whose long side is at most PREVIEW_PX.
+/// Render one page (from 1) to a PNG whose long side is at most PREVIEW_PX. The tool writes
+/// into a folder of its own, so it cannot replace a file beside the PDF.
 fn render_page(pdf: &Path, page: usize) -> Option<PathBuf> {
-    let target = sibling(pdf, &format!(".page{page}.preview.png"));
-    let dir = pdf.parent().unwrap_or(Path::new("."));
+    let work = pdf.parent().unwrap_or(Path::new(".")).join(format!(
+        ".solomail-render-{}-{page}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt()?
+    ));
+    std::fs::create_dir(&work).ok()?;
+    let bytes = render_in(&work, pdf, page);
+    let _ = std::fs::remove_dir_all(&work);
+    // mutool sizes by width only; make the cap hold for tall pages too.
+    let bytes = bytes?;
+    let bytes = preview_image(&bytes, false).map_or(bytes, |(shrunk, ..)| shrunk);
+    save_sibling(pdf, &format!(".page{page}.preview.png"), &bytes).ok()
+}
+
+fn render_in(work: &Path, pdf: &Path, page: usize) -> Option<Vec<u8>> {
+    let target = work.join("page.png");
     let (px, pg) = (PREVIEW_PX.to_string(), page.to_string());
-    let done = if crate::paths::on_path("pdftoppm") {
-        let prefix = target.with_extension("");
+    if crate::paths::on_path("pdftoppm") {
+        let prefix = work.join("page");
         run_tool(
             "pdftoppm",
             &[
@@ -373,9 +390,8 @@ fn render_page(pdf: &Path, page: usize) -> Option<PathBuf> {
                 pdf.as_os_str(),
                 prefix.as_os_str(),
             ],
-            dir,
-        )
-        .is_some()
+            work,
+        )?;
     } else if crate::paths::on_path("mutool") {
         run_tool(
             "mutool",
@@ -388,24 +404,10 @@ fn render_page(pdf: &Path, page: usize) -> Option<PathBuf> {
                 pdf.as_os_str(),
                 pg.as_ref(),
             ],
-            dir,
-        )
-        .is_some()
-    } else {
-        false
-    };
-    if !done || !target.is_file() {
-        return None;
+            work,
+        )?;
     }
-    // mutool sizes by width only; make the cap hold for tall pages too.
-    let bytes = std::fs::read(&target).ok()?;
-    if let Some((shrunk, ..)) = preview_image(&bytes, false, &sibling(&target, ".tmp"))
-        && let Ok(b) = std::fs::read(&shrunk)
-    {
-        std::fs::write(&target, b).ok()?;
-        let _ = std::fs::remove_file(shrunk);
-    }
-    Some(target)
+    std::fs::read(&target).ok()
 }
 
 fn clip(s: &str, cap: usize) -> (String, bool) {
@@ -460,23 +462,24 @@ pub fn process(att: &Att, bytes: &[u8], dir: &Path, full: bool) -> Result<Outcom
         return Ok(Outcome { info, image });
     }
     if mime.starts_with("image/") {
-        let preview = preview_image(bytes, mime == "image/jpeg", &path);
+        let preview = preview_image(bytes, mime == "image/jpeg");
         match &preview {
-            Some((p, w, h)) => {
-                info["preview_path"] = json!(p);
+            Some((b, ext, w, h)) => {
+                info["preview_path"] =
+                    json!(save_sibling(&path, &format!(".preview.{ext}"), b)?);
                 info["preview_size"] = json!([w, h]);
             }
             None => info["note"] = json!("cannot decode this image format; no preview"),
         }
         if full {
             image = Some((bytes.to_vec(), mime.clone()));
-        } else if let Some((p, ..)) = preview {
-            let out_mime = if p.extension().is_some_and(|e| e == "jpg") {
+        } else if let Some((b, ext, ..)) = preview {
+            let out_mime = if ext == "jpg" {
                 "image/jpeg"
             } else {
                 "image/png"
             };
-            image = Some((std::fs::read(p)?, out_mime.into()));
+            image = Some((b, out_mime.into()));
         }
     } else if mime == "application/pdf" {
         match pdf_pages(&path) {
@@ -484,8 +487,8 @@ pub fn process(att: &Att, bytes: &[u8], dir: &Path, full: bool) -> Result<Outcom
             Some(pages) => {
                 // a statement or a contract carries card numbers and codes: masked like mail
                 let all = crate::secrets::redact(&pages.join("\n\n")).into_owned();
-                let txt = sibling(&path, ".txt");
-                std::fs::write(&txt, &all)?;
+                // `<file>.pdf.txt`: `<file>.txt` may be another attachment, or the owner's
+                let txt = save_sibling(&path, ".pdf.txt", all.as_bytes())?;
                 let (text, truncated) = if full {
                     (all.clone(), false)
                 } else {
@@ -791,6 +794,26 @@ mod tests {
         assert_eq!(evil.parent().unwrap(), dir.path());
     }
 
+    #[test]
+    fn previews_and_pdf_text_never_replace_a_file_that_was_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = ["shot.preview.png", "invoice.txt", "invoice.pdf.txt"].map(|n| dir.path().join(n));
+        for f in &mine {
+            std::fs::write(f, b"mine").unwrap();
+        }
+        let o = process(&att("shot.png", "image/png"), &png(30, 20), dir.path(), false).unwrap();
+        assert_eq!(size_of(&o.info["preview_path"]), (30, 20));
+        if crate::paths::on_path("pdftotext") {
+            let a = att("invoice.pdf", "application/pdf");
+            let o = process(&a, &pdf_with("Invoice number 4711"), dir.path(), false).unwrap();
+            let text = std::fs::read_to_string(o.info["text_path"].as_str().unwrap()).unwrap();
+            assert!(text.contains("4711"), "{text}");
+        }
+        for f in &mine {
+            assert_eq!(std::fs::read(f).unwrap(), b"mine", "{}", f.display());
+        }
+    }
+
     /// A one-page PDF with a text layer, hand-written; pdftotext rebuilds the xref itself.
     fn pdf_with(text: &str) -> Vec<u8> {
         // Lines of 40 characters, so that the text stays on the page.
@@ -861,5 +884,8 @@ mod tests {
         assert_eq!(p["page"], 1);
         let (w, h) = size_of(&p["path"]);
         assert!(w.max(h) <= PREVIEW_PX && w.max(h) > 600, "{w}x{h}");
+        let left = std::fs::read_dir(dir.path()).unwrap().flatten();
+        let work = left.filter(|e| e.file_name().to_string_lossy().starts_with('.'));
+        assert_eq!(work.count(), 0, "the render folder is gone");
     }
 }
