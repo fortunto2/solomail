@@ -8,7 +8,7 @@
 //! Unsubscribing uses the RFC 8058 one-click POST only. A `mailto:` link is printed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
@@ -185,6 +185,17 @@ impl Change {
     }
 }
 
+/// Whether the last line of a file has no end.
+fn ends_torn(f: &mut std::fs::File) -> std::io::Result<bool> {
+    if f.seek(SeekFrom::End(0))? == 0 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::End(-1))?;
+    let mut last = [0];
+    f.read_exact(&mut last)?;
+    Ok(last != *b"\n")
+}
+
 fn strings(v: &Value) -> impl Iterator<Item = String> + '_ {
     v.as_array()
         .into_iter()
@@ -203,17 +214,21 @@ impl Journal {
     }
 
     /// Append one entry. The line goes out in one write, so that two processes never mix
-    /// theirs and a kill leaves a whole line or none.
+    /// theirs and a kill leaves a whole line or none. After a torn line (a full disk, an older
+    /// version) it starts on a line of its own.
     pub fn log(&self, entry: &Value) -> Result<()> {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         let mut f = std::fs::OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .open(&self.path)
             .with_context(|| format!("opening {}", self.path.display()))?;
-        f.write_all(format!("{entry}\n").as_bytes())
+        let torn = ends_torn(&mut f).with_context(|| format!("reading {}", self.path.display()))?;
+        let fresh = if torn { "\n" } else { "" };
+        f.write_all(format!("{fresh}{entry}\n").as_bytes())
             .with_context(|| format!("writing {}", self.path.display()))
     }
 

@@ -394,6 +394,24 @@ fn keep_reports_what_it_did_and_forgets_no_run() {
     d.mail.lock().unwrap().down.push("l2f".into());
     let e = d.run(&["-n", "1", "--yes"], tidy::keep_with).unwrap_err();
     assert!(e.to_string().contains("l2f"), "{e:#}");
+#[test]
+fn an_unsubscribe_logged_after_a_torn_line_is_not_asked_again() {
+    let d = Desk::new();
+    newsletters(&d);
+    let log = d.dir.path().join("actions.jsonl");
+    std::fs::write(&log, r#"{"at":"2026-01-01","act"#).unwrap();
+    d.run(&["noreply@a.example", "--yes"], tidy::unsubscribe_with)
+        .unwrap();
+    assert_eq!(d.calls(), ["post https://a.example/u"]);
+    d.run(&["unsubscribe", "--yes"], tidy::apply_with).unwrap();
+    let calls = d.calls();
+    assert!(calls.contains(&"post https://b.example/u".into()));
+    assert!(
+        !calls.contains(&"post https://a.example/u".into()),
+        "{calls:?}"
+    );
+}
+
     let last: Value = serde_json::from_str(&read("keep-last.json")).unwrap();
     let (l2f, rs) = (&last["accounts"][0], &last["accounts"][1]);
     assert_eq!(

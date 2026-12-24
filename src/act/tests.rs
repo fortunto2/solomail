@@ -295,6 +295,20 @@ fn a_damaged_line_stops_undo_only_when_it_is_the_newest() {
 }
 
 #[test]
+fn an_entry_after_a_torn_line_can_be_read() {
+    let mut d = Desk::new(&["rs/a"]);
+    std::fs::write(d.log(), r#"{"at":"1","act"#).unwrap();
+    d.run(Action::Archive, 0..1).whole().unwrap();
+    let journal = Journal::at(d.log());
+    let (entries, damaged) = journal.entries().unwrap();
+    assert_eq!((entries.len(), damaged), (2, vec![1]));
+    assert_eq!(entries[0].1["intended"], json!(["a"]));
+    assert_eq!(d.undo()[0].back, ["a"]);
+    let text = std::fs::read_to_string(d.log()).unwrap();
+    assert!(!text.contains("\n\n"), "a line of its own only when needed");
+}
+
+#[test]
 fn entries_of_many_writers_never_mix() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("actions.jsonl");
