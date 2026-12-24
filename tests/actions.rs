@@ -248,6 +248,37 @@ fn apply_does_the_plan_it_is_given_and_no_other_view() {
 }
 
 #[test]
+fn a_script_that_reads_the_view_leaves_no_plan_for_a_bare_apply() {
+    let d = Desk::new();
+    let promo = &["INBOX", "CATEGORY_PROMOTIONS"][..];
+    d.add("rs/new", "a@shop.example", "Sale", promo, 1);
+    d.add("rs/older", "b@shop.example", "Sale", promo, 10);
+    let shell = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_solomail"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out.stdout
+    };
+    shell(&["--days", "3"]);
+    let script: Value = serde_json::from_slice(&shell(&["--days", "30", "--json"])).unwrap();
+    let bare = ["promotions", "--yes"];
+    let e = d.run(&bare, tidy::apply_with).unwrap_err();
+    assert!(format!("{e:#}").contains("--plan"), "{e:#}");
+    assert!(d.calls().is_empty());
+
+    // The owner looks again and it is his; the script's own is still there under its id.
+    shell(&["--days", "3"]);
+    d.run(&bare, tidy::apply_with).unwrap();
+    assert_eq!(d.calls(), ["archive rs/new"]);
+    let plan = script["plan"].as_str().unwrap();
+    d.run(&[&bare[..], &["--plan", plan]].concat(), tidy::apply_with)
+        .unwrap();
+    assert_eq!(d.calls(), ["archive rs/older"]);
+}
+
+#[test]
 fn one_account_that_fails_does_not_stop_the_others_and_mailroom_is_left_out() {
     let d = Desk::new();
     let promo = &["INBOX", "CATEGORY_PROMOTIONS"][..];

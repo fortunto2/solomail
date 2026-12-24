@@ -567,7 +567,7 @@ fn plan_file(id: &str) -> PathBuf {
 pub enum Reader {
     /// `solomail` in a terminal.
     Owner,
-    /// `mail_inbox`, or a script.
+    /// `mail_inbox`, or a script (`--json`).
     Agent,
 }
 
@@ -730,8 +730,8 @@ pub fn plan(id: Option<&str>) -> Result<Value> {
         let plan: Value = serde_json::from_str(&text)?;
         if plan["owner"] == false {
             bail!(
-                "the newest plan ({}, last {} days) came from an agent's view, not yours: name it \
-                 with --plan, or run `solomail` again and read the new one",
+                "the newest plan ({}, last {} days) came from the view of an agent or a script (--json), \
+                 not yours: name it with --plan, or run `solomail` again and read the new one",
                 plan["id"].as_str().unwrap_or("?"),
                 plan["days"]
             );

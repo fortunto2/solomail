@@ -13,6 +13,7 @@ use crate::approve::{Answer, Reply, note};
 use crate::args::Args;
 use crate::cli::{graph_store, pretty, s, who};
 use crate::google::Google;
+use crate::inbox::Reader;
 use crate::store::Store;
 
 mod keep;
@@ -268,7 +269,13 @@ pub fn inbox(a: &Args) -> Result<()> {
     if a.on("judge") {
         judge_recent(&store, days)?;
     }
-    let v = crate::inbox::view(&store.db, days, chrono::Utc::now().timestamp_millis())?;
+    // what is printed for a script the owner has not read: its plan is not his
+    let reader = match a.on("json") {
+        true => Reader::Agent,
+        false => Reader::Owner,
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let v = crate::inbox::view_for(&store.db, days, now, reader)?;
     if a.on("json") {
         println!("{}", pretty(&v));
         return Ok(());
