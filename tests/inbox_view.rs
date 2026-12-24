@@ -251,16 +251,26 @@ fn a_letter_that_matters_is_listed_at_any_age() {
             &["INBOX"][..],
             1,
         ),
-        ("client-10", "Client <client@acme.example>", &["INBOX"], 10),
-        ("client-60", "Client <client@acme.example>", &["INBOX"], 60),
+        (
+            "client-10",
+            "Client <client@acme.example>",
+            &["INBOX"][..],
+            10,
+        ),
+        (
+            "client-60",
+            "Client <client@acme.example>",
+            &["INBOX"][..],
+            60,
+        ),
         // waits for no reply (a robot) and matters: starred, Gmail calls it important
         (
             "tax-10",
             "Tax office <noreply@tax.example>",
-            &["INBOX", "STARRED", "IMPORTANT", "Label_1"],
+            &["INBOX", "STARRED", "IMPORTANT", "Label_1"][..],
             10,
         ),
-        ("shop-10", "Shop <noreply@shop.example>", &["INBOX"], 10),
+        ("shop-10", "Shop <noreply@shop.example>", &["INBOX"][..], 10),
     ] {
         b.add(Letter(id, from, "Contract", labels, age, PLAIN));
     }
@@ -340,25 +350,25 @@ fn a_plan_is_applied_by_the_id_of_the_view_that_showed_it() {
     let read = b.view(3);
     let id = read["plan"].as_str().unwrap();
     assert_eq!(
-        picks(&inbox::planned("notifications").unwrap().0),
+        picks(&inbox::planned("unsubscribe").unwrap().0),
         ["gone", "mine", "new", "star"]
     );
 
     // the same view asked for by an agent is the plan the owner has read
     let same = solomail::mcp::inbox(3).unwrap();
     assert_eq!(same["plan"], id);
-    assert!(inbox::planned("notifications").is_ok());
+    assert!(inbox::planned("unsubscribe").is_ok());
 
     // another one is not: a bare apply is refused, the id still finds what was read
     let other = solomail::mcp::inbox(30).unwrap();
     assert_ne!(other["plan"], id);
-    let refused = inbox::planned("notifications").unwrap_err().to_string();
+    let refused = inbox::planned("unsubscribe").unwrap_err().to_string();
     assert!(
         refused.contains("--plan") && refused.contains(other["plan"].as_str().unwrap()),
         "{refused}"
     );
     let plan = inbox::plan(Some(id)).unwrap();
-    let (g, _) = inbox::plan_group(&b.s.db, &plan, "notifications").unwrap();
+    let (g, _) = inbox::plan_group(&b.s.db, &plan, "unsubscribe").unwrap();
     assert_eq!(picks(&g), ["gone", "mine", "new", "star"]);
     assert_eq!(g["dropped"], 0);
 
@@ -378,7 +388,7 @@ fn a_plan_is_applied_by_the_id_of_the_view_that_showed_it() {
             [],
         )
         .unwrap();
-    let (g, _) = inbox::plan_group(&b.s.db, &plan, "notifications").unwrap();
+    let (g, _) = inbox::plan_group(&b.s.db, &plan, "unsubscribe").unwrap();
     assert_eq!((picks(&g), &g["dropped"]), (vec!["new".into()], &3.into()));
 
     assert!(inbox::plan(Some("../plan")).is_err());
