@@ -222,8 +222,7 @@ fn sync_cmd(a: &Args) -> Result<()> {
         rate: a.val("rate").map(str::parse).transpose()?,
     };
     let mut store = Store::open(&super::db_path())?;
-    let (mut reports, mut failed) = (Vec::new(), Vec::new());
-    let (mut busy, mut _locks) = (Vec::new(), Vec::new());
+    let (mut reports, mut failed, mut busy, mut _locks) = (vec![], vec![], vec![], vec![]);
     // reading older mail's headers shares one budget across every account of the run
     let mut budget = std::time::Duration::from_secs(a.num("backfill", 10)? as u64);
     for acct in super::pick(a.val("account"))? {
@@ -245,16 +244,17 @@ fn sync_cmd(a: &Args) -> Result<()> {
                 Ok(r) => {
                     if !a.on("json") {
                         println!(
-                            "{}: mailroom {} — {} fetched, {} failed ({:.1}s)",
+                            "{}: mailroom {} — {} fetched, {} failed, {} queued ({:.1}s)",
                             acct.name,
                             r.mode,
                             r.fetched,
                             r.failed,
+                            r.pending,
                             t.elapsed().as_secs_f64()
                         );
                     }
                     reports.push(json!({"account": acct.name, "mode": r.mode, "fetched": r.fetched,
-                        "relabeled": 0, "deleted": 0, "failed": r.failed, "pending": 0, "mailroom": url}));
+                        "relabeled": 0, "deleted": 0, "failed": r.failed, "pending": r.pending, "mailroom": url}));
                 }
                 Err(e) => {
                     eprintln!("{}: sync failed: {e:#}", acct.name);
