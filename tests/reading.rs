@@ -3,10 +3,11 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use solomail::parse::{Addr, Message};
-use solomail::store::{Store, upsert};
+use solomail::store::{Store, check_keys_with, upsert};
 
 fn letter(id: &str, from: &str, subject: &str, body: &str) -> Message {
     let addr = |email: &str| Addr {
@@ -70,7 +71,7 @@ fn reading_a_thread_asks_the_model_only_when_the_owner_turned_it_on() {
             let run = s.spawn(|| solomail(dir.path(), &["thread", "m1"], &env));
             let mut n = 0;
             while !run.is_finished() {
-                let wait = std::time::Duration::from_millis(50);
+                let wait = Duration::from_millis(50);
                 if let Some(r) = server.recv_timeout(wait).unwrap() {
                     n += 1;
                     let ok = r#"{"answers":{"kind":{"probabilities":{"injection":0.9}}}}"#;
@@ -110,4 +111,38 @@ fn a_search_snippet_never_carries_a_login_link_or_a_code() {
     assert!(v.contains("m2") && !v.contains("482915"), "{v}");
     let v = hit("penguin");
     assert!(v.contains("[penguin]"), "an ordinary letter keeps its highlight: {v}");
+}
+
+#[test]
+fn a_dead_dns_host_costs_three_lookups_and_forgets_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let letters: Vec<Message> = (0..9)
+        .map(|i| Message {
+            auth: format!("dkim=pass dkim.d=d{i}.example dkim.s=s"),
+            ..letter(&format!("m{i}"), "a@x.example", "Hi", "Hi")
+        })
+        .collect();
+    index(dir.path(), &letters);
+    let store = Store::open(&dir.path().join("mail.db")).unwrap();
+    let weak = r#"{"alg":"rsa","bits":512}"#;
+    let known = "INSERT INTO dkim_keys(domain, selector, key, at) VALUES ('d0.example', 's', ?, 1)";
+    store.db.execute(known, [weak]).unwrap();
+    let check = |until: Instant, answer: Option<Value>| {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let done = check_keys_with(&store.db, 50, until, &|d, _| {
+            asked.borrow_mut().push(d.to_string());
+            answer.clone()
+        });
+        (done.unwrap(), asked.into_inner())
+    };
+    let later = Instant::now() + Duration::from_secs(60);
+    assert_eq!(check(Instant::now(), None).1.len(), 0, "past the deadline");
+    let (done, asked) = check(later, None);
+    assert_eq!((done, asked.len()), (0, 3), "{asked:?}");
+    // the next call goes on with others, and the key known before is still there
+    let (done, asked) = check(later, serde_json::from_str(weak).unwrap());
+    assert_eq!((done, asked.len()), (6, 6), "{asked:?}");
+    let sql = "SELECT key FROM dkim_keys WHERE domain = 'd0.example'";
+    let key: String = store.db.query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(key, weak);
 }

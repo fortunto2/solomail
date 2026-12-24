@@ -933,42 +933,56 @@ pub fn backfill_lists(
     Ok(done)
 }
 
-/// Look up the size of every signing key seen in verdicts and not checked in 30 days, up to
-/// `n` per run, over public DNS. Returns how many were looked up.
+/// Look up the size of every signing key seen in verdicts and not checked in 30 days, over
+/// public DNS, up to `n` lookups and 10 s a call. Returns how many keys were read.
 pub fn check_keys(db: &Connection, n: usize) -> Result<usize> {
-    let cut = chrono::Utc::now().timestamp() - 30 * 86_400;
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    check_keys_with(db, n, until, &crate::auth::key_at)
+}
+
+/// `check_keys` until a deadline, over a given lookup (None: DNS did not answer). Three
+/// unanswered lookups in a row end the call. An unanswered key is asked about again in an hour;
+/// what was known of it stays.
+pub fn check_keys_with(
+    db: &Connection,
+    n: usize,
+    until: std::time::Instant,
+    lookup: &dyn Fn(&str, &str) -> Option<Value>,
+) -> Result<usize> {
+    let now = chrono::Utc::now().timestamp();
+    let cut = now - 30 * 86_400;
     let results: Vec<String> = db
         .prepare("SELECT DISTINCT result FROM auth WHERE result LIKE '%dkim.s=%'")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let mut pairs: Vec<(String, String)> = results
+    // a set: each key once, in order
+    let pairs: std::collections::BTreeSet<(String, String)> = results
         .iter()
         .filter_map(|r| crate::parse::auth_signer(r))
         .collect();
-    pairs.sort();
-    pairs.dedup();
-    let mut done = 0;
+    let (mut tried, mut done, mut unanswered) = (0, 0, 0);
     for (d, s) in pairs {
-        if done >= n {
+        if tried >= n || unanswered >= 3 || std::time::Instant::now() >= until {
             break;
         }
-        let fresh: bool = db
-            .query_row(
-                "SELECT count(*) FROM dkim_keys WHERE domain = ?1 AND selector = ?2 AND at > ?3",
-                params![d, s, cut],
-                |r| r.get::<_, i64>(0),
-            )
-            .map(|c| c > 0)?;
+        let fresh: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dkim_keys WHERE domain = ? AND selector = ? AND at > ?)",
+            params![d, s, cut],
+            |r| r.get(0),
+        )?;
         if fresh {
             continue;
         }
-        if let Some(key) = crate::auth::key_at(&d, &s) {
-            db.execute(
-                "INSERT OR REPLACE INTO dkim_keys(domain, selector, key, at) VALUES (?, ?, ?, ?)",
-                params![d, s, key.to_string(), chrono::Utc::now().timestamp()],
-            )?;
-            done += 1;
-        }
+        tried += 1;
+        let key = lookup(&d, &s);
+        let at = if key.is_some() { now } else { cut + 3600 };
+        db.execute(
+            "INSERT INTO dkim_keys(domain, selector, key, at) VALUES (?1, ?2, ifnull(?3, '{}'), ?4) \
+             ON CONFLICT(domain, selector) DO UPDATE SET key = ifnull(?3, key), at = ?4",
+            params![d, s, key.as_ref().map(Value::to_string), at],
+        )?;
+        unanswered = if key.is_some() { 0 } else { unanswered + 1 };
+        done += key.is_some() as usize;
     }
     Ok(done)
 }
@@ -1009,21 +1023,7 @@ fn sender_card(
     if from_them <= 1 && you_wrote == 0 {
         flags.push("first message from this address".to_string());
     }
-    let shown = name.to_lowercase();
-    if let Some(at) = shown.find('@') {
-        let other: String = shown[..at]
-            .rsplit(|c: char| !(c.is_alphanumeric() || ".-_+".contains(c)))
-            .next()
-            .unwrap_or("")
-            .to_string()
-            + shown[at..]
-                .split(|c: char| !(c.is_alphanumeric() || ".-_@".contains(c)))
-                .next()
-                .unwrap_or("");
-        if other.contains('.') && other != email {
-            flags.push(format!("display name shows {other}, sent from {email}"));
-        }
-    }
+    flags.extend(crate::guard::shown_address(name, email));
     if !flags.is_empty() {
         card["flags"] = json!(flags);
     }

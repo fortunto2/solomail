@@ -367,6 +367,21 @@ pub fn flags(body: &str) -> Vec<String> {
     out
 }
 
+/// The flag for a display name that shows an address other than the one it was sent from.
+pub fn shown_address(name: &str, email: &str) -> Option<String> {
+    let shown = name.to_lowercase();
+    let at = shown.find('@')?;
+    let local = shown[..at]
+        .rsplit(|c: char| !(c.is_alphanumeric() || ".-_+".contains(c)))
+        .next()?;
+    let domain = shown[at..]
+        .split(|c: char| !(c.is_alphanumeric() || ".-_@".contains(c)))
+        .next()?;
+    let other = format!("{local}{domain}");
+    (other.contains('.') && other != email)
+        .then(|| format!("display name shows {other}, sent from {email}"))
+}
+
 /// Attachment types that are never opened, only listed: they run code or render active content.
 pub fn dangerous_file(name: &str, mime: &str) -> bool {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
