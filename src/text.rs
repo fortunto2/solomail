@@ -43,6 +43,22 @@ pub fn all_terms(text: &str) -> String {
     unique_terms(text).join(" AND ")
 }
 
+/// A token of a strict query: one word as `term` has it, several as a phrase, exactly as
+/// written and side by side. Empty when it holds no word.
+pub fn row_of_words(token: &str) -> String {
+    let folded = folded(token);
+    let words: Vec<&str> = WORD
+        .find_iter(&folded)
+        .map(|m| m.as_str())
+        .filter(|w| w.contains(char::is_alphanumeric))
+        .collect();
+    match words[..] {
+        [] => String::new(),
+        [word] => term(word),
+        _ => format!("\"{}\"", words.join(" ")),
+    }
+}
+
 fn unique_terms(text: &str) -> Vec<String> {
     let folded = folded(text);
     let mut terms: Vec<String> = Vec::new();

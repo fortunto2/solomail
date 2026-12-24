@@ -257,3 +257,188 @@ fn a_bulk_query_refuses_a_condition_it_cannot_apply() {
     assert!(select_at(&ix.path(), "hello -label:finance", Some("rs"), 9).is_err());
     assert!(select_at(&ix.path(), "hello -label:finance", None, 9).is_ok());
 }
+
+/// Three letters that all say hello, from three people.
+fn hello_box() -> Index {
+    Index::new(&[
+        (
+            "m1",
+            "Jane Doe <jane@x.com>",
+            "me@mine.org",
+            "Hello",
+            &["INBOX"],
+        ),
+        (
+            "m2",
+            "bob@mail.x.com",
+            "me@mine.org",
+            "Hello annual report",
+            &["INBOX"],
+        ),
+        (
+            "m3",
+            "news@shop.com",
+            "me@mine.org",
+            "Hello report, later annual",
+            &["INBOX"],
+        ),
+    ])
+}
+
+impl Index {
+    fn take(&self, q: &str) -> Vec<String> {
+        ids(&select_at(&self.path(), q, None, 9)
+            .unwrap_or_else(|e| panic!("{q} refused: {e}"))
+            .0)
+    }
+
+    /// The error of a query a bulk action must not run.
+    #[track_caller]
+    fn refused(&self, q: &str) -> String {
+        match select_at(&self.path(), q, None, 9) {
+            Ok((hits, _)) => panic!("{q:?} accepted, takes {:?}", ids(&hits)),
+            Err(e) => e.to_string(),
+        }
+    }
+}
+
+#[test]
+fn a_bulk_query_takes_one_person_per_condition() {
+    let ix = hello_box();
+    for who in [
+        "\"Jane Doe <jane@x.com>\"",
+        "\"jane@x.com, bob@mail.x.com\"",
+        "\"jane@x.com bob@mail.x.com\"",
+        "\"jane@x.com OR bob@mail.x.com\"",
+        "\"jane OR bob\"",
+        "\"x.com, shop.com\"",
+        "\"x.com shop.com\"",
+        "\"jane; bob\"",
+        "jane@x.com|bob@mail.x.com",
+        "jane|bob",
+        "jane|bob@x.com",
+        "jane/bob",
+        "x.com/shop.com",
+        "x.com+shop.com",
+        "mailto:jane@x.com",
+        ".x.com",
+        "@.x.com",
+        "x..com",
+        "x.com\u{ff0c}shop.com",
+        "jane@x.com@",
+        "jane@x.com+bob",
+        "?ane@x.com",
+        "[jane]",
+    ] {
+        for q in [
+            format!("hello -from:{who}"),
+            format!("hello -to:{who}"),
+            format!("from:{who}"),
+        ] {
+            let e = ix.refused(&q);
+            assert!(e.contains("not one address, domain or name"), "{q}: {e}");
+        }
+    }
+    // Written like one name, but nobody has it and its parts are people here.
+    for who in ["\"jane, bob\"", "\"jane and bob\"", "jane&bob", "jane+bob"] {
+        let e = ix.refused(&format!("hello -from:{who}"));
+        assert!(e.contains("nobody is called"), "{who}: {e}");
+    }
+    for (who, left) in [
+        ("jane@x.com", &["m2", "m3"][..]),
+        ("x.com", &["m3"]),
+        ("@x.com", &["m2", "m3"]),
+        ("jane", &["m2", "m3"]),
+        ("\"Jane Doe\"", &["m2", "m3"]),
+        ("\" jane@x.com \"", &["m2", "m3"]),
+        ("noreply", &["m1", "m2", "m3"]),
+        ("jane+news@x.com", &["m1", "m2", "m3"]),
+        ("\"Booking.com Support\"", &["m1", "m2", "m3"]),
+        ("\"O'Neil, J.R.\"", &["m1", "m2", "m3"]),
+    ] {
+        assert_eq!(ix.take(&format!("hello -from:{who}")), left, "{who}");
+    }
+}
+
+#[test]
+fn a_bulk_query_takes_me_only_when_every_account_searched_has_an_address() {
+    let ix = hello_box();
+    let db = ix.store().db;
+    let set = |account: &str, email: Option<&str>| {
+        let sql = "INSERT OR REPLACE INTO accounts(account, email) VALUES (?, ?)";
+        db.execute(sql, (account, email)).unwrap();
+    };
+    // Mailroom stores its accounts with an empty address.
+    for email in [None, Some("")] {
+        set("rs", email);
+        for q in ["hello -to:me", "hello -from:me", "to:me"] {
+            assert!(ix.refused(q).contains("your address in rs"), "{q}");
+        }
+    }
+    set("rs", Some("Me@Mine.org"));
+    assert!(ix.take("hello -to:me").is_empty());
+    assert_eq!(ix.take("hello -from:me"), ["m1", "m2", "m3"]);
+
+    let room = Message {
+        id: "r1".into(),
+        thread_id: "r1".into(),
+        from: addresses("ann@y.org"),
+        to: addresses("me@room.org"),
+        subject: "Hello".into(),
+        ..Default::default()
+    };
+    upsert(&db, "room", &room).unwrap();
+    set("room", Some(""));
+    assert!(ix.refused("hello -to:me").contains("your address in room"));
+    assert!(ix.refused("account:room -to:me").contains("in room"));
+    assert!(ix.take("account:rs hello -to:me").is_empty());
+}
+
+#[test]
+fn a_bulk_query_drops_no_condition_it_cannot_read() {
+    let ix = hello_box();
+    for q in [
+        "hello --from:jane@x.com",
+        "hello \u{2013}from:jane@x.com",
+        "hello -rfc822msgid:abc@x.com",
+        "hello -from\u{ff1a}jane:x",
+        "hello 10:30",
+    ] {
+        assert!(ix.refused(q).contains("not an operator"), "{q}");
+    }
+    for q in [
+        "from:shop.com \"!!!\"",
+        "from:shop.com $$$",
+        "from:shop.com ___",
+        "from:shop.com \"\"",
+        "hello -___",
+    ] {
+        assert!(ix.refused(q).contains("no word to look for"), "{q}");
+    }
+    for q in [
+        "hello \u{2013}report",
+        "hello !report",
+        "from:shop.com !!!",
+        "hello -annual,jane",
+        "hello -annual|jane",
+        "hello -*port",
+        "hello -\"\"",
+    ] {
+        assert!(ix.refused(q).contains("on its own"), "{q}");
+    }
+    assert!(ix.refused("hello -thread:typo").contains("no such thread"));
+    assert_eq!(ix.take("hello -thread:m1"), ["m2", "m3"]);
+    assert_eq!(ix.take("thread:m1"), ["m1"]);
+}
+
+#[test]
+fn a_bulk_query_keeps_words_written_as_one_side_by_side() {
+    let ix = hello_box();
+    assert_eq!(ix.take("\"annual report\""), ["m2"]);
+    assert_eq!(ix.take("hello -\"Annual Report\""), ["m1", "m3"]);
+    assert_eq!(ix.take("annual report"), ["m2", "m3"]);
+    assert_eq!(ix.take("\"report, later\""), ["m3"]);
+    assert_eq!(ix.take("hello jane@x.com"), ["m1"]);
+    assert_eq!(ix.take("hello -jane@x.com"), ["m2", "m3"]);
+    assert_eq!(ix.take("reports"), ["m2", "m3"], "one word is stemmed");
+}

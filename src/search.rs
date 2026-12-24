@@ -19,7 +19,7 @@ use rusqlite::{Connection, types::Value as Sql};
 use serde_json::Value;
 
 use super::store::search_rows;
-use crate::text::{all_terms, folded, has_words, match_expression};
+use crate::text::{all_terms, folded, has_words, match_expression, row_of_words};
 
 /// What one `?` of the filters binds. Names are compared here and not in SQL, which
 /// folds the case of ASCII letters only: those are looked up when the query runs.
@@ -31,6 +31,7 @@ enum Arg {
     /// The user labels with this name, as a JSON list of rowids.
     Labels(String),
     Account(String),
+    Thread(String),
 }
 
 impl From<String> for Arg {
@@ -94,24 +95,32 @@ fn label_like(v: &str) -> String {
     format!("% {id} %")
 }
 
+#[derive(Default)]
+struct Token {
+    text: String,
+    /// Part of it, a leading `-` aside, stands outside the quotes.
+    bare: bool,
+}
+
 /// Words, with `op:"two words"` and `"a phrase"` kept as one token.
-fn tokens(q: &str) -> Vec<String> {
+fn tokens(q: &str) -> Vec<Token> {
     let mut out = Vec::new();
-    let (mut cur, mut quoted) = (String::new(), false);
+    let (mut cur, mut quoted) = (None::<Token>, false);
     for c in q.chars() {
         match c {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !cur.is_empty() {
-                    out.push(std::mem::take(&mut cur));
-                }
+            '"' => {
+                quoted = !quoted;
+                cur.get_or_insert_default();
             }
-            c => cur.push(c),
+            c if c.is_whitespace() && !quoted => out.extend(cur.take()),
+            c => {
+                let t = cur.get_or_insert_default();
+                t.bare |= !quoted && !(c == '-' && t.text.is_empty());
+                t.text.push(c);
+            }
         }
     }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
+    out.extend(cur);
     out
 }
 
@@ -149,10 +158,13 @@ impl Query {
         Self::default().read(q, account, now_ms)
     }
 
-    /// The query of a bulk action: every condition has to be understood and to bind. An
-    /// unknown operator, an operator without a value, a group or `OR`, an open quote, a
-    /// malformed address, a label or account the index does not know and a query with no
-    /// condition at all are errors, and `run` never falls back to any of the words.
+    /// The query of a bulk action: every condition has to be understood and to bind. These
+    /// are errors: anything with a colon that is not an operator, an operator without a
+    /// value, a group, a list or `OR`, an open quote, a condition without a letter or a
+    /// digit, a `from:`/`to:` that is not one address, domain or name, a label, account or
+    /// thread the index does not know, and a query with no condition at all. Words written
+    /// as one (a phrase in quotes, an address) must stand side by side, and `run` never
+    /// falls back to any of the words.
     pub fn parse_strict(q: &str, account: Option<&str>, now_ms: i64) -> Result<Self> {
         let strict = Self {
             strict: true,
@@ -173,17 +185,14 @@ impl Query {
         for t in tokens(q) {
             self.token(t, now_ms)?;
         }
-        if self.strict
-            && self.filters.len() == no_filters
-            && all_terms(&self.words.join(" ")).is_empty()
-        {
+        if self.strict && self.filters.len() == no_filters && self.words.is_empty() {
             bail!("the query has no condition, it would take every message: {q:?}");
         }
         Ok(self)
     }
 
     /// One word or operator of the query.
-    fn token(&mut self, t: String, now_ms: i64) -> Result<()> {
+    fn token(&mut self, Token { text: t, bare }: Token, now_ms: i64) -> Result<()> {
         let (neg, t) = match t.strip_prefix('-') {
             Some(rest) if !rest.is_empty() => (true, rest.to_string()),
             _ => (false, t),
@@ -194,14 +203,14 @@ impl Query {
                 "`{t}` on its own is not supported: conditions add up, `-` goes right before one"
             );
         }
-        let Some((op, v)) = t
-            .split_once(':')
-            .filter(|(op, _)| op.chars().all(|c| c.is_ascii_alphabetic() || c == '_'))
-        else {
-            self.no_group(&t)?;
+        let Some((op, v)) = t.split_once(':').filter(|(op, _)| {
+            self.strict || op.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+        }) else {
+            if self.strict && bare && is_expression(&t) {
+                bail!("write each condition on its own, or quote it to search for it as is: {t}");
+            }
             return self.word(t);
         };
-        self.no_group(v)?;
         match op.to_lowercase().as_str() {
             _ if v.is_empty() && self.strict => {
                 bail!("nothing after `{t}`: write the value right after the colon")
@@ -223,18 +232,12 @@ impl Query {
                 }
                 self.filter(" AND m.account = ?", [Arg::Account(v.to_string())]);
             }
-            "thread" => self.filter(" AND m.thread_id = ?", [v.to_string().into()]),
-            _ if self.strict => bail!("not an operator solomail knows: {t}"),
+            "thread" => self.filter(" AND m.thread_id = ?", [Arg::Thread(v.to_string())]),
+            _ if self.strict => {
+                bail!("not an operator solomail knows (in words, leave the colon out): {t}")
+            }
             // Not an operator we know (a URL, "Re:"): a word.
             _ => self.word(t)?,
-        }
-        Ok(())
-    }
-
-    /// `(a b)` and `{a b}` would be read as a name with a bracket in it.
-    fn no_group(&self, v: &str) -> Result<()> {
-        if self.strict && v.starts_with(['(', '{']) {
-            bail!("groups are not supported, write each condition on its own: {v}");
         }
         Ok(())
     }
@@ -250,29 +253,35 @@ impl Query {
     /// A free word; a negated one excludes the messages that contain it (FTS5
     /// has no NOT on its own, so it is a filter, not part of the MATCH).
     fn word(&mut self, t: String) -> Result<()> {
+        let expr = self.terms(&t);
+        if self.strict && expr.is_empty() {
+            bail!("no word to look for in {t:?}");
+        }
         if !self.neg {
             self.words.push(t);
-            return Ok(());
-        }
-        let expr = all_terms(&t);
-        if !expr.is_empty() {
+        } else if !expr.is_empty() {
             self.filter(
                 " AND m.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?)",
                 [expr.into()],
             );
-        } else if self.strict {
-            bail!("no word to exclude in -{t}");
         }
         Ok(())
     }
 
+    /// One word token as an FTS5 expression, empty when nothing in it can be looked up.
+    fn terms(&self, t: &str) -> String {
+        if self.strict {
+            row_of_words(t)
+        } else {
+            all_terms(t)
+        }
+    }
+
     /// `from:jane`, `to:acme.com`, `from:me` (see `is_person`), any case.
     fn people(&mut self, roles: &'static [&'static str], who: &str) -> Result<()> {
-        let several =
-            !who.contains(char::is_whitespace) && who.contains(['*', ',', ';', '<', '>', '(', ')']);
-        let cut = is_address(who) && !who.ends_with(char::is_alphanumeric);
-        if self.strict && (several || cut || !who.contains(char::is_alphanumeric)) {
-            bail!("not one address, domain or name: {who}");
+        let who = who.trim();
+        if self.strict && !is_one_person(who) {
+            bail!("not one address, domain or name (a name goes without brackets): {who}");
         }
         self.filter(
             " AND m.rowid IN (SELECT value FROM json_each(?))",
@@ -298,8 +307,9 @@ impl Query {
         Ok(())
     }
 
-    /// Strict only: every name in the query is one the index knows, so a mistyped
-    /// `-label:` or `-account:` is an error and not a guard that excludes nothing.
+    /// Strict only: every label, account and thread in the query is one the index knows, so
+    /// a mistyped `-label:` is an error and not a guard that excludes nothing. A person may
+    /// have no mail here; `me` and a name whose words are other people's must be clear.
     fn check_names(&self, db: &Connection) -> Result<()> {
         for a in &self.args {
             match a {
@@ -307,8 +317,14 @@ impl Query {
                 Arg::Account(v) if !exists(db, "account = ?1", [v])? => {
                     bail!("no mail of an account {v}")
                 }
-                Arg::People(_, who) if who == "me" && own_addresses(db)?.is_empty() => {
-                    bail!("your own addresses are not known yet: write the address, not `me`")
+                Arg::Thread(v) if !self.knows_thread(db, v)? => bail!("no such thread: {v}"),
+                Arg::People(_, who) if who == "me" => {
+                    if let Some(a) = self.account_without_address(db)? {
+                        bail!("your address in {a} is not known: write the address, not `me`")
+                    }
+                }
+                Arg::People(roles, who) if names_several(db, roles, who)? => {
+                    bail!("nobody is called {who}, only parts of it match: name one person")
                 }
                 _ => {}
             }
@@ -329,6 +345,25 @@ impl Query {
             )?)
     }
 
+    fn knows_thread(&self, db: &Connection, id: &str) -> Result<bool> {
+        let account = self.account.as_deref();
+        exists(
+            db,
+            "(?1 IS NULL OR account = ?1) AND thread_id = ?2",
+            rusqlite::params![account, id],
+        )
+    }
+
+    /// An account searched whose own address the index does not have (Mailroom gives none).
+    fn account_without_address(&self, db: &Connection) -> Result<Option<String>> {
+        Ok(db.query_row(
+            "SELECT min(account) FROM messages WHERE (?1 IS NULL OR account = ?1) \
+             AND account NOT IN (SELECT account FROM accounts WHERE email <> '')",
+            [self.account.as_deref()],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn run(&self, db: &Connection, n: usize) -> Result<Vec<Value>> {
         if self.strict {
             self.check_names(db)?;
@@ -338,13 +373,18 @@ impl Query {
             .iter()
             .map(|a| match a {
                 Arg::Value(v) => Ok(v.clone()),
-                Arg::People(roles, who) => messages_with(db, roles, who),
+                Arg::People(roles, who) => json_list(&messages_with(db, roles, who)?),
                 Arg::Labels(name) => json_list(&labels_named(db, name, None)?),
-                Arg::Account(name) => Ok(name.clone().into()),
+                Arg::Account(name) | Arg::Thread(name) => Ok(name.clone().into()),
             })
             .collect::<Result<_>>()?;
         let text = self.words.join(" ");
-        let every = all_terms(&text);
+        let every = if self.strict {
+            let each: Vec<String> = self.words.iter().map(|w| self.terms(w)).collect();
+            each.join(" AND ")
+        } else {
+            all_terms(&text)
+        };
         if every.is_empty() {
             return search_rows(db, None, &self.filters, &args, n);
         }
@@ -365,6 +405,61 @@ fn exists(db: &Connection, cond: &str, args: impl rusqlite::Params) -> Result<bo
 
 fn json_list(rowids: &[i64]) -> Result<Sql> {
     Ok(serde_json::to_string(rowids)?.into())
+}
+
+/// Whether a word written outside quotes is a list, a group, a wildcard or a guard with
+/// the wrong sign (a dash some editors put for `-`): read as words it would lose that.
+fn is_expression(t: &str) -> bool {
+    t.contains(['|', ',', ';', '/', '*']) || t.starts_with(['(', '{', '!', '‐', '‑', '–', '—', '−'])
+}
+
+/// `x.com`, also a dotted local part: no empty label, no punctuation but `-` and `_`.
+fn is_domain(s: &str) -> bool {
+    s.split('.').all(|label| {
+        label.starts_with(char::is_alphanumeric)
+            && label.ends_with(char::is_alphanumeric)
+            && label
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+/// Whether `who` is written as one address, one domain or one name (`Doe, Jane`), the
+/// forms `is_person` can match, and not as a list, a pattern or `Jane <jane@x.com>`.
+fn is_one_person(who: &str) -> bool {
+    if is_address(who) {
+        // What an address may hold, less what is a list or a pattern here: / | * ? { }
+        let odd = |c: char| c.is_ascii_punctuation() && !"!#$%&'+-=^_`~.".contains(c);
+        return match who.split_once('@') {
+            Some((local, domain)) => !local.contains(odd) && is_domain(domain),
+            None => is_domain(who),
+        };
+    }
+    let listed = |c: char| c.is_ascii_punctuation() && !".,'-_&+!".contains(c);
+    let site = |w: &str| w.contains('.') && is_domain(w);
+    who.contains(char::is_alphanumeric)
+        && !who.contains(listed)
+        && (who.contains(char::is_whitespace) || !who.contains(','))
+        && !who
+            .split_whitespace()
+            .any(|w| ["OR", "AND", "NOT"].contains(&w))
+        && !who.split(',').any(|part| part.split_whitespace().all(site))
+}
+
+/// Whether `who` (folded) is a name nobody has, while a word of it is somebody's:
+/// `jane, bob` and `jane and bob` are written like one name and match neither.
+fn names_several(db: &Connection, roles: &[&str], who: &str) -> Result<bool> {
+    if is_address(who) || !messages_with(db, roles, who)?.is_empty() {
+        return Ok(false);
+    }
+    // `booking.com` stays whole: its `com` is a word of every other address.
+    for word in who.split(|c: char| !c.is_alphanumeric() && c != '.') {
+        let word = word.trim_matches('.');
+        if !word.is_empty() && word != who && !messages_with(db, roles, word)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `who` is an address or a domain, and not words of a name.
@@ -402,7 +497,7 @@ fn own_addresses(db: &Connection) -> Result<HashSet<String>> {
 }
 
 /// The messages that have `who` (folded) in one of the roles.
-fn messages_with(db: &Connection, roles: &[&str], who: &str) -> Result<Sql> {
+fn messages_with(db: &Connection, roles: &[&str], who: &str) -> Result<Vec<i64>> {
     let own = match who {
         "me" => own_addresses(db)?,
         _ => HashSet::new(),
@@ -422,7 +517,7 @@ fn messages_with(db: &Connection, roles: &[&str], who: &str) -> Result<Sql> {
             }
         }
     }
-    json_list(&found)
+    Ok(found)
 }
 
 /// The user labels called `name`, in one account or in any.
