@@ -687,8 +687,9 @@ pub(super) fn search_rows(
         st.query_map(params_from_iter(&all), |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    // a match is marked with control characters: a bracket in the text is not a match
     let mut st = db.prepare(&format!(
-        "SELECT {COLS}, fts.body, snippet(fts, 2, '[', ']', '…', 16) AS hit FROM messages m \
+        "SELECT {COLS}, fts.body, snippet(fts, 2, char(2), char(3), '…', 16) AS hit FROM messages m \
          JOIN fts ON fts.rowid = m.rowid WHERE fts MATCH ?1 AND m.rowid = ?2"
     ))?;
     let mut out = Vec::new();
@@ -700,8 +701,10 @@ pub(super) fn search_rows(
                 // a fragment can hide a code or a link from the mask (it starts past the word
                 // "code", its brackets split the link): such a letter keeps its stored snippet
                 let secret = crate::secrets::masked(&body, r.get("date_ms")?) != body;
-                if hit.contains('[') && !secret {
-                    o.insert("snippet".into(), json!(hit));
+                if hit.contains('\u{2}') && !secret {
+                    let hit = hit.replace(crate::parse::CUT, "");
+                    let hit = hit.replace('\u{2}', "[").replace('\u{3}', "]");
+                    o.insert("snippet".into(), json!(hit.trim()));
                 }
                 Ok(o)
             })
@@ -942,7 +945,8 @@ pub fn check_keys(db: &Connection, n: usize) -> Result<usize> {
 }
 
 /// `check_keys` until a deadline, over a given lookup (None: DNS did not answer). Three
-/// unanswered lookups in a row end the call. An unanswered key is asked about again in an hour;
+/// unanswered lookups in a row end the call. An unanswered key is asked about again in an hour,
+/// after the keys that wait longer, so domains whose DNS is broken cannot hold up the others;
 /// what was known of it stays.
 pub fn check_keys_with(
     db: &Connection,
@@ -956,23 +960,19 @@ pub fn check_keys_with(
         .prepare("SELECT DISTINCT result FROM auth WHERE result LIKE '%dkim.s=%'")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    // a set: each key once, in order
-    let pairs: std::collections::BTreeSet<(String, String)> = results
-        .iter()
-        .filter_map(|r| crate::parse::auth_signer(r))
-        .collect();
+    // when each was last read, never first: a set, so each key once and the longest wait first
+    let mut read_at = db.prepare("SELECT at FROM dkim_keys WHERE domain = ? AND selector = ?")?;
+    let mut stale = std::collections::BTreeSet::new();
+    for (d, s) in results.iter().filter_map(|r| crate::parse::auth_signer(r)) {
+        let at: Option<i64> = read_at.query_row([&d, &s], |r| r.get(0)).optional()?;
+        if at.is_none_or(|at| at <= cut) {
+            stale.insert((at, d, s));
+        }
+    }
     let (mut tried, mut done, mut unanswered) = (0, 0, 0);
-    for (d, s) in pairs {
+    for (_, d, s) in stale {
         if tried >= n || unanswered >= 3 || std::time::Instant::now() >= until {
             break;
-        }
-        let fresh: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM dkim_keys WHERE domain = ? AND selector = ? AND at > ?)",
-            params![d, s, cut],
-            |r| r.get(0),
-        )?;
-        if fresh {
-            continue;
         }
         tried += 1;
         let key = lookup(&d, &s);

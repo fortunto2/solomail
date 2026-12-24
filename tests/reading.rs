@@ -138,6 +138,71 @@ fn a_search_snippet_never_carries_a_login_link_or_a_code() {
     );
 }
 
+/// The body holds a bracket of its own (the mark of cut quoted mail): that is no highlight.
+#[test]
+fn a_snippet_highlights_matches_and_never_shows_the_mark_of_a_cut_quote() {
+    let dir = tempfile::tempdir().unwrap();
+    let quote = "From: Bob <bob@x.example>\r\nSent: Monday\r\nTo: Ann\r\n\r\nWhich gate?";
+    let text = format!("Ok, see you there, Ann\r\n\r\n{quote}");
+    let raw = serde_json::json!({"id": "m1", "threadId": "t1", "internalDate": "1767225600000",
+        "labelIds": ["INBOX"], "snippet": "Ok, see you there, Ann From: Bob Sent: Monday",
+        "payload": {"mimeType": "text/plain", "headers": [
+            {"name": "From", "value": "Ann <ann@x.example>"},
+            {"name": "Subject", "value": "RE: Zebra"}],
+            "body": {"data": base64(&text)}}});
+    let m = solomail::parse::message(&raw);
+    assert!(
+        m.body.contains('[') && !m.body.contains("gate"),
+        "{}",
+        m.body
+    );
+    index(dir.path(), &[m]);
+    let snippet = |q: &str| solomail(dir.path(), &["search", q], &[])[0]["snippet"].clone();
+    assert_eq!(
+        snippet("zebra"),
+        "Ok, see you there, Ann From: Bob Sent: Monday"
+    );
+    assert_eq!(snippet("there"), "Ok, see you [there], Ann");
+}
+
+fn base64(text: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
+}
+
+/// DNS works, three domains answer with an error: the keys after them are still read.
+#[test]
+fn domains_with_broken_dns_do_not_hold_up_the_other_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let letters: Vec<Message> = ["a1", "a2", "a3", "good"]
+        .iter()
+        .map(|d| Message {
+            auth: format!("dkim=pass dkim.d={d}.example dkim.s=s"),
+            ..letter(d, "a@x.example", "Hi", "Hi")
+        })
+        .collect();
+    index(dir.path(), &letters);
+    let store = Store::open(&dir.path().join("mail.db")).unwrap();
+    let later = Instant::now() + Duration::from_secs(60);
+    let run = || {
+        // two hours pass between runs, so every unanswered key is due again
+        let done = check_keys_with(&store.db, 50, later, &|d, _| {
+            (d == "good.example").then(|| serde_json::json!({"alg": "rsa", "bits": 512}))
+        });
+        store
+            .db
+            .execute("UPDATE dkim_keys SET at = at - 7200", [])
+            .unwrap();
+        done.unwrap()
+    };
+    let read: Vec<usize> = (0..3).map(|_| run()).collect();
+    assert_eq!(read, [0, 1, 0]);
+    // a month later it is due again, among keys that never answered
+    let old = "UPDATE dkim_keys SET at = at - 30 * 86400 WHERE domain = 'good.example'";
+    store.db.execute(old, []).unwrap();
+    assert_eq!(run(), 1);
+}
+
 #[test]
 fn a_dead_dns_host_costs_three_lookups_and_forgets_no_key() {
     let dir = tempfile::tempdir().unwrap();

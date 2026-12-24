@@ -268,8 +268,9 @@ fn unquoted(body: &str) -> String {
 }
 
 /// Left where quoted mail was cut from a body. No letter or digit in it: the index must not
-/// find every reply under a word of the note. A thread shows it as `[quoted mail cut]`.
-const CUT: &str = "[>…]";
+/// find every reply under a word of the note. A thread shows it as `[quoted mail cut]`, a search
+/// snippet leaves it out.
+pub(crate) const CUT: &str = "[>…]";
 
 /// What this message itself says: `strip_quoted`, except that a forward (by its subject) is
 /// kept whole, since the owner may never have had the forwarded letter; a cut leaves `CUT`.
