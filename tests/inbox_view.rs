@@ -377,11 +377,13 @@ fn an_alarm_that_only_looks_resolved_stays() {
             PLAIN,
         ));
         let v = b.view(9);
-        assert_eq!(
-            listed(&v["open_alerts"]),
-            ids[..subjects.len()],
-            "{subjects:?}"
-        );
+        // one line a subject: its newest letter, and how many there are
+        let newest = (0..subjects.len()).filter(|&i| !subjects[i + 1..].contains(&subjects[i]));
+        let newest: Vec<&str> = newest.map(|i| ids[i]).collect();
+        assert_eq!(listed(&v["open_alerts"]), newest, "{subjects:?}");
+        let open = v["open_alerts"].as_array().unwrap().iter();
+        let letters: u64 = open.map(|a| a["messages"].as_u64().unwrap()).sum();
+        assert_eq!(letters, subjects.len() as u64, "{subjects:?}");
         assert_eq!(picks(), ["other"], "{subjects:?}");
     }
 }
@@ -408,8 +410,10 @@ fn a_person_at_a_monitoring_vendor_waits_for_a_reply_and_is_no_alarm() {
     let v = b.view(5);
     assert_eq!(listed(&v["awaiting_reply"]), ["contact", "stranger"]);
     assert_eq!(listed(&v["open_alerts"]), ["box", "host", "own-name"]);
-    assert_eq!(listed(&v["important"]), ["contact"]);
-    assert_eq!(v["important"][0]["alert"], false);
+    assert_eq!(listed(&v["important"]), ["box", "contact", "stranger"]);
+    for it in v["important"].as_array().unwrap() {
+        assert_eq!(it["alert"], it["id"] == "box", "{it}");
+    }
     assert!(picks().is_empty(), "nothing of it is archived");
 }
 
