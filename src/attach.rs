@@ -226,25 +226,26 @@ fn make_cache_dir(dir: &Path) -> Result<()> {
 
 /// Remove message folders under `root/<account>/` last written before `cutoff` that solomail
 /// made (marked, or in its own OS cache, where older versions left no mark); returns how many
-/// went. Errors are skipped: a cache sweep must never fail the fetch it runs before.
+/// went. A link is never followed: what it points at is outside the cache. Errors are skipped: a cache sweep must never fail the fetch it runs before.
 pub fn prune(root: &Path, cutoff: std::time::SystemTime) -> usize {
     let mut gone = 0;
     let own_root = root == os_cache();
     let Ok(accounts) = std::fs::read_dir(root) else {
         return 0;
     };
-    for acct in accounts.flatten() {
+    let is_dir = |e: &std::fs::DirEntry| e.file_type().is_ok_and(|t| t.is_dir());
+    for acct in accounts.flatten().filter(is_dir) {
         let Ok(msgs) = std::fs::read_dir(acct.path()) else {
             continue;
         };
-        for m in msgs.flatten() {
+        for m in msgs.flatten().filter(is_dir) {
             let old = m
                 .metadata()
                 .and_then(|md| md.modified())
                 .map(|t| t < cutoff)
                 .unwrap_or(false);
             let ours = own_root || m.path().join(MARKER).is_file();
-            if old && ours && m.path().is_dir() && std::fs::remove_dir_all(m.path()).is_ok() {
+            if old && ours && std::fs::remove_dir_all(m.path()).is_ok() {
                 gone += 1;
             }
         }
@@ -714,6 +715,18 @@ mod tests {
         let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
         assert_eq!(prune(root.path(), later), 1);
         assert!(mine.join("2025.pdf").is_file() && !cache.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_does_not_follow_a_linked_account_folder() {
+        let (root, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let kept = other.path().join("m1");
+        make_cache_dir(&kept).unwrap();
+        std::os::unix::fs::symlink(other.path(), root.path().join("work")).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(prune(root.path(), later), 0);
+        assert!(kept.is_dir(), "a folder outside the cache is not swept");
     }
 
     #[test]
