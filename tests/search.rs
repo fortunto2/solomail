@@ -395,6 +395,33 @@ fn a_bulk_query_takes_me_only_when_every_account_searched_has_an_address() {
 }
 
 #[test]
+fn me_is_every_address_mail_was_sent_from_also_since_the_graph_was_built() {
+    let ix = Index::new(&[
+        ("m1", "me@mine.org", "ann@y.org", "Hello", &["SENT"]),
+        ("m2", "ann@y.org", "me@mine.org", "Hello", &["INBOX"]),
+    ]);
+    let mut st = ix.store();
+    let sql = "INSERT INTO accounts(account, email) VALUES ('rs', 'me@mine.org')";
+    st.db.execute(sql, []).unwrap();
+    solomail::graph::refresh(&mut st).unwrap();
+    // the first letter sent from an alias comes with the next sync
+    for (id, label) in [("m3", "SENT"), ("m4", "INBOX")] {
+        let m = Message {
+            id: id.into(),
+            thread_id: id.into(),
+            labels: vec![label.into()],
+            from: addresses("Alias@Other.org"),
+            to: addresses("ann@y.org"),
+            subject: "Hello".into(),
+            ..Default::default()
+        };
+        upsert(&st.db, "rs", &m).unwrap();
+    }
+    assert_eq!(ix.take("hello -from:me"), ["m2"]);
+    assert_eq!(ix.find("from:me"), ["m1", "m3", "m4"]);
+}
+
+#[test]
 fn a_bulk_query_drops_no_condition_it_cannot_read() {
     let ix = hello_box();
     for q in [

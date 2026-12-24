@@ -485,10 +485,14 @@ fn is_person(who: &str, email: &str, name: &str) -> bool {
             .is_some_and(|sub| sub.ends_with('.'))
 }
 
-/// The owner's own addresses, folded: the accounts', and those the graph saw mail sent from.
+/// The owner's own addresses, folded: the accounts', and those mail was sent from. Read from
+/// the mail itself: the graph's `own` table is only as new as the last `graph::refresh`, and
+/// `-from:me` would let through an alias first used since.
 fn own_addresses(db: &Connection) -> Result<HashSet<String>> {
     let mut st = db.prepare(
-        "SELECT email FROM own UNION SELECT email FROM accounts WHERE email IS NOT NULL",
+        "SELECT email FROM accounts WHERE email IS NOT NULL \
+         UNION SELECT a.email FROM messages m JOIN addrs a ON a.msg = m.rowid \
+         WHERE a.role = 'from' AND m.labels LIKE '% SENT %'",
     )?;
     let all = st.query_map([], |r| r.get::<_, String>(0))?;
     Ok(all
