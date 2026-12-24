@@ -273,7 +273,8 @@ fn one_account_that_fails_does_not_stop_the_others_and_mailroom_is_left_out() {
     assert!(d.run(&["all", "--yes"], tidy::apply_with).is_err());
     assert_eq!(d.calls(), ["archive rs/e"]);
     d.add("rs/f", "a@shop.example", "Sale", promo, 1);
-    let _ = d.run(&["--yes"], tidy::keep_with);
+    let e = d.run(&["--yes"], tidy::keep_with).unwrap_err();
+    assert!(e.to_string().contains("l2f"), "{e:#}");
     assert_eq!(d.calls(), ["archive rs/f"]);
 
     // One undo for the first command brings back both of its accounts.
@@ -375,4 +376,48 @@ fn a_no_and_a_window_nobody_answered_end_differently() {
         assert!(said.contains("gave no answer"), "{said}");
     }
     assert!(!d.dir.path().join("actions.jsonl").exists());
+}
+
+#[test]
+fn keep_reports_what_it_did_and_forgets_no_run() {
+    let d = Desk::new();
+    let read = |name: &str| std::fs::read_to_string(d.dir.path().join(name)).unwrap();
+    // people whose mail waits for no answer: the group `other`
+    let config = read("accounts.toml") + "[inbox]\nignore = [\"acme.org\"]\n";
+    std::fs::write(d.dir.path().join("accounts.toml"), config).unwrap();
+    d.add("rs/p1", "Ann <ann@acme.org>", "The boiler", &["INBOX"], 1);
+    d.add("rs/p2", "Bob <bob@acme.org>", "The roof", &["INBOX"], 2);
+    d.add("l2f/p3", "Eve <eve@acme.org>", "The door", &["INBOX"], 1);
+    d.add("l2f/p4", "Dan <dan@acme.org>", "The floor", &["INBOX"], 2);
+    d.mail.lock().unwrap().down.push("l2f".into());
+    let e = d.run(&["-n", "1", "--yes"], tidy::keep_with).unwrap_err();
+    assert!(e.to_string().contains("l2f"), "{e:#}");
+    let last: Value = serde_json::from_str(&read("keep-last.json")).unwrap();
+    let (l2f, rs) = (&last["accounts"][0], &last["accounts"][1]);
+    assert_eq!(
+        (&last["applied"], &l2f["applied"], &rs["applied"]),
+        (&false.into(), &false.into(), &true.into())
+    );
+    assert_eq!(
+        (&rs["archived"], &l2f["error"]),
+        (&1.into(), &"no connection".into())
+    );
+    assert_eq!(rs["people_archived"][0]["subject"], "The roof");
+
+    // The next run leaves nothing over; the first one can still be read.
+    d.mail.lock().unwrap().down.clear();
+    d.run(&["-n", "9", "--yes"], tidy::keep_with).unwrap();
+    assert!(!read("keep-last.json").contains("The roof"));
+    let runs: Vec<Value> = (read("keep.jsonl").lines())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(runs.len(), 4, "a line before each run and one after");
+    assert_eq!(
+        runs[0]["accounts"][1]["people_archived"][0]["subject"],
+        "The roof"
+    );
+    assert_eq!(
+        (&runs[0]["applied"], &runs[3]["applied"]),
+        (&false.into(), &true.into())
+    );
 }

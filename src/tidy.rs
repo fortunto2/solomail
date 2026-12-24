@@ -15,6 +15,9 @@ use crate::cli::{graph_store, pretty, s, who};
 use crate::google::Google;
 use crate::store::Store;
 
+mod keep;
+pub use keep::{keep, keep_report_path, keep_with};
+
 fn writer(account: &str) -> Result<Box<dyn GmailWrite>> {
     let acct = crate::pick(Some(account))?.remove(0);
     if acct.imap.is_some() {
@@ -398,98 +401,6 @@ fn unsubscribe_all(
     for t in &targets {
         if let Err(e) = unsubscribe_one(h, t, yes) {
             trouble.add(&t.sender, e);
-        }
-    }
-    Ok(())
-}
-
-/// Where `keep --yes` leaves its last report.
-pub fn keep_report_path() -> std::path::PathBuf {
-    crate::db_path().with_file_name("keep-last.json")
-}
-
-/// `solomail keep [-n MAX] [--yes]`: hold every inbox to the owner's rule (inbox::keep_plan).
-/// Without --yes it shows what would go; with it, archives (logged, `undo` reverses it).
-pub fn keep(a: &Args) -> Result<()> {
-    keep_with(a, &Hands::real())
-}
-
-pub fn keep_with(a: &Args, h: &Hands) -> Result<()> {
-    let max = a.num("limit", 10)?;
-    let mut store = Store::open(&crate::db_path())?;
-    let (mut kept, mut gone) = crate::inbox::keep_plan(&store.db, max)?;
-    let locked = read_only()?;
-    kept.retain(|i| !locked.contains(&i.account));
-    gone.retain(|(i, _)| !locked.contains(&i.account));
-    let mut groups: std::collections::BTreeMap<(&str, &str), usize> = Default::default();
-    for (it, g) in &gone {
-        *groups.entry((it.account.as_str(), *g)).or_default() += 1;
-    }
-    let mut accounts: Vec<&str> = kept.iter().map(|i| i.account.as_str()).collect();
-    accounts.extend(gone.iter().map(|(i, _)| i.account.as_str()));
-    accounts.sort();
-    accounts.dedup();
-    let report = {
-        let per: Vec<Value> = accounts
-            .iter()
-            .map(|acc| {
-                json!({
-                    "account": acc,
-                    "kept": kept.iter().filter(|i| i.account == *acc)
-                        .map(|i| json!({"id": i.id, "from": i.from, "subject": i.subject}))
-                        .collect::<Vec<_>>(),
-                    "important_archived": gone.iter().filter(|(i, g)| i.account == *acc && *g == "important")
-                        .map(|(i, _)| json!({"id": i.id, "from": i.from, "subject": i.subject}))
-                        .collect::<Vec<_>>(),
-                    "archive": groups.iter().filter(|((x, _), _)| x == acc)
-                        .map(|((_, g), n)| (g.to_string(), json!(n)))
-                        .collect::<serde_json::Map<_, _>>(),
-                })
-            })
-            .collect();
-        json!({"at": chrono::Utc::now().to_rfc3339(), "max": max, "accounts": per, "applied": a.on("yes")})
-    };
-    if a.on("yes") {
-        // the overflow of important mail is listed here for the daily report, never lost silently
-        std::fs::write(keep_report_path(), pretty(&report))?;
-    }
-    if a.on("json") {
-        println!("{}", pretty(&report));
-    } else {
-        for acc in &accounts {
-            let k: Vec<&crate::inbox::Item> = kept.iter().filter(|i| i.account == *acc).collect();
-            let g: Vec<String> = groups
-                .iter()
-                .filter(|((x, _), _)| x == acc)
-                .map(|((_, g), n)| format!("{g} {n}"))
-                .collect();
-            println!("── {acc}: keep {}, archive {}", k.len(), g.join(", "));
-            for i in k {
-                println!("  {}  \"{}\"", i.from, i.subject);
-            }
-        }
-    }
-    let picks: Vec<Pick> = gone
-        .iter()
-        .map(|(i, _)| Pick {
-            account: i.account.clone(),
-            id: i.id.clone(),
-            from: i.from.clone(),
-            subject: i.subject.clone(),
-            date: String::new(),
-        })
-        .collect();
-    if a.on("json") && !a.on("yes") {
-        return Ok(());
-    }
-    // one account that cannot be written (no write token, IMAP down) does not stop the rest
-    let mut by: std::collections::BTreeMap<String, Vec<Pick>> = Default::default();
-    for p in picks {
-        by.entry(p.account.clone()).or_default().push(p);
-    }
-    for (acc, list) in by {
-        if let Err(e) = act_on(h, &mut store, &list, Action::Archive, a.on("yes")) {
-            eprintln!("{acc}: {e:#}");
         }
     }
     Ok(())

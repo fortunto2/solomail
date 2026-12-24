@@ -96,6 +96,16 @@ pub struct Pick {
 }
 
 impl Pick {
+    pub fn from_item(i: &crate::inbox::Item) -> Self {
+        Self {
+            account: i.account.clone(),
+            id: i.id.clone(),
+            from: i.from.clone(),
+            subject: i.subject.clone(),
+            date: iso(i.date_ms),
+        }
+    }
+
     pub fn from_hit(h: &Value) -> Self {
         let s = |k: &str| h[k].as_str().unwrap_or("").to_string();
         Self {
