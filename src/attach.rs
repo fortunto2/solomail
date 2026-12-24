@@ -178,6 +178,9 @@ pub fn save_original(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf> {
 /// Fetched attachments are a cache: kept this long after their folder was last written, then
 /// removed by the next fetch. An original that matters is copied out with `--out`.
 pub const KEEP_DAYS: u64 = 14;
+/// Written into each cache folder solomail makes: only a folder holding it is ever swept, so
+/// `SOLOMAIL_ATTACHMENTS` may point at a folder with other things in it.
+const MARKER: &str = ".solomail-cache";
 
 /// The cache root: `SOLOMAIL_ATTACHMENTS`, else the OS cache folder (`~/Library/Caches` on
 /// macOS, `$XDG_CACHE_HOME` or `~/.cache` elsewhere) + `solomail/attachments`.
@@ -185,6 +188,11 @@ pub fn cache_root() -> PathBuf {
     if let Some(p) = std::env::var_os("SOLOMAIL_ATTACHMENTS").filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
+    os_cache()
+}
+
+/// The cache folder when none is configured: nobody else writes there.
+fn os_cache() -> PathBuf {
     let base = if cfg!(target_os = "macos") {
         home().join("Library").join("Caches")
     } else {
@@ -203,10 +211,25 @@ pub fn default_dir(account: &str, message_id: &str) -> PathBuf {
         .join(safe_name(message_id))
 }
 
-/// Remove message folders under `root/<account>/` last written before `cutoff`; returns how
-/// many went. Errors are skipped: a cache sweep must never fail the fetch it runs before.
+/// Make a cache folder for one message, marked as solomail's own. A folder that was already
+/// there without the mark stays unmarked: it may be someone else's.
+fn make_cache_dir(dir: &Path) -> Result<()> {
+    if let Some(up) = dir.parent() {
+        std::fs::create_dir_all(up).with_context(|| format!("create {}", up.display()))?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => Ok(std::fs::write(dir.join(MARKER), b"")?),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("create {}", dir.display())),
+    }
+}
+
+/// Remove message folders under `root/<account>/` last written before `cutoff` that solomail
+/// made (marked, or in its own OS cache, where older versions left no mark); returns how many
+/// went. Errors are skipped: a cache sweep must never fail the fetch it runs before.
 pub fn prune(root: &Path, cutoff: std::time::SystemTime) -> usize {
     let mut gone = 0;
+    let own_root = root == os_cache();
     let Ok(accounts) = std::fs::read_dir(root) else {
         return 0;
     };
@@ -220,7 +243,8 @@ pub fn prune(root: &Path, cutoff: std::time::SystemTime) -> usize {
                 .and_then(|md| md.modified())
                 .map(|t| t < cutoff)
                 .unwrap_or(false);
-            if old && m.path().is_dir() && std::fs::remove_dir_all(m.path()).is_ok() {
+            let ours = own_root || m.path().join(MARKER).is_file();
+            if old && ours && m.path().is_dir() && std::fs::remove_dir_all(m.path()).is_ok() {
                 gone += 1;
             }
         }
@@ -594,7 +618,9 @@ pub fn run(
             if let Some(cutoff) = std::time::SystemTime::now().checked_sub(keep) {
                 prune(&cache_root(), cutoff);
             }
-            default_dir(&acct.name, message_id)
+            let dir = default_dir(&acct.name, message_id);
+            make_cache_dir(&dir)?;
+            dir
         }
     };
     let mut o = process(att, &bytes, &dir, full)?;
@@ -661,8 +687,8 @@ mod tests {
     fn prune_removes_only_message_folders_older_than_the_cutoff() {
         let root = std::env::temp_dir().join(format!("solomail-prune-{}", std::process::id()));
         let (old, new) = (root.join("rs").join("old"), root.join("rs").join("new"));
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::create_dir_all(&new).unwrap();
+        make_cache_dir(&old).unwrap();
+        make_cache_dir(&new).unwrap();
         std::fs::write(old.join("a.png"), b"x").unwrap();
         let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
         std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -671,6 +697,19 @@ mod tests {
         assert_eq!(prune(&root, cutoff), 1);
         assert!(!old.exists() && new.exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn prune_leaves_folders_solomail_did_not_make() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, cache) = (root.path().join("work/taxes"), root.path().join("work/m1"));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("2025.pdf"), b"x").unwrap();
+        make_cache_dir(&mine).unwrap();
+        make_cache_dir(&cache).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        assert_eq!(prune(root.path(), later), 1);
+        assert!(mine.join("2025.pdf").is_file() && !cache.exists());
     }
 
     #[test]
