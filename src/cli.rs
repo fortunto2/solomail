@@ -222,21 +222,19 @@ fn sync_cmd(a: &Args) -> Result<()> {
         rate: a.val("rate").map(str::parse).transpose()?,
     };
     let mut store = Store::open(&super::db_path())?;
-    let (mut reports, mut failed) = (Vec::new(), Vec::new());
-    let (mut busy, mut _locks) = (Vec::new(), Vec::new());
+    let (mut reports, mut failed, mut busy) = (vec![], vec![], vec![]);
     // reading older mail's headers shares one budget across every account of the run
     let mut budget = std::time::Duration::from_secs(a.num("backfill", 10)? as u64);
     for acct in super::pick(a.val("account"))? {
-        // One sync per account at a time: a scheduled run that finds the first
-        // import still going skips that account instead of fetching the same queue.
-        match lock(&acct.name)? {
-            Some(f) => _locks.push(f),
-            None => {
-                eprintln!("{}: another sync is running, skipped", acct.name);
-                busy.push(acct.name.clone());
+        // One sync per account at a time: a scheduled run that finds the first import still
+        // going skips the account. Let go when this account is done, not when the run is.
+        let _held = match lock(&acct.name)? {
+            Ok(f) => f,
+            Err(secs) => {
+                taken(&store, &acct.name, secs, &mut busy, &mut failed)?;
                 continue;
             }
-        }
+        };
         if let Some(url) = &acct.mailroom {
             let t = std::time::Instant::now();
             let r = crate::mailroom::Api::connect(&acct.name, url)
@@ -245,16 +243,17 @@ fn sync_cmd(a: &Args) -> Result<()> {
                 Ok(r) => {
                     if !a.on("json") {
                         println!(
-                            "{}: mailroom {} — {} fetched, {} failed ({:.1}s)",
+                            "{}: mailroom {} — {} fetched, {} failed, {} queued ({:.1}s)",
                             acct.name,
                             r.mode,
                             r.fetched,
                             r.failed,
+                            r.pending,
                             t.elapsed().as_secs_f64()
                         );
                     }
                     reports.push(json!({"account": acct.name, "mode": r.mode, "fetched": r.fetched,
-                        "relabeled": 0, "deleted": 0, "failed": r.failed, "pending": 0, "mailroom": url}));
+                        "relabeled": 0, "deleted": 0, "failed": r.failed, "pending": r.pending, "mailroom": url}));
                 }
                 Err(e) => {
                     eprintln!("{}: sync failed: {e:#}", acct.name);
@@ -268,9 +267,9 @@ fn sync_cmd(a: &Args) -> Result<()> {
             let user = acct.email.clone().unwrap_or_default();
             let r =
                 crate::imap::Server::connect(host, &user, &acct.name, None).and_then(|mut api| {
-                    let r = crate::imap::sync(&mut store, &acct.name, &user, &mut api);
-                    api.logout();
-                    r
+                    // a server that stopped answering would not answer a goodbye either
+                    crate::imap::sync(&mut store, &acct.name, &user, &mut api)
+                        .inspect(|_| api.logout())
                 });
             match r {
                 Ok(r) => {
@@ -329,9 +328,6 @@ fn sync_cmd(a: &Args) -> Result<()> {
                     eprintln!("{}: list backfill: {e:#}", acct.name);
                 }
                 budget = budget.saturating_sub(began.elapsed());
-                if let Err(e) = crate::store::check_keys(&store.db, 50) {
-                    eprintln!("{}: DKIM key check: {e:#}", acct.name);
-                }
                 if !a.on("json") {
                     println!(
                         "{}: {} — {} fetched, {} relabeled, {} deleted, {} failed, {} queued ({:.1}s)",
@@ -357,6 +353,10 @@ fn sync_cmd(a: &Args) -> Result<()> {
             }
         }
     }
+    // Signing keys belong to senders, not to accounts: once a run.
+    if let Err(e) = crate::store::check_keys(&store.db, 50) {
+        eprintln!("DKIM key check: {e:#}");
+    }
     // The people graph follows the index; a no-op when nothing changed.
     let t = std::time::Instant::now();
     if super::graph::refresh(&mut store)? && !a.on("json") {
@@ -378,16 +378,54 @@ fn sync_cmd(a: &Args) -> Result<()> {
     Ok(())
 }
 
-/// An exclusive lock on `sync-<account>.lock` next to the index, held while the
-/// file stays open; None when another process holds it.
-fn lock(account: &str) -> Result<Option<std::fs::File>> {
+/// Seconds after which a sync still holding an account's lock is a fault to report. A first
+/// import, which may take hours, is not held to it.
+const STUCK: i64 = 3600;
+
+/// Another sync has held the account for `secs`: say so, and whether it is `busy` or `failed`.
+fn taken(
+    store: &Store,
+    account: &str,
+    secs: i64,
+    busy: &mut Vec<String>,
+    failed: &mut Vec<String>,
+) -> Result<()> {
+    if secs > STUCK && store.state(account)?.full_done {
+        let min = secs / 60;
+        eprintln!("{account}: another sync has held it for {min} min and looks stuck; not synced");
+        failed.push(account.to_string());
+    } else {
+        eprintln!("{account}: another sync is running, skipped");
+        busy.push(account.to_string());
+    }
+    Ok(())
+}
+
+/// An exclusive lock on `sync-<account>.lock` next to the index, held while the file stays
+/// open; the file says since when. The inner error: another process holds it, for so many
+/// seconds (0 when the file does not say).
+fn lock(account: &str) -> Result<std::result::Result<std::fs::File, i64>> {
+    use std::io::Write;
     let db = super::db_path();
     let dir = db.parent().unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir)?;
-    let f = std::fs::File::create(dir.join(format!("sync-{account}.lock")))?;
+    let path = dir.join(format!("sync-{account}.lock"));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    let now = chrono::Utc::now().timestamp();
     match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Ok(()) => {
+            f.set_len(0)?;
+            write!(f, "{now}")?;
+            Ok(Ok(f))
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let since = std::fs::read_to_string(&path)?.trim().parse();
+            Ok(Err(since.map_or(0, |t: i64| now - t)))
+        }
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }

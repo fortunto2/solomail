@@ -11,9 +11,10 @@
 //! first Message-ID it refers to; its folder and flags become the labels the
 //! search operators already know (INBOX, SENT, DRAFT, UNREAD, STARRED).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
@@ -26,6 +27,13 @@ pub const KEYCHAIN_SERVICE: &str = "solomail-imap";
 
 /// Messages per UID FETCH of whole bodies.
 const FETCH_BATCH: usize = 50;
+
+/// How long the connection, TLS and the greeting may take together.
+const CONNECT: Duration = Duration::from_secs(30);
+
+/// How long a server may stay silent while it owes an answer. Listing the flags of a large
+/// folder takes it a while to begin.
+const SILENCE: Duration = Duration::from_secs(120);
 
 /// One folder as the server lists it.
 #[derive(Debug, Clone)]
@@ -48,19 +56,40 @@ pub trait Mailbox {
 }
 
 /// The labels a folder gives its messages, Gmail's names where Gmail has one.
-/// Spam and trash come out as SPAM and TRASH, which the index leaves out.
+/// Spam and trash come out as SPAM and TRASH, which the index leaves out. Sent is any name that
+/// begins with that word ("sent-mail", "Sent Items"), so "Sentry" is not; the others are whole
+/// names, so "Deleted projects" is not the trash.
 pub fn folder_labels(f: &Folder) -> Vec<String> {
     let special = f.special.as_deref().unwrap_or("").to_ascii_lowercase();
     let name = f.name.to_ascii_lowercase();
+    let is = |names: &[&str]| names.contains(&name.as_str());
+    let sent = name
+        .strip_prefix("sent")
+        .is_some_and(|rest| !rest.starts_with(char::is_alphabetic));
     let label = match () {
         _ if name == "inbox" => "INBOX",
-        _ if special == "\\sent" || name.starts_with("sent") => "SENT",
-        _ if special == "\\drafts" || name == "drafts" => "DRAFT",
-        _ if special == "\\junk" || name == "junk" || name == "spam" => "SPAM",
-        _ if special == "\\trash" || name.starts_with("deleted") || name == "trash" => "TRASH",
-        _ => return vec![f.name.clone()],
+        _ if special == "\\sent" || sent => "SENT",
+        _ if special == "\\drafts" || is(&["drafts"]) => "DRAFT",
+        _ if special == "\\junk" || is(&["junk", "spam"]) => "SPAM",
+        _ if special == "\\trash"
+            || is(&["trash", "deleted", "deleted messages", "deleted items"]) =>
+        {
+            "TRASH"
+        }
+        _ => return vec![label_id(&f.name)],
     };
     vec![label.to_string()]
+}
+
+/// A folder's label: its name when that is one word. The index keeps labels as words in one
+/// field, where "Old Inbox" would also be INBOX, so such a folder gets a one-word id, and `sync`
+/// records its name for it, as Gmail's user labels have theirs.
+fn label_id(folder: &str) -> String {
+    let words: Vec<&str> = folder.split_whitespace().collect();
+    match words[..] {
+        [w] if w == folder => w.to_string(),
+        _ => format!("folder:{}", words.join("_")),
+    }
 }
 
 /// Folders worth indexing: not `\All` (a copy of everything, as Gmail's All Mail),
@@ -264,6 +293,9 @@ pub fn sync(
         if excluded(&base) {
             continue;
         }
+        if base[0].starts_with("folder:") {
+            store.put_labels(account, &[(base[0].clone(), folder.name.clone())])?;
+        }
         let (validity, uids) = api
             .uids(&folder.name)
             .with_context(|| format!("listing {}", folder.name))?;
@@ -313,6 +345,10 @@ pub fn sync(
             let labels: HashMap<u32, &Vec<String>> = chunk.iter().map(|(u, l)| (*u, l)).collect();
             let got = match api.fetch(&folder.name, &want) {
                 Ok(g) => g,
+                // Every further batch would wait out the same silence; the next run goes on.
+                Err(e) if connection_lost(&e) => {
+                    return Err(e.context(format!("fetching {}", folder.name)));
+                }
                 Err(e) => {
                     eprintln!("{account}: fetching {} failed: {e:#}", folder.name);
                     report.failed += want.len();
@@ -379,6 +415,39 @@ pub fn set_password(account: &str, password: &str) -> Result<()> {
     )
 }
 
+/// Whether this error means the connection is of no more use.
+fn connection_lost(e: &anyhow::Error) -> bool {
+    use imap::Error as E;
+    matches!(
+        e.downcast_ref(),
+        Some(E::Io(_) | E::ConnectionLost | E::Bye(_) | E::TagMismatch(_))
+    )
+}
+
+/// A connection that gives up: on connecting after `connect`, on any answer after `silence`.
+/// The crate opens its own socket and offers no timeout for it, so that part runs on a thread
+/// that is left behind when it is late.
+fn open(
+    host: &str,
+    port: u16,
+    mode: imap::ConnectionMode,
+    connect: Duration,
+    silence: Duration,
+) -> Result<imap::Client<imap::Connection>> {
+    use imap::extensions::idle::SetReadTimeout;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let builder = imap::ClientBuilder::new(host.to_string(), port)
+        .mode(mode)
+        .tls_kind(imap::TlsKind::Rust);
+    std::thread::spawn(move || tx.send(builder.connect()));
+    let client = rx
+        .recv_timeout(connect)
+        .with_context(|| format!("no answer in {} s", connect.as_secs()))??;
+    let mut stream = client.into_inner()?;
+    stream.set_read_timeout(Some(silence))?;
+    Ok(imap::Client::new(stream))
+}
+
 impl Server {
     /// Sign in over TLS on port 993 with `password`, or the stored one.
     pub fn connect(host: &str, user: &str, account: &str, password: Option<&str>) -> Result<Self> {
@@ -394,13 +463,11 @@ impl Server {
                 &stored
             }
         };
-        let client = imap::ClientBuilder::new(host, 993)
-            .tls_kind(imap::TlsKind::Rust)
-            .connect()
+        let client = open(host, 993, imap::ConnectionMode::Tls, CONNECT, SILENCE)
             .with_context(|| format!("connecting to {host}:993"))?;
         let session = client
             .login(user, pass)
-            .map_err(|(e, _)| anyhow::anyhow!("{host}: sign-in as {user} refused: {e}"))?;
+            .map_err(|(e, _)| anyhow!("{host}: sign-in as {user} refused: {e}"))?;
         Ok(Self { session })
     }
 
@@ -506,12 +573,16 @@ pub fn uid_set(s: &str) -> Option<Vec<u32>> {
     Some(out)
 }
 
-/// The named header fields of a raw header block, unfolded, in order.
+/// The named header fields of a raw message or header block, unfolded, in order. The first
+/// blank line ends the headers: what the body says is not a header.
 pub fn header_fields(raw: &[u8], names: &[&str]) -> Vec<(String, String)> {
     let text = String::from_utf8_lossy(raw);
     let mut out: Vec<(String, String)> = Vec::new();
     let mut current: Option<(String, String)> = None;
     for line in text.split("\r\n").flat_map(|l| l.split('\n')) {
+        if line.is_empty() {
+            break;
+        }
         if line.starts_with([' ', '\t']) {
             if let Some((_, v)) = current.as_mut() {
                 v.push(' ');
@@ -535,6 +606,55 @@ fn quoted(folder: &str) -> String {
     format!("\"{}\"", folder.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// The messages of one folder a change is about, by the UIDs the index has for them.
+struct Placed {
+    validity: u32,
+    uids: BTreeMap<u32, String>,
+}
+
+impl Placed {
+    fn set(&self) -> String {
+        let uids: Vec<String> = self.uids.keys().map(u32::to_string).collect();
+        uids.join(",")
+    }
+}
+
+/// Where the index has these messages, by folder. Unknown ids are left out.
+fn placed(
+    db: &rusqlite::Connection,
+    account: &str,
+    ids: &[String],
+) -> Result<BTreeMap<String, Placed>> {
+    let mut out: BTreeMap<String, Placed> = BTreeMap::new();
+    for id in ids {
+        if let Some((folder, validity, uid)) = location(db, account, id)? {
+            let uids = BTreeMap::new();
+            let at = out
+                .entry(folder.clone())
+                .or_insert(Placed { validity, uids });
+            if at.validity != validity {
+                return Err(renumbered(&folder));
+            }
+            at.uids.insert(uid, id.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn renumbered(folder: &str) -> anyhow::Error {
+    anyhow!(
+        "the server renumbered folder {folder}; nothing changed in it, run `solomail sync` first"
+    )
+}
+
+/// Under another UIDVALIDITY the UIDs the index holds name other letters.
+fn still_numbered(folder: &str, validity: u32, now: &imap::types::Mailbox) -> Result<()> {
+    if now.uid_validity.unwrap_or(0) != validity {
+        return Err(renumbered(folder));
+    }
+    Ok(())
+}
+
 /// The write side for an IMAP box, behind the same trait as Gmail's: archive is a
 /// move to the Archive folder, trash a move to the trash folder (the server's own
 /// 30 days apply), undo a move back to INBOX. A move is UID COPY, \Deleted and UID
@@ -544,13 +664,22 @@ pub struct Writer {
     inner: std::sync::Mutex<(Server, Store)>,
     archive: String,
     trash: String,
+    /// Without UIDPLUS a server neither says which letters a COPY took nor expunges by UID, so
+    /// a move could not tell a letter moved from one that was gone. Reading does not need it.
+    uidplus: bool,
 }
 
 impl Writer {
     pub fn connect(acct: &crate::Account) -> Result<Self> {
         let host = acct.imap.as_deref().context("not an IMAP account")?;
         let user = acct.email.clone().unwrap_or_default();
-        let mut server = Server::connect(host, &user, &acct.name, None)?;
+        let server = Server::connect(host, &user, &acct.name, None)?;
+        Self::over(server, Store::open(&crate::db_path())?, &acct.name)
+    }
+
+    /// A writer over a signed-in server and the index.
+    fn over(mut server: Server, store: Store, account: &str) -> Result<Self> {
+        let uidplus = server.session.capabilities()?.has_str("UIDPLUS");
         let folders = server.folders()?;
         let find = |special: &str, names: &[&str]| -> Option<String> {
             folders
@@ -567,71 +696,113 @@ impl Writer {
             find("\\Archive", &["Archive"]).context("the server has no Archive folder")?;
         let trash = find("\\Trash", &["Deleted Messages", "Trash"])
             .context("the server has no trash folder")?;
-        let store = Store::open(&crate::db_path())?;
         Ok(Self {
-            account: acct.name.clone(),
+            account: account.to_string(),
             inner: std::sync::Mutex::new((server, store)),
             archive,
             trash,
+            uidplus,
         })
     }
 
-    /// Move these messages to `dest`, wherever each is now. Unknown ids are skipped;
-    /// returns the ids moved.
+    /// Archive all of these or none. `modify` cannot tell its caller which letters moved, and
+    /// the caller logs and relabels every one it named, so a letter that is no longer where the
+    /// index has it (moved on the phone) stops the change before it begins.
+    fn archive_all(&self, ids: &[String]) -> Result<()> {
+        let mut to_move = 0;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (server, store) = &mut *guard;
+            let by_folder = placed(&store.db, &self.account, ids)?;
+            let mut gone: HashSet<&String> = ids.iter().collect();
+            for (folder, at) in &by_folder {
+                if *folder == self.archive {
+                    for id in at.uids.values() {
+                        gone.remove(id);
+                    }
+                    continue;
+                }
+                still_numbered(folder, at.validity, &server.session.examine(folder)?)?;
+                let there = server.session.uid_search(format!("UID {}", at.set()))?;
+                for (_, id) in at.uids.iter().filter(|(uid, _)| there.contains(uid)) {
+                    gone.remove(id);
+                }
+                to_move += at.uids.len();
+            }
+            if !gone.is_empty() {
+                bail!(
+                    "{}: {} of {} letters are no longer where the index has them; nothing \
+                     archived, run `solomail sync` first",
+                    self.account,
+                    gone.len(),
+                    ids.len()
+                );
+            }
+        }
+        let moved = self.move_to(ids, &self.archive)?.len();
+        if moved == 0 && to_move > 0 {
+            bail!(
+                "{}: the server did not say which letters it copied to {}; none left its folder",
+                self.account,
+                self.archive
+            );
+        }
+        if moved < to_move {
+            // Gone in the moment between the look and the copy.
+            eprintln!(
+                "{}: only {moved} of {to_move} letters were archived; run `solomail sync`",
+                self.account
+            );
+        }
+        Ok(())
+    }
+
+    /// Move these messages to `dest`, wherever each is now. Returns the ids moved: unknown ids
+    /// and those no longer in their folder are left out, and stay as they are in the index.
     fn move_to(&self, ids: &[String], dest: &str) -> Result<Vec<String>> {
+        if !self.uidplus {
+            bail!("the IMAP server has no UIDPLUS: solomail cannot move mail there safely");
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (server, store) = &mut *guard;
-        let mut by_folder: HashMap<String, Vec<(u32, String)>> = HashMap::new();
-        for id in ids {
-            if let Some((folder, _, uid)) = location(&store.db, &self.account, id)?
-                && folder != dest
-            {
-                by_folder.entry(folder).or_default().push((uid, id.clone()));
+        let mut by_folder = placed(&store.db, &self.account, ids)?;
+        by_folder.remove(dest);
+        let s = &mut server.session;
+        // All folders before the first change: a stop half-way would leave some mail moved.
+        if by_folder.len() > 1 {
+            for (folder, at) in &by_folder {
+                still_numbered(folder, at.validity, &s.examine(folder)?)?;
             }
         }
         let mut moved = Vec::new();
-        for (folder, items) in by_folder {
-            let s = &mut server.session;
-            s.select(&folder)?;
-            let set: Vec<String> = items.iter().map(|(u, _)| u.to_string()).collect();
+        for (folder, at) in by_folder {
+            still_numbered(&folder, at.validity, &s.select(&folder)?)?;
+            let (data, _) = s.run(format!("UID COPY {} {}", at.set(), quoted(dest)))?;
+            // A UID that is gone is not an error to COPY; COPYUID names those that were there.
+            let Some((validity, pairs)) = copyuid(&String::from_utf8_lossy(&data)) else {
+                continue;
+            };
+            let set: Vec<String> = pairs.iter().map(|(from, _)| from.to_string()).collect();
             let set = set.join(",");
-            let (data, _) = s.run(format!("UID COPY {set} {}", quoted(dest)))?;
-            let pairs = copyuid(&String::from_utf8_lossy(&data));
             s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)")?;
             s.uid_expunge(&set)?;
-            let by_uid: HashMap<u32, &String> = items.iter().map(|(u, id)| (*u, id)).collect();
-            match pairs {
-                Some((validity, pairs)) => {
-                    for (from, to) in pairs {
-                        if let Some(id) = by_uid.get(&from) {
-                            locate(&store.db, &self.account, id, dest, validity, to)?;
-                        }
-                    }
-                    // The folder's label follows at once, as the next sync would set it.
-                    let label = |name: &str| {
-                        folder_labels(&Folder {
-                            name: name.into(),
-                            special: None,
-                        })
-                    };
-                    let (old, new) = (label(&folder), label(dest));
-                    for (_, id) in &items {
-                        let remove: Vec<&str> = old.iter().map(String::as_str).collect();
-                        let add: Vec<&str> = new.iter().map(String::as_str).collect();
-                        crate::act::relabel_local(&store.db, &self.account, id, &add, &remove)?;
-                    }
-                }
-                // No COPYUID: the next sync finds them under new ids.
-                None => {
-                    for (_, id) in &items {
-                        store.db.execute(
-                            "DELETE FROM imap_uids WHERE account = ? AND id = ?",
-                            params![self.account, id],
-                        )?;
-                    }
+            // The folder's label follows at once, as the next sync would set it.
+            let label = |name: &str| {
+                folder_labels(&Folder {
+                    name: name.into(),
+                    special: None,
+                })
+            };
+            let (old, new) = (label(&folder), label(dest));
+            let remove: Vec<&str> = old.iter().map(String::as_str).collect();
+            let add: Vec<&str> = new.iter().map(String::as_str).collect();
+            for (from, to) in pairs {
+                if let Some(id) = at.uids.get(&from) {
+                    locate(&store.db, &self.account, id, dest, validity, to)?;
+                    crate::act::relabel_local(&store.db, &self.account, id, &add, &remove)?;
+                    moved.push(id.clone());
                 }
             }
-            moved.extend(items.into_iter().map(|(_, id)| id));
         }
         Ok(moved)
     }
@@ -639,17 +810,11 @@ impl Writer {
     fn flag(&self, ids: &[String], op: &str) -> Result<()> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (server, store) = &mut *guard;
-        let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
-        for id in ids {
-            if let Some((folder, _, uid)) = location(&store.db, &self.account, id)? {
-                by_folder.entry(folder).or_default().push(uid.to_string());
-            }
-        }
-        for (folder, uids) in by_folder {
-            server.session.select(&folder)?;
+        for (folder, at) in placed(&store.db, &self.account, ids)? {
+            still_numbered(&folder, at.validity, &server.session.select(&folder)?)?;
             server
                 .session
-                .uid_store(uids.join(","), format!("{op}FLAGS.SILENT (\\Seen)"))?;
+                .uid_store(at.set(), format!("{op}FLAGS.SILENT (\\Seen)"))?;
         }
         Ok(())
     }
@@ -663,7 +828,7 @@ impl crate::act::GmailWrite for Writer {
             }
         }
         if remove.contains(&"INBOX") {
-            self.move_to(ids, &self.archive)?;
+            self.archive_all(ids)?;
         } else if add.contains(&"INBOX") {
             self.move_to(ids, "INBOX")?;
         }
@@ -686,13 +851,13 @@ impl crate::act::GmailWrite for Writer {
     fn headers(&self, id: &str, names: &[&str]) -> Result<Vec<(String, String)>> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (server, store) = &mut *guard;
-        let Some((folder, _, uid)) = location(&store.db, &self.account, id)? else {
+        let Some((folder, validity, uid)) = location(&store.db, &self.account, id)? else {
             bail!(
                 "{}: {id} is not where the index last saw it; sync first",
                 self.account
             );
         };
-        server.session.examine(&folder)?;
+        still_numbered(&folder, validity, &server.session.examine(&folder)?)?;
         let f = server
             .session
             .uid_fetch(uid.to_string(), "BODY.PEEK[HEADER]")?;
@@ -716,236 +881,5 @@ pub fn login(host: &str, user: &str, account: &str, password: &str) -> Result<()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const REPLY: &[u8] = b"From: =?UTF-8?B?0JDQvdC90LA=?= <Anna@Example.com>\r\n\
-To: me@icloud.com\r\n\
-Subject: Re: =?UTF-8?Q?=D0=B4=D0=BE=D0=B3=D0=BE=D0=B2=D0=BE=D1=80?=\r\n\
-Date: Tue, 1 Dec 2026 10:00:00 +0000\r\n\
-Message-ID: <b@x>\r\n\
-In-Reply-To: <a@x>\r\n\
-References: <a@x>\r\n\
-MIME-Version: 1.0\r\n\
-Content-Type: multipart/mixed; boundary=\"B\"\r\n\
-\r\n\
---B\r\n\
-Content-Type: text/html; charset=utf-8\r\n\
-\r\n\
-<p>Signed &amp; attached</p>\r\n\
---B\r\n\
-Content-Type: application/pdf; name=\"contract.pdf\"\r\n\
-Content-Disposition: attachment; filename=\"contract.pdf\"\r\n\
-Content-Transfer-Encoding: base64\r\n\
-\r\n\
-JVBERi0=\r\n\
---B--\r\n";
-
-    const FIRST: &[u8] = b"From: me@icloud.com\r\nTo: anna@example.com\r\nSubject: contract\r\n\
-Message-ID: <a@x>\r\nDate: Mon, 30 Nov 2026 09:00:00 +0000\r\n\r\nPlease sign.\r\n";
-
-    #[test]
-    fn a_raw_message_becomes_a_row_in_the_thread_it_answers() {
-        let m = message("icloud", "id1".into(), REPLY, 0);
-        assert_eq!(m.subject, "Re: договор");
-        assert_eq!(
-            m.from,
-            vec![Addr {
-                name: "Анна".into(),
-                email: "anna@example.com".into()
-            }]
-        );
-        assert_eq!(m.body.trim(), "Signed & attached");
-        assert_eq!(m.attachments, ["contract.pdf"]);
-        assert_eq!(
-            m.date_ms, 1_796_119_200_000,
-            "the Date header without INTERNALDATE"
-        );
-        let first = message("icloud", "id0".into(), FIRST, 5);
-        assert_eq!(first.date_ms, 5, "INTERNALDATE wins");
-        assert_eq!(
-            m.thread_id, first.thread_id,
-            "reply and original share a thread"
-        );
-        let other = message("icloud", "id2".into(), b"Subject: x\r\n\r\nno ids", 0);
-        assert_eq!(other.thread_id, "id2");
-    }
-
-    #[test]
-    fn folders_and_flags_map_to_the_labels_search_knows() {
-        let f = |name: &str, special: Option<&str>| {
-            folder_labels(&Folder {
-                name: name.into(),
-                special: special.map(String::from),
-            })
-        };
-        assert_eq!(f("INBOX", None), ["INBOX"]);
-        assert_eq!(f("Sent Messages", None), ["SENT"]);
-        assert_eq!(f("Junk", Some("\\Junk")), ["SPAM"]);
-        assert_eq!(f("Deleted Messages", None), ["TRASH"]);
-        assert_eq!(f("Archive", Some("\\Archive")), ["Archive"]);
-        assert_eq!(flag_labels(&["\\Flagged".into()]), ["UNREAD", "STARRED"]);
-        assert!(flag_labels(&["\\Seen".into()]).is_empty());
-    }
-
-    /// A server in memory: folder -> (uidvalidity, uid -> (flags, raw)).
-    type Stored = (u32, Vec<String>, Vec<u8>);
-
-    struct Fake {
-        boxes: Vec<(Folder, u32, Vec<Stored>)>,
-        fetched: usize,
-    }
-
-    impl Mailbox for Fake {
-        fn folders(&mut self) -> Result<Vec<Folder>> {
-            Ok(self.boxes.iter().map(|b| b.0.clone()).collect())
-        }
-        fn uids(&mut self, folder: &str) -> Result<Listing> {
-            let b = self.boxes.iter().find(|b| b.0.name == folder).unwrap();
-            Ok((b.1, b.2.iter().map(|(u, f, _)| (*u, f.clone())).collect()))
-        }
-        fn fetch(&mut self, folder: &str, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>, i64)>> {
-            let b = self.boxes.iter().find(|b| b.0.name == folder).unwrap();
-            let out: Vec<_> =
-                b.2.iter()
-                    .filter(|(u, _, _)| uids.contains(u))
-                    .map(|(u, _, raw)| (*u, raw.clone(), 1000))
-                    .collect();
-            self.fetched += out.len();
-            Ok(out)
-        }
-    }
-
-    fn folder(name: &str, special: Option<&str>) -> Folder {
-        Folder {
-            name: name.into(),
-            special: special.map(String::from),
-        }
-    }
-
-    #[test]
-    fn sync_fetches_new_relabels_changed_drops_gone_and_skips_junk() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&dir.path().join("m.db")).unwrap();
-        let mut api = Fake {
-            fetched: 0,
-            boxes: vec![
-                (folder("INBOX", None), 7, vec![(1, vec![], REPLY.to_vec())]),
-                (
-                    folder("Sent Messages", Some("\\Sent")),
-                    7,
-                    vec![(1, vec!["\\Seen".into()], FIRST.to_vec())],
-                ),
-                (
-                    folder("Junk", Some("\\Junk")),
-                    7,
-                    vec![(1, vec![], FIRST.to_vec())],
-                ),
-                (folder("Notes", None), 7, vec![(1, vec![], FIRST.to_vec())]),
-            ],
-        };
-        let r = sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
-        assert_eq!((r.mode, r.fetched, r.deleted), ("full", 2, 0));
-        let hits =
-            crate::search_at(&dir.path().join("m.db"), "договор is:unread", None, 10).unwrap();
-        assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0]["account"], "icloud");
-        assert!(
-            crate::search_at(&dir.path().join("m.db"), "in:sent contract", None, 10)
-                .unwrap()
-                .len()
-                == 1
-        );
-
-        // Read on the phone, the sent copy deleted: nothing fetched again.
-        api.boxes[0].2[0].1 = vec!["\\Seen".into()];
-        api.boxes[1].2.clear();
-        let r = sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
-        assert_eq!(
-            (r.mode, r.fetched, r.relabeled, r.deleted),
-            ("incremental", 0, 1, 1)
-        );
-        assert_eq!(api.fetched, 2);
-        assert!(
-            crate::search_at(&dir.path().join("m.db"), "договор is:unread", None, 10)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(store.state("icloud").unwrap().email, "me@icloud.com");
-    }
-
-    #[test]
-    fn an_imap_account_needs_its_address_and_not_both_sources() {
-        let ok = crate::parse_accounts(
-            "[accounts.icloud]\nimap = \"imap.mail.me.com\"\nemail = \"Me@iCloud.com\"\n",
-        )
-        .unwrap();
-        assert_eq!(ok[0].imap.as_deref(), Some("imap.mail.me.com"));
-        assert_eq!(ok[0].email.as_deref(), Some("me@icloud.com"));
-        assert!(crate::parse_accounts("[accounts.i]\nimap = \"h\"\n").is_err());
-        assert!(
-            crate::parse_accounts("[accounts.i]\nimap = \"h\"\ngws = \"g\"\nemail = \"a@b\"\n")
-                .is_err()
-        );
-        assert!(crate::parse_accounts("[accounts.i]\nemail = \"a@b\"\n").is_err());
-    }
-
-    #[test]
-    fn copyuid_pairs_the_old_uids_with_the_new() {
-        let r = "* OK [COPYUID 1653292441 142,399:400 41:43] Completed\r\nA1 OK done\r\n";
-        assert_eq!(
-            copyuid(r),
-            Some((1_653_292_441, vec![(142, 41), (399, 42), (400, 43)]))
-        );
-        assert_eq!(copyuid("A1 OK [COPYUID 7 1,2 5] x"), None, "counts differ");
-        assert_eq!(copyuid("A1 OK done"), None);
-        assert_eq!(uid_set("5:3,9"), Some(vec![3, 4, 5, 9]));
-    }
-
-    #[test]
-    fn header_fields_unfolds_and_picks() {
-        let raw = b"From: a@b\r\nList-Unsubscribe: <https://x/u?id=1>,\r\n <mailto:u@x>\r\nlist-unsubscribe-post: List-Unsubscribe=One-Click\r\n\r\n";
-        assert_eq!(
-            header_fields(raw, &["List-Unsubscribe", "List-Unsubscribe-Post"]),
-            [
-                (
-                    "List-Unsubscribe".to_string(),
-                    "<https://x/u?id=1>, <mailto:u@x>".to_string()
-                ),
-                (
-                    "list-unsubscribe-post".to_string(),
-                    "List-Unsubscribe=One-Click".to_string()
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_message_solomail_moved_keeps_its_id_and_is_not_fetched_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(&dir.path().join("m.db")).unwrap();
-        let mut api = Fake {
-            fetched: 0,
-            boxes: vec![
-                (folder("INBOX", None), 1, vec![(5, vec![], REPLY.to_vec())]),
-                (folder("Archive", Some("\\Archive")), 9, vec![]),
-            ],
-        };
-        sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
-        let id = message_id("icloud", "INBOX", 1, 5);
-        assert_eq!(
-            location(&store.db, "icloud", &id).unwrap(),
-            Some(("INBOX".into(), 1, 5))
-        );
-
-        // Archived: the server now has it in Archive as UID 77, COPYUID said so.
-        let raw = api.boxes[0].2.remove(0);
-        api.boxes[1].2.push((77, raw.1, raw.2));
-        locate(&store.db, "icloud", &id, "Archive", 9, 77).unwrap();
-        let r = sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
-        assert_eq!((r.fetched, r.relabeled, r.deleted), (0, 1, 0), "{r:?}");
-        let hit = crate::search_at(&dir.path().join("m.db"), "договор", None, 5).unwrap();
-        assert_eq!(hit[0]["id"], id.as_str());
-        assert!(!hit[0]["labels"].to_string().contains("INBOX"), "{hit:?}");
-    }
-}
+#[path = "imap_tests.rs"]
+mod tests;
