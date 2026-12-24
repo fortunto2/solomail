@@ -4,7 +4,7 @@ use std::fmt;
 use std::io::{self, Write};
 use std::sync::LazyLock;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -12,6 +12,7 @@ use base64::{
 use regex::Regex;
 use serde_json::{Value, json};
 
+use crate::approve::Reply;
 use crate::args::Args;
 use crate::cli::{pretty, s};
 use crate::google::{Google, pct};
@@ -155,7 +156,7 @@ pub(crate) fn send(a: &Args) -> Result<()> {
     }
     let request = message.request(thread.as_ref())?;
     let send = a.on("yes");
-    message.confirm_send(send, crate::approve::confirm)?;
+    message.confirm_send(send, crate::approve::decide)?;
     let response = api
         .submit(request, send)
         .context("Check Gmail before retrying this submission")?;
@@ -220,7 +221,7 @@ impl Mail<'_> {
     fn confirm_send(
         &self,
         send: bool,
-        confirm: impl FnOnce(&str, &str, &str) -> Result<bool>,
+        confirm: impl FnOnce(&str, &str, &str) -> Result<Reply>,
     ) -> Result<()> {
         if !send {
             return Ok(());
@@ -237,10 +238,10 @@ impl Mail<'_> {
             self.subject,
             self.body
         );
-        ensure!(
-            confirm("send", "Send this email?", &preview)?,
-            "Delivery was declined. Nothing sent."
-        );
+        let title = format!("Send this email to {}?", self.to);
+        if let Some(why) = confirm("send", &title, &preview)?.refusal() {
+            bail!("Nothing was sent: {why}");
+        }
         Ok(())
     }
 
@@ -438,6 +439,7 @@ fn reply_headers(thread: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::approve::Answer;
     use mail_parser::MessageParser;
 
     fn mail() -> Mail<'static> {
@@ -476,8 +478,9 @@ mod tests {
         let m = mail();
         m.confirm_send(false, |_, _, _| panic!("draft asked for approval"))
             .unwrap();
-        let declined = m.confirm_send(true, |action, _, preview| {
+        let declined = m.confirm_send(true, |action, title, preview| {
             assert_eq!(action, "send");
+            assert_eq!(title, format!("Send this email to {}?", m.to));
             assert_eq!(
                 preview,
                 format!(
@@ -485,10 +488,13 @@ mod tests {
                     m.name, m.subject, m.body
                 )
             );
-            Ok(false)
+            Ok(Answer::Refused.into())
         });
-        assert!(declined.is_err());
-        m.confirm_send(true, |_, _, _| Ok(true)).unwrap();
+        assert!(declined.unwrap_err().to_string().contains("declined"));
+        let silent = m.confirm_send(true, |_, _, _| Ok(Answer::TimedOut.into()));
+        assert!(silent.unwrap_err().to_string().contains("nobody answered"));
+        m.confirm_send(true, |_, _, _| Ok(Answer::Approved.into()))
+            .unwrap();
     }
 
     #[test]
