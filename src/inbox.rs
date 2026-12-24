@@ -106,6 +106,9 @@ pub struct Item {
     pub via: Option<String>,
     /// 1 colleague to the owner ... 5 machine mail (rank.rs); lower comes first.
     pub tier: u8,
+    /// Counted as bulk by volume alone: no letter of this sender had its headers read yet, so it
+    /// may be a person. `keep` names these senders.
+    pub headers_unread: bool,
 }
 
 impl Item {
@@ -154,7 +157,6 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
     )?;
     let own = set(db, "SELECT email FROM own")?;
     let sent = last_sent(db)?;
-    let bulk = bulk_senders(db)?;
     let who = crate::rank::Who::load(db)?;
     let mut st = db.prepare(
         "SELECT m.account, m.id, m.thread_id, m.date_ms, ifnull(a.email, ''), m.from_addr, m.subject,
@@ -207,7 +209,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
         }
         let mine: Vec<&crate::rules::Rule> = rules.matching(&account, &email, &subject).collect();
         let base = waits(
-            machine(&email, &labels, bulk.contains(&email)),
+            machine(&email, &labels, who.bulk.contains(&email)),
             cfg.ignored(&email),
             action.as_deref(),
             replied,
@@ -292,6 +294,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             list,
         });
         out.push(Item {
+            headers_unread: who.unread.contains(&email),
             via: rank.via.map(|(s, p)| format!("{p} via {s}")),
             kind: rank.kind,
             addressed: rank.addressed,
@@ -315,15 +318,104 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
     Ok(out)
 }
 
-/// Senders that write in bulk: 5+ messages and never one from the owner to them, or the
-/// decision model called them a robot. Newsletters without a Gmail category land here.
-pub fn bulk_senders(db: &Connection) -> Result<HashSet<String>> {
-    set(
+/// What a sender's own letters say about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sender {
+    /// A colleague, or every letter whose headers were read is plain mail.
+    Person,
+    /// A robot address, list headers, or a Gmail category of machine mail.
+    Machine,
+    /// No sign either way: no letter of theirs had its headers read yet.
+    Unread,
+}
+
+/// The one test of whether a frequent sender is a person: writing often and never being
+/// answered by mail does not make a landlord a newsletter. Anything that treats senders as
+/// bulk or offers to unsubscribe from them asks here.
+pub struct Senders<'a> {
+    db: &'a Connection,
+    domains: HashSet<String>,
+    robots: HashSet<String>,
+}
+
+impl<'a> Senders<'a> {
+    pub fn load(db: &'a Connection) -> Result<Self> {
+        Ok(Self {
+            db,
+            domains: crate::rank::own_domains(db)?.into_values().collect(),
+            robots: set(db, "SELECT email FROM kinds WHERE kind = 'robot'")?,
+        })
+    }
+
+    pub fn of(&self, email: &str) -> Result<Sender> {
+        if robot_address(email)
+            || crate::rank::notifier(email).is_some()
+            || self.robots.contains(email)
+        {
+            return Ok(Sender::Machine);
+        }
+        if self.domains.contains(crate::rank::domain(email)) {
+            return Ok(Sender::Person);
+        }
+        // both stop at the first letter that answers
+        let (machine, read): (bool, bool) = self
+            .db
+            .prepare_cached(
+                "WITH theirs AS NOT MATERIALIZED (SELECT m.account, m.id, m.labels FROM addrs a \
+                                 JOIN messages m ON m.rowid = a.msg \
+                                 WHERE a.email = ?1 AND a.role = 'from') \
+                 SELECT EXISTS (SELECT 1 FROM theirs t LEFT JOIN lists l \
+                                  ON l.account = t.account AND l.id = t.id \
+                                WHERE l.is_list OR t.labels LIKE '% CATEGORY_PROMOTIONS %' \
+                                  OR t.labels LIKE '% CATEGORY_SOCIAL %' \
+                                  OR t.labels LIKE '% CATEGORY_FORUMS %' \
+                                  OR t.labels LIKE '% CATEGORY_UPDATES %'), \
+                        EXISTS (SELECT 1 FROM theirs t JOIN lists l \
+                                  ON l.account = t.account AND l.id = t.id)",
+            )?
+            .query_row([email], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(match (machine, read) {
+            (true, _) => Sender::Machine,
+            (_, true) => Sender::Person,
+            _ => Sender::Unread,
+        })
+    }
+}
+
+/// Senders that write in bulk: 5+ messages, never one from the owner to them and not shown to
+/// be a person, or the decision model called them a robot. Newsletters without a Gmail
+/// category land here. The second set is the part of them that is bulk by volume alone, with
+/// no header read yet to say more.
+pub fn bulk_senders(db: &Connection) -> Result<(HashSet<String>, HashSet<String>)> {
+    let senders = Senders::load(db)?;
+    let (mut bulk, mut unread) = (senders.robots.clone(), HashSet::new());
+    for email in set(
         db,
         "SELECT a.email FROM addrs a WHERE a.role = 'from' GROUP BY a.email HAVING count(*) >= 5 \
-           AND a.email NOT IN (SELECT e.dst FROM edges e JOIN own o ON o.email = e.src) \
-         UNION SELECT email FROM kinds WHERE kind = 'robot'",
-    )
+           AND a.email NOT IN (SELECT e.dst FROM edges e JOIN own o ON o.email = e.src)",
+    )? {
+        match senders.of(&email)? {
+            Sender::Person => continue,
+            Sender::Unread => unread.insert(email.clone()),
+            Sender::Machine => false,
+        };
+        bulk.insert(email);
+    }
+    Ok((bulk, unread))
+}
+
+/// Senders whose mail the plan offers to unsubscribe from, never a person.
+fn unsubscribe_set(db: &Connection) -> Result<HashSet<String>> {
+    let senders = Senders::load(db)?;
+    let mut out = HashSet::new();
+    for c in crate::act::unsubscribe_candidates(db, 90, 200)? {
+        if let Some(email) = c["email"].as_str()
+            && senders.of(email)? != Sender::Person
+        {
+            out.insert(email.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// A robot or role address (noreply@, notifications@, info@, ...).
@@ -413,10 +505,7 @@ pub type KeepPlan = (Vec<Item>, Vec<(Item, &'static str)>);
 pub fn keep_plan(db: &Connection, max: usize) -> Result<KeepPlan> {
     let important = crate::rules::load()?.weights.important;
     let all = items(db, 0, i64::MAX)?;
-    let unsub: HashSet<String> = crate::act::unsubscribe_candidates(db, 90, 200)?
-        .iter()
-        .filter_map(|c| c["email"].as_str().map(String::from))
-        .collect();
+    let unsub = unsubscribe_set(db)?;
     let mut by_account: BTreeMap<String, Vec<(Item, &'static str)>> = BTreeMap::new();
     for it in all {
         let g = if it.protected || it.score >= important {
@@ -483,10 +572,7 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
             old.push(it);
         }
     }
-    let unsub: HashSet<String> = crate::act::unsubscribe_candidates(db, 90, 200)?
-        .iter()
-        .filter_map(|c| c["email"].as_str().map(String::from))
-        .collect();
+    let unsub = unsubscribe_set(db)?;
 
     let mut important: Vec<&Item> = recent.iter().filter(|i| i.score >= bar).collect();
     important.sort_by(|a, b| {
