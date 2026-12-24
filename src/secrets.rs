@@ -52,6 +52,20 @@ const TOKEN_RULES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The words for a login code. A pattern goes on from them.
+macro_rules! code_word {
+    () => {
+        r"(?i)(?:\b(?:code|codes|kod|kodu|pin|otp|passcode|verification|doğrulama|dogrulama|bestätigungscode|código)\b|код\w*|подтвержд\w*)"
+    };
+}
+
+/// What a login code is for, in the words that stand before it.
+macro_rules! code_purpose {
+    () => {
+        r"(?:verification|confirmation|authentication|activation|security|access|login|log-in|signin|sign-in|one-time|doğrulama|dogrulama|giriş|onay|güvenlik)"
+    };
+}
+
 /// Assignments: (rule, pattern with the value as group `v`).
 const VALUE_RULES: &[(&str, &str)] = &[
     (
@@ -78,7 +92,33 @@ const VALUE_RULES: &[(&str, &str)] = &[
     ),
     (
         "login-code",
-        r"(?i)(?:\b(?:code|codes|kod|kodu|pin|otp|passcode|verification|doğrulama|dogrulama|bestätigungscode|código)\b|код\w*|подтвержд\w*)[^\d\n]{0,40}?\b(?P<v>\d{4,8})\b",
+        concat!(code_word!(), r"[^\d\n]{0,40}?\b(?P<v>\d{4,8})\b"),
+    ),
+    // a code at the head of the next line: closed off there (its line or its sentence ends),
+    // or announced by a colon. `ships code`, then `10000 people came`, is neither.
+    (
+        "login-code",
+        concat!(
+            code_word!(),
+            r"[^\d\n]{0,40}\n[\s*_>]*(?P<v>\d{4,8})[*_]*(?:[.,;!)]?\s*(?m:$)|[.,;!)]\s|\s+[(–—-])"
+        ),
+    ),
+    (
+        "login-code",
+        concat!(
+            code_word!(),
+            r"[^\d\n]{0,40}:[\s*_]*\n[\s*_>]*(?P<v>\d{4,8})[*_]*\s"
+        ),
+    ),
+    // `Your verification code`, then `Use 482915 to sign in`: what names its purpose is a login
+    // code, whatever line its number is on
+    (
+        "login-code",
+        concat!(
+            r"(?i)(?:\b",
+            code_purpose!(),
+            r"\s+(?:\S+\s+)?(?:codes?|kod\w*)\b|\b(?:otp|passcode)\b|код\w*\s+(?:для\s+)?(?:подтвержд|доступ|вход)\w*)\D{0,40}?\b(?P<v>\d{4,8})\b"
+        ),
     ),
 ];
 
@@ -96,6 +136,27 @@ static COMMON_WORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(must|should|will|was|has|reset|changed|required|expired|incorrect|needs|is|the|your|new|old|updated|forgotten)$")
         .expect("static regex")
 });
+
+/// A subject that brings the reader a code: a word for it, and one that says whose or what for.
+/// `How we ship code` has the first alone.
+static CODE_WORD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(code_word!()).expect("static regex"));
+static CODE_FOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\b(?:otp|passcode|pin|your|tu|seu|dein|ihr|bestätigungscode|",
+        code_purpose!(),
+        r")\b|ваш|вход|доступ|подтвержд"
+    ))
+    .expect("static regex")
+});
+/// The number such a letter opens with.
+static FIRST_NUMBER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\D{0,40}?\b(\d{4,8})\b").expect("static regex"));
+
+/// A year next to the word "code" is not a code.
+fn is_year(v: &str) -> bool {
+    v.len() == 4 && (v.starts_with("19") || v.starts_with("20"))
+}
 
 /// A token, not a slug: several digits, and not words joined by hyphens.
 fn token_like(run: &str) -> bool {
@@ -190,8 +251,7 @@ fn find(text: &str) -> Vec<(&'static str, String)> {
             let keep = if r.name == "dsn-password" {
                 !PLACEHOLDER.is_match(v)
             } else if r.name == "login-code" {
-                // a year next to the word "code" is not a code
-                !(v.len() == 4 && (v.starts_with("19") || v.starts_with("20")))
+                !is_year(v)
             } else if r.name == "url-token" {
                 // a token mixes letters and digits or is long; a word (?code=promo) is not one
                 !PLACEHOLDER.is_match(v) && (looks_secret(v) || v.len() >= 20)
@@ -200,7 +260,9 @@ fn find(text: &str) -> Vec<(&'static str, String)> {
             } else {
                 looks_secret(v)
             };
-            if keep && !out.iter().any(|(_, o)| o.contains(v)) {
+            // a code is masked for itself too when a link repeats it: `?code=482915`
+            let had = |o: &str| o == v || (r.name != "login-code" && o.contains(v));
+            if keep && !out.iter().any(|(_, o)| had(o)) {
                 out.push((r.name, v.to_string()));
             }
         }
@@ -263,24 +325,35 @@ pub(crate) struct Known {
 
 impl Known {
     pub(crate) fn of(subject: &str, body: &str, keep: &'static [&'static str]) -> Self {
-        // on one line too, as a snippet has it: a code often stands on a line of its own
-        let words = subject.split_whitespace().chain(body.split_whitespace());
-        let mut found = secrets_in(&words.collect::<Vec<_>>().join(" "), keep);
-        found.extend(secrets_in(body, keep));
+        // the subject is the line above the body
+        let mut found = secrets_in(&format!("{subject}\n{body}"), keep);
+        if !keep.contains(&"login-code")
+            && CODE_WORD.is_match(subject)
+            && CODE_FOR.is_match(subject)
+            && let Some(c) = FIRST_NUMBER.captures(body)
+            && !is_year(&c[1])
+        {
+            found.push(("login-code", c[1].to_string()));
+        }
         Self { keep, found }
     }
 
-    /// Mask a field of the letter beside its body: too short to be judged alone (`482915` is a
-    /// code because the body says so), and cut short it can end inside a secret. A secret without
-    /// a digit goes by its own words only: after `password:` a form has `Login`, or any word.
+    /// Mask a field of the letter, which alone may not show what it holds (`482915` is a code
+    /// because the rest of the letter says so). A secret without a digit goes by the field's own
+    /// words only: after `password:` a form has `Login`, or any word.
     pub(crate) fn hide_in(&self, field: &str) -> String {
-        let mut known = self.found.clone();
-        known.retain(|(_, v)| DIGIT.is_match(v));
-        let mut all = known.clone();
-        all.extend(secrets_in(field, self.keep));
-        let mut text = hide(field, all);
-        for (rule, v) in &known {
-            let ends = |i: &usize| v.is_char_boundary(*i) && text.ends_with(&v[..*i]);
+        hide(field, secrets_in(field, self.keep), self.with_digits())
+    }
+
+    /// `hide_in` for the snippet, the one field that is cut short: it can end inside a secret.
+    pub(crate) fn hide_in_snippet(&self, snippet: &str) -> String {
+        let mut text = self.hide_in(snippet);
+        for (rule, v) in self.with_digits() {
+            let ends = |i: &usize| {
+                v.is_char_boundary(*i)
+                    && text.ends_with(&v[..*i])
+                    && stands_alone(&text, text.len() - i, text.len())
+            };
             if let Some(i) = (4..v.len()).rev().find(ends) {
                 text.truncate(text.len() - i);
                 text.push_str(&format!("[redacted:{rule}]"));
@@ -288,9 +361,13 @@ impl Known {
         }
         text
     }
+
+    fn with_digits(&self) -> impl Iterator<Item = &(&'static str, String)> {
+        self.found.iter().filter(|(_, v)| DIGIT.is_match(v))
+    }
 }
 
-/// Mask what a search hit or a thread shows of a letter beside its body, as its age allows now.
+/// Mask what a search hit or a thread shows of a letter with this body, as its age allows now.
 /// True when the letter holds a secret. A masked file name is no loss: `attach` finds a file by
 /// its number in Gmail's own list.
 pub(crate) fn mask_letter(
@@ -301,9 +378,12 @@ pub(crate) fn mask_letter(
     let age = chrono::Utc::now().timestamp_millis() - date_ms;
     let subject = o.get("subject").and_then(|s| s.as_str()).unwrap_or("");
     let known = Known::of(subject, body, kept(age, reveal_once()));
-    for k in ["subject", "snippet", "attachments"] {
+    for k in ["subject", "snippet", "attachments", "body"] {
         if let Some(text) = o.get(k).and_then(|v| v.as_str()) {
-            let text = known.hide_in(text);
+            let text = match k {
+                "snippet" => known.hide_in_snippet(text),
+                _ => known.hide_in(text),
+            };
             o.insert(k.into(), text.into());
         }
     }
@@ -341,7 +421,7 @@ pub fn redact_except<'a>(text: &'a str, keep: &[&str]) -> Cow<'a, str> {
     if hits.is_empty() {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(hide(text, hits))
+    Cow::Owned(hide(text, hits, std::iter::empty()))
 }
 
 fn secrets_in(text: &str, keep: &[&str]) -> Vec<(&'static str, String)> {
@@ -350,14 +430,42 @@ fn secrets_in(text: &str, keep: &[&str]) -> Vec<(&'static str, String)> {
     hits
 }
 
-fn hide(text: &str, mut hits: Vec<(&'static str, String)>) -> String {
+/// Mask `own`, found in this text, and `known`, found elsewhere in the letter: a known value
+/// counts only where it stands alone, as a code does (`1234` is no part of order 5512345).
+fn hide<'a>(
+    text: &str,
+    own: Vec<(&'static str, String)>,
+    known: impl Iterator<Item = &'a (&'static str, String)>,
+) -> String {
+    let own = own.iter().map(|(rule, v)| (rule, v, *rule == "login-code"));
+    let mut hits: Vec<_> = own.chain(known.map(|(rule, v)| (rule, v, true))).collect();
     // Longest first, so a key inside a longer match is not half-replaced.
     hits.sort_by_key(|h| std::cmp::Reverse(h.1.len()));
     let mut out = text.to_string();
-    for (rule, v) in hits {
-        out = out.replace(&v, &format!("[redacted:{rule}]"));
+    for (rule, v, alone) in hits {
+        let mut masked = String::new();
+        let mut from = 0;
+        for (at, _) in out.match_indices(v.as_str()) {
+            let end = at + v.len();
+            if !alone || stands_alone(&out, at, end) {
+                masked.push_str(&out[from..at]);
+                masked.push_str(&format!("[redacted:{rule}]"));
+                from = end;
+            }
+        }
+        masked.push_str(&out[from..]);
+        out = masked;
     }
     out
+}
+
+/// Whether `text[at..end]` is not a piece of a longer word or number.
+fn stands_alone(text: &str, at: usize, end: usize) -> bool {
+    let inside = |i: usize| {
+        let (before, after) = (text[..i].chars().next_back(), text[i..].chars().next());
+        before.is_some_and(char::is_alphanumeric) && after.is_some_and(char::is_alphanumeric)
+    };
+    !inside(at) && !inside(end)
 }
 
 #[cfg(test)]
@@ -503,8 +611,40 @@ mod tests {
     }
 
     #[test]
+    fn a_code_below_the_line_that_names_it_is_masked() {
+        for text in [
+            "Your code is:\n\n482915\n\nThe ibis.",
+            "Your verification code\r\n\r\n  482915  \r\nThe ibis.",
+            "Your verification code is\n482915. It expires in 10 minutes.",
+            "Enter this code:\n**482915** to log in",
+            "Your code\n482915 (valid for 10 minutes)",
+            "Ваш код подтверждения\n482915",
+            "Your verification code\n\nUse 482915 to sign in.",
+            "Код для входа\n\nВведите 482915 на сайте",
+            // the link repeats it
+            "Your code is 482915, or open https://x.example/verify?code=482915&t=Zx81kQmP0aLr7TbV2nYw9sEe",
+            // and a longer number does not lose a piece to it
+            "Order 14829155. Your code is 482915.",
+        ] {
+            let out = redact(text);
+            assert!(
+                !out.contains(" 482915") && !out.contains("\n482915"),
+                "{out}"
+            );
+            assert!(
+                !out.contains("*482915") && out.contains("[redacted:login-code]"),
+                "{out}"
+            );
+            assert_eq!(text.contains("14829155"), out.contains("14829155"), "{out}");
+        }
+    }
+
+    #[test]
     fn ordinary_mail_numbers_stay() {
         for text in [
+            "How the team ships code\n\n10000 people came.",
+            "Attached is the code\nreport 20481.pdf",
+            "Attached is the code\n20481.pdf",
             "Promo code valid until 2026, order 1234567890123 shipped",
             "Your password must be at least 8 characters",
             "Tracking 1234 5678 9012 3456 is on its way",

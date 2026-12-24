@@ -356,7 +356,7 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
             joined(&m.to),
             joined(&m.cc),
             subject,
-            known.hide_in(&m.snippet),
+            known.hide_in_snippet(&m.snippet),
             label_field(&m.labels),
             known.hide_in(&m.attachments.join(", ")),
         ],
@@ -543,10 +543,8 @@ impl Store {
                 o.remove("snippet");
                 let (body, subject): (String, String) = (r.get("body")?, r.get("subject")?);
                 let body = crate::parse::thread_text(&body, &subject);
-                let date = r.get("date_ms")?;
-                crate::secrets::mask_letter(&mut o, &body, date);
-                let body = crate::secrets::masked(&body, date);
                 o.insert("body".into(), json!(body));
+                crate::secrets::mask_letter(&mut o, &body, r.get("date_ms")?);
                 Ok(Value::Object(o))
             })?
             .collect::<rusqlite::Result<_>>()?;

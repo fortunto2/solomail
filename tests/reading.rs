@@ -200,8 +200,12 @@ fn a_letter_known_to_hold_a_secret_shows_no_piece_of_it() {
             assert!(v.contains("[redacted:login-"), "{q}: {v}");
         }
     }
-    let v = solomail(dir.path(), &["thread", "subject"], &[]).to_string();
-    assert!(!v.contains("482915"), "{v}");
+    // nor one call later, when the letter is opened
+    for id in ["bare", "line", "title", "subject", "cut", "link"] {
+        let v = solomail(dir.path(), &["thread", id], &[]).to_string();
+        assert!(!v.contains("4829") && !v.contains("Kq0p"), "{id}: {v}");
+        assert!(v.contains("[redacted:login-"), "{id}: {v}");
+    }
     // a secret that does not expire never enters the index, so it has to go before that
     let m = with(
         "lasting",
@@ -234,6 +238,104 @@ fn a_letter_known_to_hold_a_secret_shows_no_piece_of_it() {
     let snippet = |q: &str| solomail(dir.path(), &["search", q], &[])[0]["snippet"].clone();
     assert_eq!(snippet("from:fresh@bank.example"), "482915");
     assert_eq!(snippet("from:bare@bank.example"), "[redacted:login-code]");
+}
+
+/// What is masked in one field because of another is the secret itself, not text that shares
+/// some characters with it.
+#[test]
+fn a_secret_takes_nothing_else_of_the_letter_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let with = |id: &str, subject: &str, body: &str, snippet: &str, file: &str| Message {
+        snippet: snippet.into(),
+        attachments: vec![file.into()],
+        ..letter(id, &format!("{id}@bank.example"), subject, body)
+    };
+    let acme = "Password: Acme2026! The heron.";
+    let ships = "How the finch team ships code\n\n10000 people came.";
+    index(
+        dir.path(),
+        &[
+            with("start", "Welcome to Acme", acme, "Password: Acme20", "Acme"),
+            with(
+                "year",
+                "Report for 2026",
+                "Password: 2026-Q4x",
+                "Hi",
+                "2026",
+            ),
+            with(
+                "file",
+                "Patch",
+                "The stork has the code",
+                "The",
+                "report 20481.pdf",
+            ),
+            with("lines", "Weekly", ships, "How the", "invoice 10000.pdf"),
+            with(
+                "title",
+                "How we ship code",
+                "10000 egrets came.",
+                "Hi",
+                "10000.pdf",
+            ),
+            with(
+                "tail",
+                "Gate 4829",
+                "Door code 482915.",
+                "Gate 4829",
+                "gate 4829",
+            ),
+            with(
+                "order",
+                "Order 5512345",
+                "Door code 1234.",
+                "Order 551234",
+                "1234.pdf",
+            ),
+        ],
+    );
+    let hit = |q: &str| solomail(dir.path(), &["search", q], &[])[0].clone();
+    for (id, subject, snippet, file) in [
+        (
+            "start",
+            "Welcome to Acme",
+            "Password: [redacted:password]",
+            "Acme",
+        ),
+        ("year", "Report for 2026", "Hi", "2026"),
+        ("file", "Patch", "The", "report 20481.pdf"),
+        ("lines", "Weekly", "How the", "invoice 10000.pdf"),
+        ("title", "How we ship code", "Hi", "10000.pdf"),
+        (
+            "tail",
+            "Gate 4829",
+            "Gate [redacted:login-code]",
+            "gate 4829",
+        ),
+        (
+            "order",
+            "Order 5512345",
+            "Order 551234",
+            "[redacted:login-code].pdf",
+        ),
+    ] {
+        let v = hit(&format!("from:{id}@bank.example"));
+        assert_eq!(v["subject"], subject, "{v}");
+        assert_eq!(v["snippet"], snippet, "{v}");
+        assert_eq!(v["attachments"], file, "{v}");
+    }
+    // the index keeps the words of a subject, and a letter without a secret shows its match
+    assert_eq!(hit("subject:acme")["id"], "start");
+    for (word, id) in [("finch", "lines"), ("egrets", "title"), ("stork", "file")] {
+        let v = hit(word);
+        assert_eq!(v["id"], id);
+        assert!(
+            v["snippet"].to_string().contains(&format!("[{word}]")),
+            "{v}"
+        );
+        let v = solomail(dir.path(), &["thread", id], &[]);
+        assert!(!v.to_string().contains("redacted"), "{v}");
+    }
 }
 
 #[test]
