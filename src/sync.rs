@@ -41,7 +41,8 @@ pub trait Gmail: Sync {
 #[derive(Debug, Clone)]
 pub struct Options {
     pub workers: usize,
-    /// Stop after this many fetches; the rest stays queued for the next run.
+    /// Stop after this many letters; the rest stays queued for the next run. One that fails
+    /// does not count, or it would use up every run's limit and hold back what sorts after it.
     pub limit: Option<usize>,
     pub progress: bool,
     /// At most this many message gets per second, all workers together: room
@@ -314,6 +315,7 @@ fn drain(
 ) -> Result<()> {
     let total = store.pending_count(account)?;
     let mut done = 0usize;
+    let mut failed_in_a_row = 0usize;
     let mut failed: HashSet<String> = HashSet::new();
     loop {
         let room = opt
@@ -362,11 +364,16 @@ fn drain(
             ok += 1;
         }
         tx.commit()?;
-        done += batch.len();
+        done += ok;
+        failed_in_a_row = if ok == 0 {
+            failed_in_a_row + batch.len()
+        } else {
+            0
+        };
         r.failed = failed.len();
         if ok < batch.len() {
             let e = first_err.unwrap_or_else(|| anyhow!("a fetch worker stopped"));
-            if ok == 0 && batch.len() >= OUTAGE {
+            if failed_in_a_row >= OUTAGE {
                 return Err(e.context(format!("{account}: every fetch in a batch failed")));
             }
             eprintln!(
@@ -375,8 +382,9 @@ fn drain(
             );
         }
         if opt.progress {
-            eprint!("\r  {account}: {done}/{total} fetched");
-            if done as i64 >= total {
+            let tried = done + failed.len();
+            eprint!("\r  {account}: {tried}/{total} fetched");
+            if tried as i64 >= total {
                 eprintln!();
             }
         }
@@ -443,6 +451,7 @@ mod tests {
         ids: Mutex<Vec<String>>,
         bad: Vec<String>,
         names: Mutex<Vec<(String, String)>>,
+        gets: Mutex<usize>,
     }
 
     impl Fake {
@@ -451,7 +460,7 @@ mod tests {
             Self {
                 ids: Mutex::new(own(ids)),
                 bad: own(bad),
-                names: Mutex::default(),
+                ..Default::default()
             }
         }
         fn at(&self) -> String {
@@ -477,6 +486,7 @@ mod tests {
             Ok(json!({"messages": m}))
         }
         fn get(&self, id: &str, _: bool) -> Result<Option<Value>> {
+            *self.gets.lock().unwrap() += 1;
             if self.bad.iter().any(|b| b == id) {
                 return Err(anyhow!("HTTP 500"));
             }
@@ -539,6 +549,35 @@ mod tests {
         name("Clients/Acme");
         sync(&mut s, "rs", &api, &Options::default()).unwrap();
         assert_eq!(known(&s), "Clients/Acme");
+    }
+
+    #[test]
+    fn a_letter_gmail_never_returns_does_not_use_up_the_limit() {
+        let (_d, mut s) = store();
+        let api = Fake::new(&["a_stuck", "b", "c"], &["a_stuck"]);
+        let opt = Options {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.fetched, r.failed, r.pending), (1, 1, 2), "one a run");
+        let r = sync(&mut s, "rs", &api, &opt).unwrap();
+        assert_eq!((r.fetched, r.failed, r.pending), (1, 1, 1));
+        assert!(s.state("rs").unwrap().full_done);
+    }
+
+    #[test]
+    fn an_outage_stops_a_run_with_a_small_limit_too() {
+        let (_d, mut s) = store();
+        let ids: Vec<String> = (0..OUTAGE * 3).map(|i| format!("m{i:02}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let api = Fake::new(&ids, &ids);
+        let opt = Options {
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert!(sync(&mut s, "rs", &api, &opt).is_err());
+        assert_eq!(*api.gets.lock().unwrap(), OUTAGE);
     }
 
     #[test]
