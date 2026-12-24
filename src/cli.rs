@@ -67,6 +67,7 @@ print a preview. Every change is logged (~/.solo/mail/actions.jsonl).
 By default, send, trash and unsubscribe with --yes open an approval window when
 ~/.solo/bin/approve is installed (Touch ID or password). SOLOMAIL_APPROVE=off or
 [approve] window = [] disables it. Add \"archive\" to the defaults to ask for it too.
+Exit codes: 4 the owner declined in the window, 5 nobody answered it or it did not open.
 
 Accounts: ~/.solo/mail/accounts.toml (SOLOMAIL_ACCOUNTS), one table per box:
   [accounts.work]
@@ -91,7 +92,20 @@ pub(crate) fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
+/// Run a command line. When the owner's window did not say yes to a change, the exit code is
+/// 4 for a no and 5 for no answer, as `send` ends.
 pub fn run(raw: &[String]) -> Result<()> {
+    let done = dispatch(raw);
+    if let Err(e) = &done
+        && let Some(refused) = e.downcast_ref::<crate::tidy::NotApproved>()
+    {
+        crate::approve::note(&format!("Error: {e:#}"));
+        std::process::exit(refused.code());
+    }
+    done
+}
+
+fn dispatch(raw: &[String]) -> Result<()> {
     // No command, or only options: the inbox view.
     let Some(sub) = raw
         .first()

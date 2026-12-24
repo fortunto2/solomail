@@ -3,11 +3,13 @@
 //! itself first and needs `--yes`.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::act::{self, Action, Applied, GmailWrite, Journal, Pick};
+use crate::approve::{Answer, Reply, note};
 use crate::args::Args;
 use crate::cli::{graph_store, pretty, s, who};
 use crate::google::Google;
@@ -34,11 +36,13 @@ fn reader(account: &str) -> Result<Box<dyn GmailWrite>> {
 type Open<'a> = &'a dyn Fn(&str) -> Result<Box<dyn GmailWrite>>;
 
 /// What a command changes mail with: the journal it writes, a mailbox to write to and one to
-/// read headers from, and the one-click POST with its HTTP status. The tests give their own.
+/// read headers from, the approval window (action, title, text), and the one-click POST with
+/// its HTTP status. The tests give their own.
 pub struct Hands<'a> {
     pub journal: Journal,
     pub writer: Open<'a>,
     pub reader: Open<'a>,
+    pub confirm: &'a dyn Fn(&str, &str, &str) -> Result<Reply>,
     pub post: &'a dyn Fn(&str) -> Result<u16>,
 }
 
@@ -48,8 +52,41 @@ impl Hands<'_> {
             journal: Journal::here(),
             writer: &writer,
             reader: &reader,
+            confirm: &crate::approve::decide,
             post: &act::one_click,
         }
+    }
+
+    /// Go on only when the owner said yes in the window, or no window is asked for.
+    fn approved(&self, action: &str, title: &str, body: &str) -> Result<()> {
+        let reply = (self.confirm)(action, title, body)?;
+        let Some(why) = reply.refusal() else {
+            return Ok(());
+        };
+        let declined = reply.answer == Answer::Refused;
+        Err(NotApproved { declined, why }.into())
+    }
+}
+
+/// The owner did not say yes in the window. A no is final; a window nobody answered, or one
+/// that did not open, may be tried again. The exit codes are those of `send`.
+#[derive(Debug, Clone)]
+pub struct NotApproved {
+    pub declined: bool,
+    why: String,
+}
+
+impl NotApproved {
+    pub fn code(&self) -> i32 {
+        if self.declined { 4 } else { 5 }
+    }
+}
+
+impl std::error::Error for NotApproved {}
+
+impl fmt::Display for NotApproved {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Not approved, so not done: {}", self.why)
     }
 }
 
@@ -60,7 +97,7 @@ struct Trouble(Vec<(String, anyhow::Error)>);
 
 impl Trouble {
     fn add(&mut self, what: &str, e: anyhow::Error) {
-        crate::approve::note(&format!("{what}: {e:#}"));
+        note(&format!("{what}: {e:#}"));
         self.0.push((what.to_string(), e));
     }
 
@@ -69,7 +106,17 @@ impl Trouble {
             return Ok(());
         }
         let what: Vec<&str> = self.0.iter().map(|(what, _)| what.as_str()).collect();
-        bail!("not everything was done, see above: {}", what.join(", "))
+        let e = anyhow!("not everything was done, see above: {}", what.join(", "));
+        // only the window stood in the way: the exit code says so, and a no outweighs silence
+        let asked = self.0.iter().map(|(_, e)| e.downcast_ref::<NotApproved>());
+        let Some(asked) = asked.collect::<Option<Vec<_>>>() else {
+            return Err(e);
+        };
+        let first = asked.iter().find(|n| n.declined).or(asked.first());
+        Err(match first {
+            Some(n) => e.context((*n).clone()),
+            None => e,
+        })
     }
 }
 
@@ -113,13 +160,13 @@ struct Target {
 }
 
 /// Unsubscribing tells each sender: one window for the whole list.
-fn approve_unsubscribe(targets: &[Target]) -> Result<bool> {
+fn approve_unsubscribe(h: &Hands, targets: &[Target]) -> Result<()> {
     let senders: Vec<&str> = targets.iter().map(|t| t.sender.as_str()).collect();
     let body = format!(
         "One-click unsubscribe (RFC 8058) from:\n\n{}",
         senders.join("\n")
     );
-    crate::approve::confirm(
+    h.approved(
         "unsubscribe",
         &format!("Unsubscribe from {} sender(s)?", senders.len()),
         &body,
@@ -138,10 +185,7 @@ fn act_on(h: &Hands, store: &mut Store, picks: &[Pick], action: Action, yes: boo
         println!("Run again with --yes to do it (`solomail undo` reverses it).");
         return Ok(());
     }
-    let Some(done) = change(h, store, picks, action, "")? else {
-        println!("Not approved in the window: nothing changed.");
-        return Ok(());
-    };
+    let done = change(h, store, picks, action, "")?;
     say_done(action, &done);
     done.whole().map(drop)
 }
@@ -153,13 +197,11 @@ fn change(
     picks: &[Pick],
     action: Action,
     note: &str,
-) -> Result<Option<Applied>> {
+) -> Result<Applied> {
     let title = format!("{} {} message(s)?", action.name(), picks.len());
     let body = format!("{note}{}", picks_text(picks, 40));
-    if !crate::approve::confirm(action.name(), &title, &body)? {
-        return Ok(None);
-    }
-    Ok(Some(act::apply(&h.journal, store, picks, action, h.writer)))
+    h.approved(action.name(), &title, &body)?;
+    Ok(act::apply(&h.journal, store, picks, action, h.writer))
 }
 
 fn say_done(action: Action, done: &Applied) {
@@ -350,9 +392,8 @@ fn unsubscribe_all(
             id,
         });
     }
-    if yes && !targets.is_empty() && !approve_unsubscribe(&targets)? {
-        println!("  unsubscribe not approved in the window: skipped");
-        return Ok(());
+    if yes && !targets.is_empty() {
+        approve_unsubscribe(h, &targets)?;
     }
     for t in &targets {
         if let Err(e) = unsubscribe_one(h, t, yes) {
@@ -484,7 +525,7 @@ pub fn by_query_with(a: &Args, action: Action, h: &Hands) -> Result<Value> {
         if act::has_mail(&store.db, &name)? {
             let there = crate::select_at(&crate::db_path(), &q, Some(&name), 1);
             if there.is_ok_and(|(hits, _)| !hits.is_empty()) {
-                crate::approve::note(&format!("{name} is read-only: its mail is left out"));
+                note(&format!("{name} is read-only: its mail is left out"));
             }
             q.push_str(&format!(" -account:\"{name}\""));
         }
@@ -492,10 +533,10 @@ pub fn by_query_with(a: &Args, action: Action, h: &Hands) -> Result<Value> {
     let (n, json, yes) = (a.num("limit", 500)?, a.on("json"), a.on("yes"));
     let (hits, more) = crate::select_at(&crate::db_path(), &q, a.val("account"), n)?;
     let picks: Vec<Pick> = hits.iter().map(Pick::from_hit).collect();
-    let mut note = String::new();
+    let mut above = String::new();
     if more {
-        note = format!("More mail matches than the limit: only {n} are taken (-n).\n");
-        crate::approve::note(note.trim_end());
+        above = format!("More mail matches than the limit: only {n} are taken (-n).\n");
+        note(above.trim_end());
     }
     let mut out = json!({"action": action.name(), "matched": picks.len(), "limit": n, "more": more,
         "applied": false, "messages": picks.iter().map(Pick::json).collect::<Vec<_>>()});
@@ -505,12 +546,7 @@ pub fn by_query_with(a: &Args, action: Action, h: &Hands) -> Result<Value> {
         }
         return Ok(out);
     }
-    let Some(done) = change(h, &mut store, &picks, action, &note)? else {
-        if !json {
-            println!("Not approved in the window: nothing changed.");
-        }
-        return Ok(out);
-    };
+    let done = change(h, &mut store, &picks, action, &above)?;
     if !json {
         say_done(action, &done);
     }
@@ -642,12 +678,10 @@ pub fn unsubscribe_with(a: &Args, h: &Hands) -> Result<()> {
             account,
             id,
         };
-        let yes = a.on("yes") && approve_unsubscribe(std::slice::from_ref(&target))?;
-        if a.on("yes") && !yes {
-            println!("Not approved in the window: nothing sent.");
-            return Ok(());
+        if a.on("yes") {
+            approve_unsubscribe(h, std::slice::from_ref(&target))?;
         }
-        unsubscribe_one(h, &target, yes)?;
+        unsubscribe_one(h, &target, a.on("yes"))?;
         if !a.on("yes") {
             println!("Run again with --yes to unsubscribe.");
         }

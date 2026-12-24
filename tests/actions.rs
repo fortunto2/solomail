@@ -142,6 +142,7 @@ impl Desk {
             journal: Journal::here(),
             writer: &writer,
             reader: &writer,
+            confirm: &solomail::approve::decide,
             post: &post,
         };
         let line: Vec<String> = line.iter().map(|w| w.to_string()).collect();
@@ -330,4 +331,48 @@ fn a_dead_unsubscribe_link_stops_nothing_and_nobody_is_asked_twice() {
     d.run(&["noreply@a.example", "--yes"], tidy::unsubscribe_with)
         .unwrap();
     assert_eq!(posts(&d.calls()), ["post https://a.example/u"]);
+}
+
+#[test]
+fn a_no_and_a_window_nobody_answered_end_differently() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = Desk::new();
+    let config = d.dir.path().join("accounts.toml");
+    let asks = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, asks.replace("[]", "[\"trash\", \"unsubscribe\"]")).unwrap();
+    d.add("rs/a", "a@acme.org", "one", &["INBOX"], 1);
+    newsletters(&d);
+    let tool = d.dir.path().join("approve");
+    let shell = |args: &[&str], answer: &str| {
+        let script = format!("#!/bin/sh\ncat > /dev/null\necho '{answer}'\nexit 1\n");
+        std::fs::write(&tool, script).unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_solomail"))
+            .args(args)
+            .env("SOLOMAIL_APPROVE", &tool)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+        )
+    };
+    let trash = ["trash", "from:acme.org", "--yes"];
+    let unsubscribe = ["unsubscribe", "noreply@a.example", "--yes"];
+    for command in [&trash[..], &unsubscribe[..]] {
+        let no = r#"{"approved": false, "how": "refused", "comment": "keep it"}"#;
+        let (code, said) = shell(command, no);
+        assert_eq!(code, 4, "{said}");
+        assert!(
+            said.contains("declined") && said.contains("keep it"),
+            "{said}"
+        );
+        let (code, said) = shell(command, r#"{"approved": false, "how": "timeout"}"#);
+        assert_eq!(code, 5, "{said}");
+        assert!(said.contains("nobody answered"), "{said}");
+        let (code, said) = shell(command, "");
+        assert_eq!(code, 5, "{said}");
+        assert!(said.contains("gave no answer"), "{said}");
+    }
+    assert!(!d.dir.path().join("actions.jsonl").exists());
 }
