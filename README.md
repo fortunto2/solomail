@@ -176,7 +176,8 @@ solomail send --account work --draft DRAFT_ID --yes
 ```
 
 It sends the draft as Gmail holds it, with the human's edits, and exactly the text the approval
-window showed: a draft changed while the window was open is not sent. Gmail then removes it from
+window showed: a draft changed while the window was open is not sent. When its plain-text version
+says something else than the HTML one, the window shows both. Gmail then removes it from
 Drafts. The first command with `--yes` sends the file at once, without a draft.
 
 What `--yes` checks before anything leaves:
@@ -251,7 +252,7 @@ solomail unsubscribe                      # senders you never wrote to, most unr
 solomail unsubscribe news@x.example --yes # RFC 8058 one-click; a mailto: link is only printed
 ```
 
-- `--account A` limits any of them to one box.
+- `--account A` limits any of them to one box. An option a command does not take stops it.
 - `archive` takes only mail that is in the inbox. `archive` and `trash` take at most 500 messages
   (`-n`) and say when more matched.
 - Their query is read strictly. Search forgives an unknown operator or label; here a condition that
@@ -261,10 +262,11 @@ solomail unsubscribe news@x.example --yes # RFC 8058 one-click; a mailto: link i
 - One account or sender that fails does not stop the others: the command names it and exits
   non-zero.
 - `undo` reverses the last run in every account it changed and puts each letter back where it was. A
-  run that was cut off is undone as far as `actions.jsonl` recorded it, and the rest is named. A
-  change the mailbox refused is not a run to undo.
+  run that was cut off is undone as far as `actions.jsonl` recorded it; the rest is
+  named and the exit code is not 0. A change the mailbox refused is not a run to undo.
 - `unsubscribe --yes` takes a whole address and follows no redirect; only a 2xx answer counts. A
-  frequent sender who is a person is no candidate.
+  frequent sender who is a person is no candidate. In `apply unsubscribe`, a no in the window also
+  leaves that mail in the inbox.
 
 ### A decision model, optional
 
@@ -317,8 +319,8 @@ Every command that reads mail takes `--json`. Search operators: `from:` `to:` `c
 your label's name) `in:` `is:` `has:attachment` `after:` `before:` `newer_than:` `older_than:`
 `account:` `thread:`, each negated by a leading `-` (`-from:noreply`, `-newsletter`). `from:` and
 `to:` take a whole address, a domain with its subdomains (`x.com` is not `fedex.com`), the part
-before the @, whole words of a name, or `me`. Words are BM25 over English and Russian stems; every
-word is required first, any word if that finds nothing. A quoted phrase is searched as its words;
+before the @, whole words of a name, or `me`; `to:` finds copies too, `cc:` copies
+only. Words are BM25 over English and Russian stems; every word is required first, any word if that finds nothing. A quoted phrase is searched as its words;
 only `archive` and `trash` hold it together.
 
 MCP (`solomail mcp`, stdio only): `mail_search` (query, account, thread_id,
