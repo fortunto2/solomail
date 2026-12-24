@@ -53,6 +53,10 @@ impl Box_ {
     }
 
     fn add(&mut self, l: Letter) {
+        self.add_text(l, "Text.");
+    }
+
+    fn add_text(&mut self, l: Letter, body: &str) {
         let Letter(id, from, subject, labels, age, headers) = l;
         let m = Message {
             id: id.into(),
@@ -62,7 +66,7 @@ impl Box_ {
             from: addresses(from),
             to: addresses("me@corp.example"),
             subject: subject.into(),
-            body: "Text.".into(),
+            body: body.into(),
             list: headers.map(|h| {
                 h.iter()
                     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -554,6 +558,40 @@ fn a_login_code_in_a_subject_is_masked_in_the_view_and_the_plan() {
     for shown in [v.to_string(), plan] {
         assert!(!shown.contains("482915"), "{shown}");
         assert!(shown.contains("Your verification code is ["), "{shown}");
+    }
+}
+
+#[test]
+fn a_subject_that_only_the_letter_shows_to_be_a_code_is_masked_too() {
+    let mut b = Box_::new();
+    // a person's mail is listed in the view, a robot's only in the plan
+    for (n, from) in ["Ann <ann@bank.example>", "Shop <noreply@shop.example>"]
+        .into_iter()
+        .enumerate()
+    {
+        for (subject, body) in [
+            ("482915", "Your code is 482915. The heron."),
+            ("Order 5512345", "Your code is 123455. The crane."),
+        ] {
+            let id = format!("{n} {subject}");
+            b.add_text(Letter(&id, from, subject, &["INBOX"], 0, PLAIN), body);
+        }
+    }
+    let v = b.view(3);
+    let plan = std::fs::read_to_string(inbox::plan_path()).unwrap();
+    let plan: serde_json::Value = serde_json::from_str(&plan).unwrap();
+    let picks = plan
+        .pointer("/groups/notifications/picks")
+        .unwrap_or_else(|| panic!("{plan}"));
+    for listed in [&v["important"], picks] {
+        let mut subjects: Vec<&str> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["subject"].as_str().unwrap())
+            .collect();
+        subjects.sort_unstable();
+        assert_eq!(subjects, ["Order 5512345", "[redacted:login-code]"]);
     }
 }
 

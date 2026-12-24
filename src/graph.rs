@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use crate::secrets::masked;
+use crate::secrets::masked_subject;
 use crate::store::{Store, iso};
 
 /// Senders that write to many people and know none of them.
@@ -168,9 +168,11 @@ fn link(db: &Connection, a: &str, b: &str) -> Result<Value> {
         "SELECT account, id, date_ms, subject FROM messages WHERE rowid = ?",
         [rowid],
         |r| {
+            let (account, id): (String, String) = (r.get(0)?, r.get(1)?);
             let (date, subject): (i64, String) = (r.get(2)?, r.get(3)?);
-            Ok(json!({"messages": n, "account": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?,
-                      "date": iso(date), "subject": masked(&subject, date)}))
+            let subject = masked_subject(db, &account, &id, &subject, date)?;
+            Ok(json!({"messages": n, "account": account, "id": id,
+                      "date": iso(date), "subject": subject}))
         },
     )?)
 }
@@ -288,9 +290,10 @@ pub fn intro(db: &Connection, email: &str) -> Result<Value> {
         .filter(|(_, e, _)| e != email && !own.contains(e))
         .map(|(role, e, n)| json!({"role": role, "email": e, "name": n}))
         .collect();
+    let subject = masked_subject(db, &account, &id, &subject, date)?;
     Ok(json!({
         "email": email, "name": name_of(db, email)?, "first_seen": iso(date), "how": how,
-        "message": {"account": account, "id": id, "subject": masked(&subject, date)},
+        "message": {"account": account, "id": id, "subject": subject},
         "others_on_it": others,
     }))
 }
@@ -302,6 +305,16 @@ mod tests {
 
     #[test]
     fn a_login_code_in_a_subject_is_masked_in_the_graph() {
+        // the second is a code only by what the letter under it says
+        for (subject, body) in [
+            ("Your verification code is 482915", ""),
+            ("482915", "Your code is 482915. The heron."),
+        ] {
+            subject_is_masked(subject, body);
+        }
+    }
+
+    fn subject_is_masked(subject: &str, body: &str) {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(&dir.path().join("mail.db")).unwrap();
         let addr = |email: &str| Addr {
@@ -314,7 +327,8 @@ mod tests {
             date_ms: 1,
             from: vec![addr("hi@bank.com")],
             to: vec![addr("me@x.com")],
-            subject: "Your verification code is 482915".into(),
+            subject: subject.into(),
+            body: body.into(),
             ..Default::default()
         };
         crate::store::upsert(&store.db, "work", &m).unwrap();

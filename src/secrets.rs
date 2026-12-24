@@ -390,6 +390,29 @@ pub(crate) fn mask_letter(
     !known.found.is_empty()
 }
 
+/// The subject of an indexed letter for a list that does not show the letter itself, masked by
+/// what the whole letter says: `482915` alone is a number, and a code above `Your code is 482915`.
+/// Only a secret with a digit is carried from one field to another, so other subjects cost no read.
+pub(crate) fn masked_subject(
+    db: &rusqlite::Connection,
+    account: &str,
+    id: &str,
+    subject: &str,
+    date_ms: i64,
+) -> rusqlite::Result<String> {
+    if !DIGIT.is_match(subject) {
+        return Ok(masked(subject, date_ms));
+    }
+    let body: String = db.query_row(
+        "SELECT fts.body FROM messages m JOIN fts ON fts.rowid = m.rowid \
+         WHERE m.account = ? AND m.id = ?",
+        [account, id],
+        |r| r.get(0),
+    )?;
+    let age = chrono::Utc::now().timestamp_millis() - date_ms;
+    Ok(Known::of(subject, &body, kept(age, reveal_once())).hide_in(subject))
+}
+
 /// `reveal_minutes`, read once per process.
 pub(crate) fn reveal_once() -> i64 {
     static R: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
