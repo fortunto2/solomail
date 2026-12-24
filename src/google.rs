@@ -130,7 +130,7 @@ fn query_param(url: &str, key: &str) -> Option<String> {
     })
 }
 
-fn random_state() -> String {
+pub(crate) fn random_state() -> String {
     let mut buf = [0u8; 16];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         let _ = std::io::Read::read_exact(&mut f, &mut buf);
@@ -373,6 +373,11 @@ impl Google {
         Ok(())
     }
 
+    /// Have an access token in hand, so that a submission starts with the submission.
+    pub(crate) fn ready(&self) -> Result<()> {
+        self.token(false).map(drop)
+    }
+
     /// The account's API, from its Keychain token.
     pub fn connect(acct: &Account) -> Result<Self> {
         if let Some(host) = &acct.imap {
@@ -482,7 +487,7 @@ impl Google {
     ) -> Result<Option<Value>> {
         // A timeout or 5xx can follow a successful submission. Replaying it
         // could deliver the same mail twice or create a second draft.
-        let replayable = !matches!(path, "messages/send" | "drafts");
+        let replayable = !matches!(path, "messages/send" | "drafts" | "drafts/send");
         let unsure = |e: anyhow::Error| {
             if replayable {
                 e
@@ -625,6 +630,17 @@ impl Google {
     pub(crate) fn submit(&self, message: Value, send: bool) -> Result<Value> {
         let (path, body) = submission(message, send);
         self.accepted(path, &body)
+    }
+
+    /// A draft as it is now: its id, and its message with the whole text in `raw`.
+    pub(crate) fn draft(&self, id: &str) -> Result<Value> {
+        self.get_json(&format!("drafts/{}", pct(id)), &[("format", "raw")])?
+            .with_context(|| format!("no draft {id} in Gmail: deleted, or sent already"))
+    }
+
+    /// Send a draft as Gmail holds it.
+    pub(crate) fn submit_draft(&self, id: &str) -> Result<Value> {
+        self.accepted("drafts/send", &serde_json::json!({"id": id}))
     }
 
     fn accepted(&self, path: &str, body: &Value) -> Result<Value> {
@@ -848,7 +864,7 @@ mod tests {
             ));
         }
         let (mut api, _) = fake::gmail(|_, _| Some((404, Value::Null)));
-        api.token(false).unwrap();
+        api.ready().unwrap();
         // Nothing listens there: the request never left.
         api.api = "http://127.0.0.1:1".into();
         assert!(

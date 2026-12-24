@@ -1,23 +1,30 @@
 //! Gmail send-as identities, plain-text drafts and explicitly confirmed delivery.
+//!
+//! A delivery is written to `actions.jsonl` before it leaves (`send-attempt`) and after
+//! Gmail answers (`send`, or `send-failed` with what is known), so a send that was cut off
+//! is seen by the next one: the same letter is not sent twice without `--again`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use regex::Regex;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::approve::{Answer, Reply, note};
 use crate::args::Args;
 use crate::cli::{pretty, s};
 use crate::google::{Google, MaybeSubmitted, pct};
-use crate::parse::header;
+use crate::parse::{Addr, addresses, header};
 
 // A verified alias can belong to more than one mailbox. Check the token's
 // primary identity before listing aliases or choosing a sender.
@@ -149,96 +156,372 @@ pub(crate) fn send(a: &Args) -> Result<()> {
     }
 }
 
-/// The most time the reads before a submission may take together.
-const READING: Duration = Duration::from_secs(30);
-/// The most time the submission itself may take.
-const SUBMITTING: Duration = Duration::from_secs(60);
-
 fn run(a: &Args) -> Result<()> {
+    let account = a.val("account").context("send needs --account")?;
+    // Fail on bad input before any keychain or network work.
+    let source = source(a)?;
+    let mut accts = crate::pick(Some(account))?;
+    ensure!(accts.len() == 1, "send needs one account, not a group");
+    let acct = accts.remove(0);
+    let api = Google::connect_write(&acct).context(Stopped::NotSent)?;
+    let yes = a.on("yes");
+    let desk = Desk {
+        acct: &acct,
+        api: &api,
+        log: crate::act::log_path(),
+        confirm: &|title, preview| crate::approve::decide("send", title, preview),
+        again: a.on("again"),
+    };
+    let done = desk.handle(&source, yes)?;
+    let action = if yes { "send" } else { "draft" };
+    let url = gmail_url(&done.mailbox, &done.response, yes);
+    let output = if a.on("json") {
+        pretty(
+            &json!({"action":action, "account":acct.name, "mailbox":done.mailbox,
+            "from":done.from, "id":done.id(), "url":url}),
+        )
+    } else {
+        format!(
+            "{} {}\n{url}",
+            if yes { "sent" } else { "draft" },
+            done.id()
+        )
+    };
+    report_success(io::stdout().lock(), &output);
+    if yes && let Err(e) = queue_sent(&crate::db_path(), &acct.name, done.id()) {
+        note(&format!("Sent, but not queued for the local index: {e:#}"));
+    }
+    Ok(())
+}
+
+/// The next sync fetches the sent letter, so a search before the full history finds it.
+fn queue_sent(db: &Path, account: &str, id: &str) -> Result<()> {
+    if !db.exists() {
+        return Ok(());
+    }
+    let store = crate::store::Store::open(db)?;
+    crate::store::queue(&store.db, account, id, false)
+}
+
+/// Where the letter comes from: the command line and a file, or a draft in Gmail.
+enum Source<'a> {
+    File {
+        from: &'a str,
+        name: Option<&'a str>,
+        to: &'a str,
+        cc: Option<&'a str>,
+        subject: &'a str,
+        body: String,
+        thread: Option<&'a str>,
+    },
+    Draft(&'a str),
+}
+
+fn source(a: &Args) -> Result<Source<'_>> {
+    let gmail_id = |id: &str| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    };
+    if let Some(id) = a.val("draft") {
+        ensure!(gmail_id(id), "invalid draft id");
+        ensure!(
+            a.on("yes"),
+            "send --draft needs --yes: it is a draft already"
+        );
+        let mut own = "from name to cc subject body-file reply-to-thread".split(' ');
+        if let Some(extra) = own.find(|k| a.val(k).is_some()) {
+            bail!("--{extra} does not go with --draft: the draft is sent as it is in Gmail");
+        }
+        return Ok(Source::Draft(id));
+    }
     let required = |key: &str| a.val(key).with_context(|| format!("send needs --{key}"));
-    let account = required("account")?;
-    let from = required("from")?;
-    let from = address(from).context(InvalidFrom)?;
+    let from = address(required("from")?).context(InvalidFrom)?;
     let to = required("to")?;
     let subject = required("subject")?;
     let file = required("body-file")?;
     let body = std::fs::read_to_string(file).with_context(|| format!("reading {file} as UTF-8"))?;
-    // Fail on bad input before any keychain or network work.
     recipients(to)?;
-    if let Some(cc) = a.val("cc") {
-        recipients(cc)?;
-    }
+    let cc = a.val("cc");
+    cc.map(recipients).transpose()?;
     words(subject)?;
-    let mut accts = crate::pick(Some(account))?;
-    ensure!(accts.len() == 1, "send needs one account, not a group");
-    let acct = accts.remove(0);
-    let api = Google::connect_write(&acct)?;
-    api.finish_within(READING);
-    note(&format!(
-        "Reading account {account} from Gmail, up to {} s, nothing sent yet",
-        READING.as_secs()
-    ));
-    let list = api.send_as().context(Stopped::NotSent)?;
-    let (aliases, primary) = checked_aliases(&list, &acct)?;
-    let alias = sender(aliases, from)?;
-    let message = Mail {
-        from: s(alias, "sendAsEmail"),
-        name: a.val("name").unwrap_or_else(|| s(alias, "displayName")),
+    let thread = a.val("reply-to-thread");
+    ensure!(thread.is_none_or(gmail_id), "invalid thread id");
+    let name = a.val("name");
+    Ok(Source::File {
+        from,
+        name,
         to,
-        cc: a.val("cc"),
+        cc,
         subject,
-        body: &body,
-    };
-    let thread = a
-        .val("reply-to-thread")
-        .map(|id| {
-            ensure!(
-                !id.is_empty()
-                    && id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')),
-                "invalid thread id"
-            );
-            api.thread_headers(id).context(Stopped::NotSent)
+        body,
+        thread,
+    })
+}
+
+/// The most time the reads before a submission may take together.
+const READING: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 30 });
+/// The most time the submission itself may take.
+const SUBMITTING: Duration = Duration::from_secs(60);
+/// How long a letter that went out blocks an identical one.
+const REPEAT_DAYS: i64 = 7;
+
+/// One account ready to send.
+struct Desk<'a> {
+    acct: &'a crate::Account,
+    api: &'a Google,
+    log: PathBuf,
+    confirm: &'a dyn Fn(&str, &str) -> Result<Reply>,
+    /// Send even a letter that went out before, or may have.
+    again: bool,
+}
+
+/// What Gmail took: its answer, the mailbox's primary address and the sender.
+#[derive(Debug)]
+struct Done {
+    response: Value,
+    mailbox: String,
+    from: String,
+}
+
+impl Done {
+    fn id(&self) -> &str {
+        s(&self.response, "id")
+    }
+}
+
+/// A letter as Gmail gets it, and as the owner reads it.
+struct Ready {
+    /// The Gmail message to submit, or the draft as Gmail holds it.
+    message: Value,
+    letter: Letter,
+}
+
+impl Desk<'_> {
+    fn handle(&self, source: &Source, yes: bool) -> Result<Done> {
+        let not_sent = |e: anyhow::Error| match e.is::<InvalidFrom>() {
+            true => e,
+            false => e.context(Stopped::NotSent),
+        };
+        self.api.finish_within(READING);
+        note(&format!(
+            "Reading account {} from Gmail, up to {} s, nothing sent yet",
+            self.acct.name,
+            READING.as_secs()
+        ));
+        let (ready, mailbox) = self.prepare(source).map_err(not_sent)?;
+        let from = ready.letter.from.email.clone();
+        let response = if yes {
+            self.deliver(source, &ready)?
+        } else {
+            self.save_draft(ready.message)?
+        };
+        Ok(Done {
+            response,
+            mailbox,
+            from,
         })
-        .transpose()?;
-    if let Some(thread) = &thread {
-        ensure!(
-            same_subject(thread, subject),
-            "--subject must match the thread's subject (Gmail will not thread it otherwise)"
-        );
     }
-    let request = message.request(thread.as_ref())?;
-    let send = a.on("yes");
-    message.confirm_send(send, crate::approve::decide)?;
-    note(&format!("Submitting the letter to {to}"));
-    api.finish_within(SUBMITTING);
-    let response = api.submit(request, send).map_err(|e| {
-        let stopped = stopped(&e);
-        e.context(format!("to {to}, \"{subject}\""))
-            .context(stopped)
-    })?;
-    let id = s(&response, "id");
-    let action = if send { "send" } else { "draft" };
-    let url = gmail_url(primary.unwrap_or("0"), &response, send);
-    if let Err(e) = crate::act::log(
-        &json!({"at":chrono::Utc::now().to_rfc3339(), "action":action,
-        "account":account,"ids":[id]}),
-    ) {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "Gmail succeeded, but logging failed: {e:#}"
-        );
+
+    /// Everything Gmail has to say before the letter is final, and the mailbox's address.
+    fn prepare(&self, source: &Source) -> Result<(Ready, String)> {
+        let list = self.api.send_as()?;
+        let (aliases, primary) = checked_aliases(&list, self.acct)?;
+        let ready = match source {
+            Source::File {
+                from,
+                name,
+                to,
+                cc,
+                subject,
+                body,
+                thread,
+            } => {
+                let alias = sender(aliases, from)?;
+                let thread = thread.map(|id| self.api.thread_headers(id)).transpose()?;
+                if let Some(thread) = &thread {
+                    ensure!(
+                        same_subject(thread, subject),
+                        "--subject must match the thread's subject (Gmail will not thread it otherwise)"
+                    );
+                }
+                let mail = Mail {
+                    from: s(alias, "sendAsEmail"),
+                    name: name.unwrap_or_else(|| s(alias, "displayName")),
+                    to,
+                    cc: *cc,
+                    subject,
+                    body,
+                };
+                let letter = mail.letter();
+                Ready {
+                    message: mail.request(thread.as_ref())?,
+                    letter,
+                }
+            }
+            Source::Draft(id) => {
+                let draft = self.api.draft(id)?;
+                let letter = Letter::parse(&draft["message"])?;
+                sender(aliases, &letter.from.email)?;
+                Ready {
+                    message: draft,
+                    letter,
+                }
+            }
+        };
+        Ok((ready, primary.unwrap_or_default().to_string()))
     }
-    let output = if a.on("json") {
-        let result =
-            json!({"action":action, "account":account, "from":message.from, "id":id, "url":url});
-        pretty(&result)
-    } else {
-        format!("{} {id}\n{url}", if send { "sent" } else { "draft" })
-    };
-    report_success(io::stdout().lock(), &output);
-    Ok(())
+
+    fn save_draft(&self, message: Value) -> Result<Value> {
+        self.api.finish_within(SUBMITTING);
+        let response = self.api.submit(message, false).map_err(|e| {
+            let stopped = stopped(&e);
+            e.context(stopped)
+        })?;
+        self.record(json!({"action":"draft", "ids":[s(&response, "id")]}));
+        Ok(response)
+    }
+
+    /// Approval, then one submission between two log entries.
+    fn deliver(&self, source: &Source, ready: &Ready) -> Result<Value> {
+        let (letter, name) = (&ready.letter, &self.acct.name);
+        let hash = letter.hash(name);
+        self.check_repeat(&hash).context(Stopped::NotSent)?;
+        let title = format!("Send this email to {}?", letter.whom());
+        let preview = letter.preview();
+        let reply = (self.confirm)(&title, &preview).context(Stopped::NotSent)?;
+        if let Some(why) = reply.refusal() {
+            return Err(anyhow!(why).context(match reply.answer {
+                Answer::Refused => Stopped::Declined,
+                _ => Stopped::NoAnswer,
+            }));
+        }
+        // From the last look at the log to the answer in it, one send at a time.
+        let _turn = crate::approve::turn(
+            &self.log.with_file_name(format!("send-{name}.lock")),
+            &format!("Waiting for another send from {name}, nothing sent yet"),
+        )
+        .context(Stopped::NotSent)?;
+        let id = self
+            .last_look(source, ready, &hash)
+            .context(Stopped::NotSent)?;
+        note(&format!("Submitting the letter to {}", letter.whom()));
+        self.api.finish_within(SUBMITTING);
+        let sent = match source {
+            Source::File { .. } => self.api.submit(ready.message.clone(), true),
+            Source::Draft(draft) => self.api.submit_draft(draft),
+        };
+        match sent {
+            Ok(response) => {
+                self.record(json!({"action":"send", "ids":[s(&response, "id")],
+                    "attempt":id, "hash":hash}));
+                Ok(response)
+            }
+            Err(e) => {
+                let stopped = stopped(&e);
+                let outcome = if stopped == Stopped::Unknown {
+                    "unknown"
+                } else {
+                    "not sent"
+                };
+                self.record(json!({"action":"send-failed", "outcome":outcome,
+                    "attempt":id, "hash":hash}));
+                Err(e
+                    .context(format!("to {}, \"{}\"", letter.whom(), letter.subject))
+                    .context(stopped))
+            }
+        }
+    }
+
+    /// The checks the approval wait has made stale, and the log entry without which nothing
+    /// is submitted. Returns the attempt's id.
+    fn last_look(&self, source: &Source, ready: &Ready, hash: &str) -> Result<String> {
+        self.check_repeat(hash)?;
+        self.api.finish_within(READING);
+        if let Source::Draft(id) = source {
+            let now = self.api.draft(id)?;
+            ensure!(
+                now["message"]["raw"] == ready.message["message"]["raw"],
+                "the draft changed in Gmail while it waited for approval: run this again to approve the new text"
+            );
+        }
+        self.api.ready()?;
+        let (id, letter) = (crate::google::random_state(), &ready.letter);
+        self.append(json!({"action":"send-attempt", "attempt":id, "hash":hash,
+            "to":joined(&letter.to), "cc":joined(&letter.cc), "subject":letter.subject}))
+            .context("the attempt could not be logged")?;
+        Ok(id)
+    }
+
+    /// Refuse a letter the log says went out lately, or may have at any time.
+    fn check_repeat(&self, hash: &str) -> Result<()> {
+        if self.again {
+            return Ok(());
+        }
+        let text = match std::fs::read_to_string(&self.log) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", self.log.display())),
+        };
+        let (mut open, mut sent) = (Vec::new(), None);
+        for e in text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        {
+            if e["hash"] != hash {
+                continue;
+            }
+            match s(&e, "action") {
+                "send-attempt" => open.push(e),
+                "send" => {
+                    open.clear();
+                    sent = Some(s(&e, "at").to_string());
+                }
+                "send-failed" if e["outcome"] == "not sent" => {
+                    open.retain(|a| a["attempt"] != e["attempt"]);
+                }
+                _ => {}
+            }
+        }
+        if let Some(e) = open.last() {
+            bail!(
+                "an identical letter was submitted at {} and nothing says whether it arrived. \
+                 Look in Gmail's Sent; if it is not there, use --again",
+                s(e, "at")
+            );
+        }
+        let since = chrono::Utc::now() - chrono::Duration::days(REPEAT_DAYS);
+        if let Some(at) = sent
+            && chrono::DateTime::parse_from_rfc3339(&at).map_or(true, |t| t > since)
+        {
+            bail!("an identical letter was sent at {at}. Use --again to send it once more");
+        }
+        Ok(())
+    }
+
+    fn append(&self, mut entry: Value) -> Result<()> {
+        entry["at"] = json!(chrono::Utc::now().to_rfc3339());
+        entry["account"] = json!(self.acct.name);
+        if let Some(dir) = self.log.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(&self.log)?;
+        // One write, so that two processes never mix their lines.
+        f.write_all(format!("{entry}\n").as_bytes())?;
+        f.sync_data()?;
+        Ok(())
+    }
+
+    /// `append` for what has happened already: a failure is said, not returned.
+    fn record(&self, entry: Value) {
+        if let Err(e) = self.append(entry) {
+            note(&format!("Gmail answered, but logging it failed: {e:#}"));
+        }
+    }
 }
 
 /// What a failed submission leaves behind.
@@ -247,6 +530,152 @@ fn stopped(e: &anyhow::Error) -> Stopped {
         Stopped::Unknown
     } else {
         Stopped::NotSent
+    }
+}
+
+/// A letter in the words the owner reads before it goes.
+#[derive(Debug)]
+struct Letter {
+    from: Addr,
+    to: Vec<Addr>,
+    cc: Vec<Addr>,
+    bcc: Vec<Addr>,
+    reply_to: Vec<Addr>,
+    subject: String,
+    /// Name, size and hash of each attachment.
+    files: Vec<(String, usize, String)>,
+    body: String,
+}
+
+fn sha(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn joined(list: &[Addr]) -> String {
+    let show = |a: &Addr| match a.name.is_empty() {
+        true => a.email.clone(),
+        false => format!("{} <{}>", a.name, a.email),
+    };
+    list.iter().map(show).collect::<Vec<_>>().join(", ")
+}
+
+impl Letter {
+    /// A draft as Gmail holds it (`message` of `drafts.get` format=raw).
+    fn parse(message: &Value) -> Result<Self> {
+        use mail_parser::{HeaderName, MessageParser, PartKind, decoders::html::html_to_text};
+        let raw = crate::attach::decode_b64(s(message, "raw"))?;
+        let m = MessageParser::default()
+            .parse(&raw)
+            .context("unreadable draft")?;
+        let list = |name: HeaderName<'static>| -> Vec<Addr> {
+            m.headers()
+                .all(name)
+                .filter_map(|h| h.value().as_address())
+                .flat_map(|l| l.mailboxes().collect::<Vec<_>>())
+                .map(|a| Addr {
+                    name: a.name().unwrap_or_default().to_string(),
+                    email: a.address().unwrap_or_default().to_lowercase(),
+                })
+                .collect()
+        };
+        let mut from = list(HeaderName::From);
+        ensure!(from.len() == 1, "the draft needs one From address");
+        let letter = Self {
+            from: from.remove(0),
+            to: list(HeaderName::To),
+            cc: list(HeaderName::Cc),
+            bcc: list(HeaderName::Bcc),
+            reply_to: list(HeaderName::ReplyTo),
+            subject: m.subject().unwrap_or_default().to_string(),
+            // Pictures inside the text are part of the body and not text: named here too.
+            files: m
+                .attachments()
+                .chain(m.html_body().filter(|p| !p.is_text() && !p.is_attachment()))
+                .map(|p| {
+                    let name = p.attachment_name().unwrap_or("unnamed").to_string();
+                    (name, p.decoded_len(), sha(p.raw_body()))
+                })
+                .collect(),
+            // What the reader's client shows: the HTML version where there is one.
+            body: m
+                .html_body()
+                .filter_map(|p| {
+                    let text = p.text()?;
+                    Some(match p.kind() {
+                        PartKind::Html => html_to_text(&text),
+                        _ => text.into_owned(),
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        ensure!(!letter.to.is_empty(), "the draft has nobody in To");
+        Ok(letter)
+    }
+
+    /// The first recipients, for a title or a line of progress.
+    fn whom(&self) -> String {
+        let mut said = self
+            .to
+            .iter()
+            .take(3)
+            .map(|a| a.email.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if self.to.len() > 3 {
+            said.push_str(&format!(" and {} more", self.to.len() - 3));
+        }
+        said
+    }
+
+    fn preview(&self) -> String {
+        let mut out = format!(
+            "From: {}\nTo: {}\nCc: {}\n",
+            joined(std::slice::from_ref(&self.from)),
+            joined(&self.to),
+            joined(&self.cc)
+        );
+        let files: Vec<String> = self
+            .files
+            .iter()
+            .map(|(n, size, _)| format!("{n} ({} KB)", size.div_ceil(1024)))
+            .collect();
+        for (name, value) in [
+            ("Bcc", joined(&self.bcc)),
+            ("Reply-To", joined(&self.reply_to)),
+            ("Attachments", files.join(", ")),
+        ] {
+            if !value.is_empty() {
+                out.push_str(&format!("{name}: {value}\n"));
+            }
+        }
+        out.push_str(&format!("Subject: {}\n\n{}", self.subject, self.body));
+        out
+    }
+
+    /// The same for the same letter, whether it comes from a file or from its draft.
+    fn hash(&self, account: &str) -> String {
+        let people = |list: &[Addr]| {
+            let set: BTreeSet<String> = list.iter().map(|a| a.email.to_lowercase()).collect();
+            json!(set)
+        };
+        let body = lf(&self.body);
+        let body: Vec<&str> = body.trim().lines().map(str::trim_end).collect();
+        let files: Vec<&String> = self.files.iter().map(|f| &f.2).collect();
+        sha(json!([
+            account,
+            people(&self.to),
+            people(&self.cc),
+            people(&self.bcc),
+            self.subject.trim(),
+            body.join("\n"),
+            files
+        ])
+        .to_string()
+        .as_bytes())
     }
 }
 
@@ -283,35 +712,20 @@ struct Mail<'a> {
 }
 
 impl Mail<'_> {
-    fn confirm_send(
-        &self,
-        send: bool,
-        confirm: impl FnOnce(&str, &str, &str) -> Result<Reply>,
-    ) -> Result<()> {
-        if !send {
-            return Ok(());
+    fn letter(&self) -> Letter {
+        Letter {
+            from: Addr {
+                name: self.name.to_string(),
+                email: self.from.to_string(),
+            },
+            to: addresses(self.to),
+            cc: addresses(self.cc.unwrap_or_default()),
+            subject: self.subject.to_string(),
+            body: self.body.to_string(),
+            bcc: Vec::new(),
+            reply_to: Vec::new(),
+            files: Vec::new(),
         }
-        let from = if self.name.is_empty() {
-            self.from.to_owned()
-        } else {
-            format!("{} <{}>", self.name, self.from)
-        };
-        let preview = format!(
-            "From: {from}\nTo: {}\nCc: {}\nSubject: {}\n\n{}",
-            self.to,
-            self.cc.unwrap_or_default(),
-            self.subject,
-            self.body
-        );
-        let title = format!("Send this email to {}?", self.to);
-        let reply = confirm("send", &title, &preview)?;
-        if let Some(why) = reply.refusal() {
-            return Err(anyhow!(why).context(match reply.answer {
-                Answer::Refused => Stopped::Declined,
-                _ => Stopped::NoAnswer,
-            }));
-        }
-        Ok(())
     }
 
     fn request(&self, thread: Option<&Value>) -> Result<Value> {
@@ -354,11 +768,7 @@ impl Mail<'_> {
             raw.push_str(&reply_headers(thread)?);
         }
         raw.push_str("MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n");
-        let body = self
-            .body
-            .replace("\r\n", "\n")
-            .replace('\r', "\n")
-            .replace('\n', "\r\n");
+        let body = lf(self.body).replace('\n', "\r\n");
         // 57 bytes give exactly 76 base64 characters per MIME line.
         for chunk in body.as_bytes().chunks(57) {
             STANDARD.encode_string(chunk, &mut raw);
@@ -366,6 +776,10 @@ impl Mail<'_> {
         }
         Ok(raw)
     }
+}
+
+fn lf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn check(value: &str) -> Result<()> {
@@ -451,18 +865,19 @@ fn same_subject(thread: &Value, subject: &str) -> bool {
     first.is_some_and(|m| base(header(m, "Subject")) == base(subject))
 }
 
+/// The thread without drafts: our own review draft sits in it too.
+fn real_messages(thread: &Value) -> impl Iterator<Item = &Value> {
+    let draft = |m: &&Value| {
+        m["labelIds"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x == "DRAFT"))
+    };
+    let all = thread["messages"].as_array().into_iter().flatten();
+    all.filter(move |m| !draft(m))
+}
+
 fn reply_headers(thread: &Value) -> Result<String> {
-    let last = thread["messages"]
-        .as_array()
-        .and_then(|m| {
-            // Our own review draft sits in the thread; reply to the last real message.
-            m.iter().rev().find(|m| {
-                !m["labelIds"]
-                    .as_array()
-                    .is_some_and(|l| l.iter().any(|x| x == "DRAFT"))
-            })
-        })
-        .context("empty Gmail thread")?;
+    let last = real_messages(thread).last().context("empty Gmail thread")?;
     // Unfold CRLF + whitespace only; a bare CR or LF stays and fails `check`.
     let unfold = |v: &str| v.replace("\r\n ", " ").replace("\r\n\t", " ");
     let parent = unfold(header(last, "Message-ID"));
@@ -506,280 +921,5 @@ fn reply_headers(thread: &Value) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use mail_parser::MessageParser;
-
-    fn mail() -> Mail<'static> {
-        Mail {
-            from: "team@example.org",
-            name: "Équipe de Montréal — команда проекта 🌱",
-            to: "a@example.org, b+work@example.org",
-            cc: Some("copy@example.org"),
-            subject: "План на пятницу — café и встреча в 東京 📅",
-            body: "Добрый день!\nHello!\r\nこんにちは\rLast line",
-        }
-    }
-
-    #[test]
-    fn configured_email_must_match_the_primary_even_with_a_verified_alias() {
-        let mut acct =
-            crate::parse_accounts("[accounts.work]\ngws = 'work'\nemail = 'team@example.org'")
-                .unwrap()
-                .remove(0);
-        let list = json!({"sendAs":[
-            {"sendAsEmail":"other@example.org","isPrimary":true},
-            {"sendAsEmail":"team@example.org","verificationStatus":"accepted"}
-        ]});
-        assert!(checked_aliases(&list, &acct).is_err());
-        assert!(checked_aliases(&json!({"sendAs":[list["sendAs"][1]]}), &acct).is_err());
-        acct.email = Some("OTHER@example.org".into());
-        let (aliases, primary) = checked_aliases(&list, &acct).unwrap();
-        assert_eq!(primary, Some("other@example.org"));
-        assert!(sender(aliases, "team@example.org").is_ok());
-        acct.email = None;
-        assert!(checked_aliases(&list, &acct).is_ok());
-    }
-
-    #[test]
-    fn only_delivery_requires_approval_of_the_full_message() {
-        let m = mail();
-        m.confirm_send(false, |_, _, _| panic!("draft asked for approval"))
-            .unwrap();
-        let declined = m.confirm_send(true, |action, title, preview| {
-            assert_eq!(action, "send");
-            assert_eq!(title, format!("Send this email to {}?", m.to));
-            assert_eq!(
-                preview,
-                format!(
-                    "From: {} <team@example.org>\nTo: a@example.org, b+work@example.org\nCc: copy@example.org\nSubject: {}\n\n{}",
-                    m.name, m.subject, m.body
-                )
-            );
-            Ok(Answer::Refused.into())
-        });
-        let e = declined.unwrap_err();
-        assert!(format!("{e:#}").contains("declined"));
-        assert_eq!(e.downcast_ref(), Some(&Stopped::Declined));
-        let silent = m.confirm_send(true, |_, _, _| Ok(Answer::TimedOut.into()));
-        let e = silent.unwrap_err();
-        assert!(format!("{e:#}").contains("nobody answered"));
-        assert_eq!(e.downcast_ref(), Some(&Stopped::NoAnswer));
-        m.confirm_send(true, |_, _, _| Ok(Answer::Approved.into()))
-            .unwrap();
-    }
-
-    #[test]
-    fn closed_output_does_not_fail_an_accepted_submission() {
-        let mut output = Vec::new();
-        report_success(&mut output, "sent abc");
-        assert_eq!(output, b"sent abc\n");
-
-        let (reader, writer) = io::pipe().unwrap();
-        drop(reader);
-        report_success(writer, "sent abc");
-    }
-
-    #[test]
-    fn sender_must_be_primary_or_accepted_even_if_default() {
-        let list = json!({"sendAs":[
-            {"sendAsEmail":"primary@example.org","isPrimary":true},
-            {"sendAsEmail":"team@example.org","displayName":"Team","verificationStatus":"accepted"},
-            {"sendAsEmail":"new@example.org","isDefault":true,"verificationStatus":"pending"},
-            {"sendAsEmail":"missing@example.org"},
-            {"sendAsEmail":"loud@example.org","verificationStatus":"ACCEPTED"}
-        ]});
-        let aliases = list["sendAs"].as_array().unwrap();
-        assert!(sender(aliases, "loud@example.org").is_ok());
-        assert!(sender(aliases, "primary@example.org").is_ok());
-        let team = sender(aliases, "TEAM@example.org").unwrap();
-        assert_eq!(team["displayName"], "Team");
-        assert_eq!(team["sendAsEmail"], "team@example.org");
-        for from in [
-            "new@example.org",
-            "missing@example.org",
-            "unknown@example.org",
-            "team@example.org\n",
-        ] {
-            assert!(sender(aliases, from).unwrap_err().is::<InvalidFrom>());
-        }
-    }
-
-    #[test]
-    fn draft_url_opens_the_message_in_the_primary_mailbox() {
-        let draft = json!({"id":"r-1234", "message":{"id":"abc","threadId":"def"}});
-        assert_eq!(
-            gmail_url("me+work@example.org", &draft, false),
-            "https://mail.google.com/mail/?authuser=me%2Bwork%40example.org#drafts/abc"
-        );
-    }
-
-    #[test]
-    fn ascii_name_is_quoted_and_recipients_must_be_bare_addresses() {
-        let m = Mail {
-            name: r#"Doe, "Jane""#,
-            cc: None,
-            ..mail()
-        };
-        let raw = m.mime(None).unwrap();
-        assert!(!raw.contains("\r\nCc:"));
-        let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
-        assert_eq!(
-            parsed.from().unwrap().mailboxes().next().unwrap().name(),
-            Some(m.name)
-        );
-        for bad in [
-            "",
-            "a@example..org",
-            "a@-example.org",
-            "a@example-.org",
-            "a@example.org.",
-            "a@example.org,",
-            "Jane <jane@example.org>",
-            "a@example.org b@example.org",
-        ] {
-            assert!(recipients(bad).is_err());
-        }
-    }
-
-    #[test]
-    fn mime_round_trips_and_uses_crlf() {
-        let m = mail();
-        let request = m.request(None).unwrap();
-        assert!(request.get("threadId").is_none());
-        let raw = crate::parse::decode(s(&request, "raw"));
-        assert!(raw.is_ascii());
-        assert!(!raw.replace("\r\n", "").contains(['\r', '\n']));
-        assert!(raw.ends_with("\r\n"));
-        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
-        assert!(headers.contains("From: =?UTF-8?B?"));
-        assert!(headers.contains("Subject: =?UTF-8?B?"));
-        assert!(headers.contains("Content-Type: text/plain; charset=UTF-8"));
-        assert!(body.lines().all(|line| line.len() <= 76));
-        let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
-        let from = parsed.from().unwrap().mailboxes().next().unwrap();
-        assert_eq!(from.name(), Some(m.name));
-        assert_eq!(from.address(), Some(m.from));
-        assert_eq!(parsed.subject(), Some(m.subject));
-        assert_eq!(parsed.to().unwrap().mailboxes().count(), 2);
-        assert_eq!(parsed.cc().unwrap().mailboxes().count(), 1);
-        assert!(parsed.date().is_some());
-        assert!(parsed.message_id().is_none());
-        assert_eq!(
-            parsed.body_text(0).unwrap(),
-            "Добрый день!\r\nHello!\r\nこんにちは\r\nLast line"
-        );
-    }
-
-    #[test]
-    fn rejects_newlines_before_trimming_encoding_or_folding() {
-        for newline in ["\r", "\n", "\r\n"] {
-            let bad = format!("a@example.org{newline}");
-            for m in [
-                Mail {
-                    from: &bad,
-                    ..mail()
-                },
-                Mail {
-                    name: &bad,
-                    ..mail()
-                },
-                Mail { to: &bad, ..mail() },
-                Mail {
-                    cc: Some(&bad),
-                    ..mail()
-                },
-                Mail {
-                    subject: &bad,
-                    ..mail()
-                },
-            ] {
-                assert!(m.request(None).is_err());
-            }
-            for field in ["Message-ID", "References", "In-Reply-To"] {
-                let thread = json!({"id":"123", "messages":[{"payload":{"headers":[
-                    {"name":field, "value":format!("<id@example.org>{newline}Bcc: hidden@example.org")},
-                    {"name":"Message-ID","value":"<ok@example.org>"}
-                ]}}]});
-                assert!(mail().request(Some(&thread)).is_err());
-            }
-        }
-    }
-
-    #[test]
-    fn reply_subject_must_match_thread() {
-        let thread = json!({"messages":[{"payload":{"headers":[{"name":"Subject","value":"Quarterly plan"}]}}]});
-        assert!(same_subject(&thread, "Re: quarterly PLAN"));
-        assert!(same_subject(&thread, "RE: Fwd: Quarterly plan"));
-        assert!(!same_subject(&thread, "Hello"));
-        assert!(recipients(&format!("a@{}.org", "x".repeat(64))).is_err());
-        assert!(recipients(&format!("{}@example.org", "x".repeat(65))).is_err());
-    }
-
-    #[test]
-    fn references_allow_adjacent_ids_but_fallback_requires_a_single_id() {
-        let headers = |field: &str, value: &str| {
-            reply_headers(&json!({"messages":[{"payload":{"headers":[
-                {"name":"Message-ID","value":"<parent@example.org>"},
-                {"name":field,"value":value}
-            ]}}]}))
-            .unwrap()
-        };
-        let pair = "<a@example.org><b@example.org>";
-        assert!(headers("References", pair).contains(
-            "References: <a@example.org>\r\n <b@example.org>\r\n <parent@example.org>\r\n"
-        ));
-        assert!(
-            headers("In-Reply-To", "<a@example.org>")
-                .contains("References: <a@example.org>\r\n <parent@example.org>\r\n")
-        );
-        for multiple in [pair, "<a@example.org> <b@example.org>"] {
-            assert!(
-                headers("In-Reply-To", multiple).contains("References: <parent@example.org>\r\n")
-            );
-        }
-    }
-
-    #[test]
-    fn replies_reference_the_last_message_and_its_ancestors() {
-        let thread = json!({"id":"abc", "messages":[
-            {"payload":{"headers":[{"name":"Message-ID","value":"<first@example.org>"}]}},
-            {"payload":{"headers":[{"name":"message-id","value":"<last@example.org>"},
-                {"name":"References","value":"<first@example.org> <middle@example.org>"}]}}
-        ]});
-        let request = mail().request(Some(&thread)).unwrap();
-        assert_eq!(request["threadId"], "abc");
-        let raw = crate::parse::decode(s(&request, "raw"));
-        let parsed = MessageParser::default().parse(raw.as_bytes()).unwrap();
-        assert_eq!(
-            parsed.in_reply_to().unwrap().first(),
-            Some("last@example.org")
-        );
-        assert_eq!(
-            parsed.references().unwrap().iter().collect::<Vec<_>>(),
-            [
-                "first@example.org",
-                "middle@example.org",
-                "last@example.org"
-            ]
-        );
-        let drafted = json!({"id":"abc","messages":[
-            {"labelIds":["SENT"],"payload":{"headers":[
-                {"name":"Message-ID","value":"<real@example.org>"},
-                {"name":"References","value":"<a@example.org>\r\n <b@example.org>"}]}},
-            {"labelIds":["DRAFT"],"payload":{"headers":[{"name":"Message-ID","value":"<draft@example.org>"}]}}]});
-        let raw = mail().mime(Some(&drafted)).unwrap();
-        assert!(raw.contains("In-Reply-To: <real@example.org>"));
-        assert!(raw.contains("<a@example.org>\r\n <b@example.org>\r\n <real@example.org>"));
-        let odd = json!({"id":"abc","messages":[{"payload":{"headers":[
-            {"name":"Message-ID","value":"<last@example.org>"},
-                {"name":"References","value":"bare@example.org <ok@example.org>"}]}}]});
-        let raw = mail().mime(Some(&odd)).unwrap();
-        assert!(raw.contains("References: <ok@example.org>\r\n <last@example.org>"));
-        assert!(
-            mail()
-                .request(Some(&json!({"id":"abc","messages":[{}]})))
-                .is_err()
-        );
-    }
-}
+#[path = "send_tests.rs"]
+mod tests;
