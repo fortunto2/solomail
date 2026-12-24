@@ -268,9 +268,9 @@ fn sync_cmd(a: &Args) -> Result<()> {
             let user = acct.email.clone().unwrap_or_default();
             let r =
                 crate::imap::Server::connect(host, &user, &acct.name, None).and_then(|mut api| {
-                    let r = crate::imap::sync(&mut store, &acct.name, &user, &mut api);
-                    api.logout();
-                    r
+                    // a server that stopped answering would not answer a goodbye either
+                    crate::imap::sync(&mut store, &acct.name, &user, &mut api)
+                        .inspect(|_| api.logout())
                 });
             match r {
                 Ok(r) => {

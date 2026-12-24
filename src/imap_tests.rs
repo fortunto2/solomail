@@ -266,3 +266,69 @@ fn a_header_quoted_in_the_body_is_not_a_header() {
     let raw = b"Subject: hi\r\n\r\nList-Unsubscribe: <https://x/u>\r\n";
     assert!(header_fields(raw, &["List-Unsubscribe"]).is_empty());
 }
+
+/// `f` on its own thread: a call that hangs fails its test instead of hanging it.
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(f()));
+    rx.recv_timeout(Duration::from_secs(secs))
+        .expect("still waiting for the server")
+}
+
+/// A server that sends `greeting` to whoever connects and then says nothing.
+fn silent(greeting: &'static str) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        std::io::Write::write_all(&mut s, greeting.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    });
+    port
+}
+
+const SOON: Duration = Duration::from_millis(300);
+
+#[test]
+fn a_server_that_accepts_and_never_answers_is_an_error() {
+    let port = silent("");
+    let e = within(10, move || {
+        open("127.0.0.1", port, imap::ConnectionMode::Tls, SOON, SOON).map(drop)
+    });
+    assert!(format!("{:#}", e.unwrap_err()).contains("no answer in"));
+}
+
+#[test]
+fn a_server_that_falls_silent_after_the_greeting_is_an_error() {
+    let port = silent("* OK ready\r\n");
+    let refused = within(10, move || {
+        let plain = imap::ConnectionMode::Plaintext;
+        let c = open("127.0.0.1", port, plain, Duration::from_secs(5), SOON).unwrap();
+        c.login("me", "pass").is_err()
+    });
+    assert!(refused);
+}
+
+#[test]
+fn a_lost_connection_ends_the_sync_instead_of_failing_every_batch() {
+    struct Lost(Fake, usize);
+    impl Mailbox for Lost {
+        fn folders(&mut self) -> Result<Vec<Folder>> {
+            self.0.folders()
+        }
+        fn uids(&mut self, folder: &str) -> Result<Listing> {
+            self.0.uids(folder)
+        }
+        fn fetch(&mut self, _: &str, _: &[u32]) -> Result<Vec<(u32, Vec<u8>, i64)>> {
+            self.1 += 1;
+            Err(imap::Error::ConnectionLost.into())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("m.db")).unwrap();
+    let mail = (1..=120).map(|u| (u, vec![], FIRST.to_vec())).collect();
+    let boxes = vec![(folder("INBOX", None), 7, mail)];
+    let mut api = Lost(Fake { fetched: 0, boxes }, 0);
+    assert!(sync(&mut store, "icloud", "me@icloud.com", &mut api).is_err());
+    assert_eq!(api.1, 1);
+}

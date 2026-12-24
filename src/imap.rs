@@ -12,6 +12,7 @@
 //! search operators already know (INBOX, SENT, DRAFT, UNREAD, STARRED).
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use rusqlite::params;
@@ -26,6 +27,13 @@ pub const KEYCHAIN_SERVICE: &str = "solomail-imap";
 
 /// Messages per UID FETCH of whole bodies.
 const FETCH_BATCH: usize = 50;
+
+/// How long the connection, TLS and the greeting may take together.
+const CONNECT: Duration = Duration::from_secs(30);
+
+/// How long a server may stay silent while it owes an answer. Listing the flags of a large
+/// folder takes it a while to begin.
+const SILENCE: Duration = Duration::from_secs(120);
 
 /// One folder as the server lists it.
 #[derive(Debug, Clone)]
@@ -335,6 +343,10 @@ pub fn sync(
             let labels: HashMap<u32, &Vec<String>> = chunk.iter().map(|(u, l)| (*u, l)).collect();
             let got = match api.fetch(&folder.name, &want) {
                 Ok(g) => g,
+                // Every further batch would wait out the same silence; the next run goes on.
+                Err(e) if connection_lost(&e) => {
+                    return Err(e.context(format!("fetching {}", folder.name)));
+                }
                 Err(e) => {
                     eprintln!("{account}: fetching {} failed: {e:#}", folder.name);
                     report.failed += want.len();
@@ -401,6 +413,39 @@ pub fn set_password(account: &str, password: &str) -> Result<()> {
     )
 }
 
+/// Whether this error means the connection is of no more use.
+fn connection_lost(e: &anyhow::Error) -> bool {
+    use imap::Error as E;
+    matches!(
+        e.downcast_ref(),
+        Some(E::Io(_) | E::ConnectionLost | E::Bye(_) | E::TagMismatch(_))
+    )
+}
+
+/// A connection that gives up: on connecting after `connect`, on any answer after `silence`.
+/// The crate opens its own socket and offers no timeout for it, so that part runs on a thread
+/// that is left behind when it is late.
+fn open(
+    host: &str,
+    port: u16,
+    mode: imap::ConnectionMode,
+    connect: Duration,
+    silence: Duration,
+) -> Result<imap::Client<imap::Connection>> {
+    use imap::extensions::idle::SetReadTimeout;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let builder = imap::ClientBuilder::new(host.to_string(), port)
+        .mode(mode)
+        .tls_kind(imap::TlsKind::Rust);
+    std::thread::spawn(move || tx.send(builder.connect()));
+    let client = rx
+        .recv_timeout(connect)
+        .with_context(|| format!("no answer in {} s", connect.as_secs()))??;
+    let mut stream = client.into_inner()?;
+    stream.set_read_timeout(Some(silence))?;
+    Ok(imap::Client::new(stream))
+}
+
 impl Server {
     /// Sign in over TLS on port 993 with `password`, or the stored one.
     pub fn connect(host: &str, user: &str, account: &str, password: Option<&str>) -> Result<Self> {
@@ -416,9 +461,7 @@ impl Server {
                 &stored
             }
         };
-        let client = imap::ClientBuilder::new(host, 993)
-            .tls_kind(imap::TlsKind::Rust)
-            .connect()
+        let client = open(host, 993, imap::ConnectionMode::Tls, CONNECT, SILENCE)
             .with_context(|| format!("connecting to {host}:993"))?;
         let session = client
             .login(user, pass)
