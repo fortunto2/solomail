@@ -115,7 +115,7 @@ impl Desk {
         let mail = self.mail.clone();
         let api = move |_: &str| -> Result<Box<dyn GmailWrite>> { Ok(Box::new(mail.clone())) };
         let journal = Journal::at(self.log());
-        let run = journal.last_run().unwrap();
+        let run = journal.last_run(None).unwrap();
         undo(&journal, &mut self.store, &run, &api)
     }
 }
@@ -152,7 +152,7 @@ fn one_undo_reverses_a_run_in_every_account() {
     for id in ["a", "b", "c"] {
         assert_eq!(d.mail.at(id), "INBOX");
     }
-    assert!(Journal::at(d.log()).last_run().unwrap().is_empty());
+    assert!(Journal::at(d.log()).last_run(None).unwrap().is_empty());
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn an_undo_closes_only_what_it_restored_and_names_the_rest() {
     let u = d.undo().remove(0);
     assert_eq!((u.back, u.missing), (vec!["a".to_string()], vec![]));
     assert!(u.failed.is_none());
-    assert!(Journal::at(d.log()).last_run().unwrap().is_empty());
+    assert!(Journal::at(d.log()).last_run(None).unwrap().is_empty());
 }
 
 #[test]
@@ -261,11 +261,11 @@ fn a_damaged_line_stops_undo_only_when_it_is_the_newest() {
     std::fs::write(d.log(), "{\"at\":\"1\",\"act\n").unwrap();
     d.run(Action::Archive, 0..1).whole().unwrap();
     let journal = Journal::at(d.log());
-    assert_eq!(journal.last_run().unwrap()[0].ids, ["a"]);
+    assert_eq!(journal.last_run(None).unwrap()[0].ids, ["a"]);
     let text = std::fs::read_to_string(d.log()).unwrap();
     let lines = text.lines().count() + 1;
     std::fs::write(d.log(), text + "{\"at\":\"9\",\"act\n").unwrap();
-    let e = journal.last_run().unwrap_err().to_string();
+    let e = journal.last_run(None).unwrap_err().to_string();
     assert!(e.contains(&format!("line {lines} ")), "{e}");
 }
 

@@ -227,13 +227,13 @@ impl Journal {
         Ok((entries, damaged))
     }
 
-    /// The newest run with something left to undo, one change per account and action; empty
-    /// when there is none. A damaged line newer than that run is an error: it may be the
+    /// The newest run with something left to undo (in `account`, when given), one change per
+    /// account and action; empty when there is none. A damaged line newer than that run is an error: it may be the
     /// change the owner means.
-    pub fn last_run(&self) -> Result<Vec<Change>> {
+    pub fn last_run(&self, account: Option<&str>) -> Result<Vec<Change>> {
         let (entries, damaged) = self.entries()?;
         let mut run = changes(&entries);
-        run.retain(Change::open);
+        run.retain(|c| c.open() && account.is_none_or(|a| a == c.account));
         if let Some(key) = run.last().map(|c| c.key.clone()) {
             run.retain(|c| c.key == key);
         }
@@ -610,6 +610,16 @@ fn restore(
 /// how much of their mail stays unread. Production alerts (`inbox::is_alert` on the sender or
 /// any of its subjects) are never candidates. Needs the graph current (for `own`, `edges`).
 pub fn unsubscribe_candidates(db: &Connection, days: i64, n: usize) -> Result<Vec<Value>> {
+    unsubscribe_candidates_in(db, None, days, n)
+}
+
+/// `unsubscribe_candidates` by the mail of one account, or of all.
+pub fn unsubscribe_candidates_in(
+    db: &Connection,
+    account: Option<&str>,
+    days: i64,
+    n: usize,
+) -> Result<Vec<Value>> {
     let since = chrono::Utc::now().timestamp_millis() - days * 86_400_000;
     let mut st = db.prepare(
         "SELECT a.email, max(a.name), count(*) AS total,
@@ -619,6 +629,7 @@ pub fn unsubscribe_candidates(db: &Connection, days: i64, n: usize) -> Result<Ve
                 group_concat(m.subject, char(10))
          FROM addrs a JOIN messages m ON m.rowid = a.msg
          WHERE a.role = 'from' AND m.date_ms >= ?1 AND m.labels NOT LIKE '% SENT %'
+           AND (?2 IS NULL OR m.account = ?2)
            AND a.email NOT IN (SELECT email FROM own)
            AND a.email NOT IN (SELECT e.dst FROM edges e JOIN own o ON o.email = e.src)
          GROUP BY a.email
@@ -626,7 +637,7 @@ pub fn unsubscribe_candidates(db: &Connection, days: i64, n: usize) -> Result<Ve
          ORDER BY unread * 1.0 / total DESC, total DESC",
     )?;
     let out: Vec<Value> = st
-        .query_map(params![since], |r| {
+        .query_map(params![since, account], |r| {
             let email: String = r.get(0)?;
             let subjects: String = r.get::<_, Option<String>>(7)?.unwrap_or_default();
             if subjects

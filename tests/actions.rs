@@ -421,3 +421,44 @@ fn keep_reports_what_it_did_and_forgets_no_run() {
         (&false.into(), &true.into())
     );
 }
+
+#[test]
+fn account_limits_every_action_to_one_box() {
+    let d = Desk::new();
+    let promo = &["INBOX", "CATEGORY_PROMOTIONS"][..];
+    for (at, age) in [("l2f/a", 0), ("rs/b", 0), ("l2f/c", 1), ("rs/d", 1)] {
+        d.add(at, "a@shop.example", "Sale", promo, age);
+    }
+    let both = ["--yes", "--account", "l2f"];
+    // the owner's view, of two boxes
+    solomail::inbox::view(&d.store().db, 3, chrono::Utc::now().timestamp_millis()).unwrap();
+    d.run(&[&["all"], &both[..]].concat(), tidy::apply_with)
+        .unwrap();
+    assert_eq!(d.calls(), ["archive l2f/a,c"]);
+    d.run(&["--yes", "-a", "rs"], tidy::keep_with).unwrap();
+    assert_eq!(d.calls(), ["archive rs/b,d"]);
+    d.run(&both, tidy::undo_with).unwrap();
+    assert_eq!(d.calls(), ["inbox l2f/a,c"], "not keep's, which came later");
+    d.run(&both, tidy::undo_with).unwrap();
+    assert!(d.calls().is_empty(), "nothing left there");
+
+    // The newest letter of the sender is in l2f; the one asked for is not.
+    d.add("rs/n", "noreply@news.example", "News", &["INBOX"], 2);
+    d.add("l2f/n", "noreply@news.example", "News", &["INBOX"], 1);
+    let link = "https://news.example/u".to_string();
+    d.mail.lock().unwrap().links.insert("n".into(), link);
+    let one = ["noreply@news.example", "--yes", "--account", "rs"];
+    d.run(&one, tidy::unsubscribe_with).unwrap();
+    let log = std::fs::read_to_string(d.dir.path().join("actions.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        (&last["action"], &last["account"]),
+        (&"unsubscribe".into(), &"rs".into())
+    );
+
+    let typo = ["all", "--yes", "--account", "l2"];
+    assert!(d.run(&typo, tidy::apply_with).is_err());
+    assert!(d.run(&typo[1..], tidy::keep_with).is_err());
+    assert!(d.run(&typo[1..], tidy::undo_with).is_err());
+    assert!(d.run(&typo[1..], tidy::unsubscribe_with).is_err());
+}

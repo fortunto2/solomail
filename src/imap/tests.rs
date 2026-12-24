@@ -578,7 +578,7 @@ fn trash_and_undo(folder: &str) -> (crate::act::Undone, String) {
     let pick = Pick::from_hit(&serde_json::json!({"account": "icloud", "id": "five"}));
     let done = apply(&log, &mut store, &[pick], Action::Trash, &api);
     assert_eq!(done.whole().unwrap(), 1);
-    let run = log.last_run().unwrap();
+    let run = log.last_run(None).unwrap();
     let undone = undo(&log, &mut store, &run, &api).remove(0);
     let at = location(&store.db, "icloud", "five").unwrap().unwrap().0;
     (undone, at)

@@ -686,17 +686,17 @@ fn archive_trash_and_undo_change_gmail_and_the_index_and_log() {
     );
 
     // Undo reverses the newest change first: the trash.
-    let last = log().last_run().unwrap();
+    let last = log().last_run(None).unwrap();
     assert_eq!(last[0].action, trash);
     crate::act::undo(&log(), &mut s, &last, &api);
-    let last = log().last_run().unwrap();
+    let last = log().last_run(None).unwrap();
     assert_eq!(
         last[0].action, archive,
         "the trash is undone, the archive is next"
     );
     crate::act::undo(&log(), &mut s, &last, &api);
     assert_eq!(find(&s, "in:inbox invoice"), ["m1"]);
-    assert!(log().last_run().unwrap().is_empty());
+    assert!(log().last_run(None).unwrap().is_empty());
     assert_eq!(
         *w.calls.lock().unwrap(),
         [

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::{Hands, Trouble, act_on, change, read_only, say_done};
+use super::{Hands, Trouble, act_on, change, read_only, say_done, scope};
 use crate::act::{Action, Applied, Journal, Pick};
 use crate::args::Args;
 use crate::cli::{pretty, s};
@@ -27,9 +27,12 @@ pub fn keep_with(a: &Args, h: &Hands) -> Result<()> {
     let (max, json, yes) = (a.num("limit", 10)?, a.on("json"), a.on("yes"));
     let mut store = Store::open(&crate::db_path())?;
     let (mut kept, mut gone) = crate::inbox::keep_plan(&store.db, max)?;
-    let locked = read_only()?;
-    kept.retain(|i| !locked.contains(&i.account));
-    gone.retain(|(i, _)| !locked.contains(&i.account));
+    let (locked, account) = (read_only()?, scope(a)?);
+    let ours = |i: &crate::inbox::Item| {
+        !locked.contains(&i.account) && account.is_none_or(|a| a == i.account)
+    };
+    kept.retain(&ours);
+    gone.retain(|(i, _)| ours(i));
     let mut report = keep_report(&kept, &gone, max);
     let every = Journal::at(crate::db_path().with_file_name("keep.jsonl"));
     let last = |report: &Value| {

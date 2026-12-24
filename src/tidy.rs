@@ -130,6 +130,20 @@ fn read_only() -> Result<Vec<String>> {
     Ok(locked.map(|a| a.name).collect())
 }
 
+/// The account `--account` limits a command to: one of the config, and not a read-only one.
+fn scope(a: &Args) -> Result<Option<&str>> {
+    let Some(name) = a.val("account") else {
+        return Ok(None);
+    };
+    if crate::pick(Some(name))?
+        .iter()
+        .any(|a| a.mailroom.is_some())
+    {
+        bail!("{name} is a Mailroom inbox, read-only: nothing changes there");
+    }
+    Ok(Some(name))
+}
+
 fn show_picks(picks: &[Pick], n: usize) {
     for p in picks.iter().take(n) {
         println!(
@@ -328,7 +342,7 @@ pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
     } else {
         vec![group.to_string()]
     };
-    let locked = read_only()?;
+    let (locked, account) = (read_only()?, scope(a)?);
     let mut store = Store::open(&crate::db_path())?;
     let mut trouble = Trouble::default();
     for name in names {
@@ -348,10 +362,11 @@ pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
         }
         let mine: Vec<&Value> = (g["picks"].as_array().into_iter().flatten())
             .filter(|p| !locked.iter().any(|l| p["account"] == **l))
+            .filter(|p| account.is_none_or(|a| p["account"] == a))
             .collect();
         if g["unsubscribe"] == true {
             let senders: BTreeSet<&str> = mine.iter().filter_map(|p| p["email"].as_str()).collect();
-            if let Err(e) = unsubscribe_all(h, &store, &senders, a.on("yes"), &mut trouble) {
+            if let Err(e) = unsubscribe_all(h, &store, &senders, a, &mut trouble) {
                 trouble.add("unsubscribe", e);
             }
         }
@@ -373,13 +388,13 @@ fn unsubscribe_all(
     h: &Hands,
     store: &Store,
     senders: &BTreeSet<&str>,
-    yes: bool,
+    a: &Args,
     trouble: &mut Trouble,
 ) -> Result<()> {
-    let locked = read_only()?;
+    let (locked, account, yes) = (read_only()?, scope(a)?, a.on("yes"));
     let mut targets = Vec::new();
     for sender in senders {
-        let Some((account, id)) = act::latest_from(&store.db, sender, None, &locked)? else {
+        let Some((account, id)) = act::latest_from(&store.db, sender, account, &locked)? else {
             println!("  {sender}: no message from them in the index");
             continue;
         };
@@ -428,12 +443,10 @@ pub fn by_query_with(a: &Args, action: Action, h: &Hands) -> Result<Value> {
         Action::Archive => format!("in:inbox {q}"),
         Action::Trash => q,
     };
+    let account = scope(a)?;
     let mut store = Store::open(&crate::db_path())?;
     for name in read_only()? {
-        if a.val("account") == Some(name.as_str()) {
-            bail!("{name} is a Mailroom inbox, read-only: nothing changes there");
-        }
-        if act::has_mail(&store.db, &name)? {
+        if account.is_none() && act::has_mail(&store.db, &name)? {
             let there = crate::select_at(&crate::db_path(), &q, Some(&name), 1);
             if there.is_ok_and(|(hits, _)| !hits.is_empty()) {
                 note(&format!("{name} is read-only: its mail is left out"));
@@ -442,7 +455,7 @@ pub fn by_query_with(a: &Args, action: Action, h: &Hands) -> Result<Value> {
         }
     }
     let (n, json, yes) = (a.num("limit", 500)?, a.on("json"), a.on("yes"));
-    let (hits, more) = crate::select_at(&crate::db_path(), &q, a.val("account"), n)?;
+    let (hits, more) = crate::select_at(&crate::db_path(), &q, account, n)?;
     let picks: Vec<Pick> = hits.iter().map(Pick::from_hit).collect();
     let mut above = String::new();
     if more {
@@ -483,9 +496,9 @@ pub fn undo(a: &Args) -> Result<()> {
     undo_with(a, &Hands::real())
 }
 
-/// Reverse the newest run not undone yet, in every account it changed.
+/// Reverse the newest run not undone yet, in every account it changed or in `--account` alone.
 pub fn undo_with(a: &Args, h: &Hands) -> Result<()> {
-    let run = h.journal.last_run()?;
+    let run = h.journal.last_run(scope(a)?)?;
     if run.is_empty() {
         println!("Nothing to undo.");
         return Ok(());
@@ -576,11 +589,13 @@ pub fn unsubscribe(a: &Args) -> Result<()> {
 }
 
 pub fn unsubscribe_with(a: &Args, h: &Hands) -> Result<()> {
+    let account = scope(a)?;
     let store = graph_store()?;
     if let Some(sender) = a.pos.first() {
         let (email, _) = crate::graph::resolve(&store.db, sender)
             .or_else(|_| Ok::<_, anyhow::Error>((sender.to_lowercase(), String::new())))?;
-        let Some((account, id)) = act::latest_from(&store.db, &email, None, &read_only()?)? else {
+        let Some((account, id)) = act::latest_from(&store.db, &email, account, &read_only()?)?
+        else {
             println!("  {email}: no message from them in the index");
             return Ok(());
         };
@@ -599,7 +614,7 @@ pub fn unsubscribe_with(a: &Args, h: &Hands) -> Result<()> {
         return Ok(());
     }
     let days = a.val("days").map(str::parse).transpose()?.unwrap_or(90i64);
-    let rows = act::unsubscribe_candidates(&store.db, days, a.num("limit", 25)?)?;
+    let rows = act::unsubscribe_candidates_in(&store.db, account, days, a.num("limit", 25)?)?;
     if a.on("json") {
         println!("{}", pretty(&Value::Array(rows)));
         return Ok(());

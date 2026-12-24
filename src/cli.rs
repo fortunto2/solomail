@@ -23,7 +23,9 @@ pub const USAGE: &str =
                                           the rest archived (never trashed), logged
   solomail archive QUERY [--yes]          take matching mail out of the inbox
   solomail trash QUERY [--yes]            move matching mail to Gmail's trash (30 days)
-  solomail undo [--yes]                   reverse the last archive or trash
+  solomail undo [--yes]                   reverse the last command that archived or trashed,
+                                          in every account it changed
+                                          (all of these take --account A for one box)
   solomail unsubscribe [SENDER] [--yes]   senders to unsubscribe from; with SENDER, the
                                           RFC 8058 one-click POST (never sends mail)
   solomail judge [-n N]                   the decision model labels your N top people
