@@ -85,14 +85,28 @@ fn act_on(h: &Hands, store: &mut Store, picks: &[Pick], action: Action, yes: boo
         println!("Run again with --yes to do it (`solomail undo` reverses it).");
         return Ok(());
     }
-    let title = format!("{} {} message(s)?", action.name(), picks.len());
-    if !crate::approve::confirm(action.name(), &title, &picks_text(picks, 40))? {
+    let Some(done) = change(h, store, picks, action, "")? else {
         println!("Not approved in the window: nothing changed.");
         return Ok(());
-    }
-    let done = act::apply(&h.journal, store, picks, action, h.writer);
+    };
     say_done(action, &done);
     done.whole().map(drop)
+}
+
+/// Ask in the window, then change the mail. `note` goes above the list the owner reads.
+fn change(
+    h: &Hands,
+    store: &mut Store,
+    picks: &[Pick],
+    action: Action,
+    note: &str,
+) -> Result<Option<Applied>> {
+    let title = format!("{} {} message(s)?", action.name(), picks.len());
+    let body = format!("{note}{}", picks_text(picks, 40));
+    if !crate::approve::confirm(action.name(), &title, &body)? {
+        return Ok(None);
+    }
+    Ok(Some(act::apply(&h.journal, store, picks, action, h.writer)))
 }
 
 fn say_done(action: Action, done: &Applied) {
@@ -343,20 +357,69 @@ pub fn keep(a: &Args) -> Result<()> {
 }
 
 pub fn by_query(a: &Args, action: Action) -> Result<()> {
+    let out = by_query_with(a, action, &Hands::real())?;
+    if a.on("json") {
+        println!("{}", pretty(&out));
+    }
+    failures(&out)
+}
+
+/// Archive or trash what a query finds, read strictly (`crate::select_at`): a condition that
+/// cannot be applied is an error, never a wider search. Returns what `--json` prints.
+pub fn by_query_with(a: &Args, action: Action, h: &Hands) -> Result<Value> {
     let q = a.words(
         0,
         "a query (words and Gmail operators, e.g. 'in:inbox from:shop.com')",
     )?;
-    let n = a.num("limit", 500)?;
+    // on its own first: with a condition added, an empty query would take the whole inbox
+    crate::search::Query::parse_strict(&q, None, chrono::Utc::now().timestamp_millis())?;
     // archiving takes mail out of the inbox and undo puts it back there: nothing else is meant
     let q = match action {
         Action::Archive => format!("in:inbox {q}"),
         Action::Trash => q,
     };
-    let hits = crate::search_at(&crate::db_path(), &q, a.val("account"), n)?;
+    let (n, json, yes) = (a.num("limit", 500)?, a.on("json"), a.on("yes"));
+    let (hits, more) = crate::select_at(&crate::db_path(), &q, a.val("account"), n)?;
     let picks: Vec<Pick> = hits.iter().map(Pick::from_hit).collect();
+    let mut note = String::new();
+    if more {
+        note = format!("More mail matches than the limit: only {n} are taken (-n).\n");
+        crate::approve::note(note.trim_end());
+    }
+    let mut out = json!({"action": action.name(), "matched": picks.len(), "limit": n, "more": more,
+        "applied": false, "messages": picks.iter().map(Pick::json).collect::<Vec<_>>()});
     let mut store = Store::open(&crate::db_path())?;
-    act_on(&Hands::real(), &mut store, &picks, action, a.on("yes"))
+    if !yes || picks.is_empty() {
+        if !json {
+            act_on(h, &mut store, &picks, action, yes)?;
+        }
+        return Ok(out);
+    }
+    let Some(done) = change(h, &mut store, &picks, action, &note)? else {
+        if !json {
+            println!("Not approved in the window: nothing changed.");
+        }
+        return Ok(out);
+    };
+    if !json {
+        say_done(action, &done);
+    }
+    out["applied"] = json!(true);
+    out["changed"] = json!(done.changed);
+    out["missing"] = json!(done.missing);
+    out["failed"] = json!(done.failed_json());
+    Ok(out)
+}
+
+/// The accounts a JSON result says failed, as the command's error.
+fn failures(out: &Value) -> Result<()> {
+    let failed: Vec<String> = (out["failed"].as_array().into_iter().flatten())
+        .map(|f| format!("{}: {}", s(f, "account"), s(f, "error")))
+        .collect();
+    if !failed.is_empty() {
+        bail!("{}", failed.join("; "));
+    }
+    Ok(())
 }
 
 pub fn undo(a: &Args) -> Result<()> {

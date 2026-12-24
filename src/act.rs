@@ -106,6 +106,11 @@ impl Pick {
             date: s("date"),
         }
     }
+
+    pub fn json(&self) -> Value {
+        json!({"account": self.account, "id": self.id, "from": self.from,
+            "subject": self.subject, "date": self.date})
+    }
 }
 
 pub fn log_path() -> PathBuf {
@@ -359,6 +364,11 @@ pub struct Applied {
 }
 
 impl Applied {
+    pub fn failed_json(&self) -> Vec<Value> {
+        let one = |(account, e): &(String, anyhow::Error)| json!({"account": account, "error": format!("{e:#}")});
+        self.failed.iter().map(one).collect()
+    }
+
     /// How many letters changed, or an error when an account failed.
     pub fn whole(&self) -> Result<usize> {
         if self.failed.is_empty() {
