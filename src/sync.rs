@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::TransactionBehavior;
 use serde_json::Value;
 
@@ -180,9 +180,22 @@ fn rows<'a>(page: &'a Value, key: &str, sign: &str) -> Result<&'a [Value]> {
     }
 }
 
+/// The token of the page after `page`, None at the end. One seen before would lead round the
+/// same pages for ever.
+fn next_page(page: &Value, seen: &mut HashSet<String>) -> Result<Option<String>> {
+    let next = page["nextPageToken"].as_str().filter(|t| !t.is_empty());
+    if let Some(token) = next {
+        ensure!(
+            seen.insert(token.to_string()),
+            "Gmail's list of pages repeats itself; nothing was changed"
+        );
+    }
+    Ok(next.map(str::to_string))
+}
+
 fn list_all(api: &dyn Gmail, progress: bool) -> Result<HashSet<String>> {
     let mut ids = HashSet::new();
-    let mut page: Option<String> = None;
+    let (mut page, mut seen) = (None::<String>, HashSet::new());
     loop {
         let v = api.list(page.as_deref())?;
         for m in rows(&v, "messages", "resultSizeEstimate")? {
@@ -194,9 +207,9 @@ fn list_all(api: &dyn Gmail, progress: bool) -> Result<HashSet<String>> {
         if progress {
             eprint!("\r  listed {} ids", ids.len());
         }
-        match v["nextPageToken"].as_str() {
-            Some(t) if !t.is_empty() => page = Some(t.to_string()),
-            _ => break,
+        page = next_page(&v, &mut seen)?;
+        if page.is_none() {
+            break;
         }
     }
     if progress {
@@ -263,15 +276,15 @@ fn incremental(
         latest: start,
         ..Default::default()
     };
-    let mut page: Option<String> = None;
+    let (mut page, mut seen) = (None::<String>, HashSet::new());
     loop {
         let Some(v) = api.history(start, page.as_deref())? else {
             return Ok(None);
         };
         ch.read(&v)?;
-        match v["nextPageToken"].as_str() {
-            Some(t) if !t.is_empty() => page = Some(t.to_string()),
-            _ => break,
+        page = next_page(&v, &mut seen)?;
+        if page.is_none() {
+            break;
         }
     }
     put_labels(store, account, api)?;
@@ -643,6 +656,26 @@ mod tests {
         api.answer_first(&[first, Value::Null]);
         assert!(sync(&mut s, "rs", &api, &opt).is_err());
         assert_eq!(sync(&mut s, "rs", &api, &opt).unwrap().fetched, 1, "new");
+    }
+
+    #[test]
+    fn a_page_token_that_repeats_ends_the_run() {
+        let (_d, mut s) = store();
+        let api = Fake::new(&["a", "b"], &[]);
+        let opt = Options::default();
+        let page = |next: &str| {
+            json!({"messages": [{"id": "a"}], "history": [], "historyId": "102",
+                "nextPageToken": next})
+        };
+        // Round two pages; after them the fake would answer with the true, last one.
+        let round = [page("2"), page("3"), page("2")];
+        for mode in ["full", "incremental"] {
+            api.answer_first(&round);
+            let e = sync(&mut s, "rs", &api, &opt).unwrap_err();
+            assert!(e.to_string().contains("repeats"), "{mode}: {e:#}");
+            assert_eq!(sync(&mut s, "rs", &api, &opt).unwrap().mode, mode);
+            assert_eq!(s.count().unwrap(), 2);
+        }
     }
 
     #[test]
