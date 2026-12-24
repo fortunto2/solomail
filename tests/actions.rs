@@ -395,6 +395,24 @@ fn a_dead_unsubscribe_link_stops_nothing_and_nobody_is_asked_twice() {
 }
 
 #[test]
+fn an_unsubscribe_logged_after_a_torn_line_is_not_asked_again() {
+    let d = Desk::new();
+    newsletters(&d);
+    let log = d.dir.path().join("actions.jsonl");
+    std::fs::write(&log, r#"{"at":"2026-01-01","act"#).unwrap();
+    d.run(&["noreply@a.example", "--yes"], tidy::unsubscribe_with)
+        .unwrap();
+    assert_eq!(d.calls(), ["post https://a.example/u"]);
+    d.run(&["unsubscribe", "--yes"], tidy::apply_with).unwrap();
+    let calls = d.calls();
+    assert!(calls.contains(&"post https://b.example/u".into()));
+    assert!(
+        !calls.contains(&"post https://a.example/u".into()),
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn a_no_and_a_window_nobody_answered_end_differently() {
     use std::os::unix::fs::PermissionsExt;
     let d = Desk::new();
@@ -452,24 +470,6 @@ fn keep_reports_what_it_did_and_forgets_no_run() {
     d.mail.lock().unwrap().down.push("l2f".into());
     let e = d.run(&["-n", "1", "--yes"], tidy::keep_with).unwrap_err();
     assert!(e.to_string().contains("l2f"), "{e:#}");
-#[test]
-fn an_unsubscribe_logged_after_a_torn_line_is_not_asked_again() {
-    let d = Desk::new();
-    newsletters(&d);
-    let log = d.dir.path().join("actions.jsonl");
-    std::fs::write(&log, r#"{"at":"2026-01-01","act"#).unwrap();
-    d.run(&["noreply@a.example", "--yes"], tidy::unsubscribe_with)
-        .unwrap();
-    assert_eq!(d.calls(), ["post https://a.example/u"]);
-    d.run(&["unsubscribe", "--yes"], tidy::apply_with).unwrap();
-    let calls = d.calls();
-    assert!(calls.contains(&"post https://b.example/u".into()));
-    assert!(
-        !calls.contains(&"post https://a.example/u".into()),
-        "{calls:?}"
-    );
-}
-
     let last: Value = serde_json::from_str(&read("keep-last.json")).unwrap();
     let (l2f, rs) = (&last["accounts"][0], &last["accounts"][1]);
     assert_eq!(
@@ -703,3 +703,31 @@ fn the_terminal_view_lists_what_waits_fires_or_matters_at_any_age() {
     );
 }
 
+#[test]
+fn n_shows_every_older_letter_that_matters() {
+    let d = Desk::new();
+    let starred = &["INBOX", "IMPORTANT", "STARRED", "CATEGORY_UPDATES"][..];
+    for i in 0..25 {
+        let subject = format!("Statement {i}.");
+        let at = format!("rs/bill{i}");
+        d.add(&at, "Bank <statements@bank.example>", &subject, starred, 12);
+    }
+    let shell = |args: &[&str]| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_solomail"))
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let short = shell(&["-n", "15"]);
+    assert!(short.contains("Important, older (25)"), "{short}");
+    assert!(short.contains("and 10 more (-n to see them)"), "{short}");
+    let whole = shell(&["-n", "100"]);
+    assert_eq!(whole.matches("Statement ").count(), 25, "{whole}");
+    assert!(!whole.contains("-n to see them"), "{whole}");
+    // An agent reads all it is given: the newest, and how many there are.
+    let v: Value = serde_json::from_str(&shell(&["--json"])).unwrap();
+    let older = &v["important_older"];
+    assert_eq!(older["messages"], 25);
+    assert_eq!(older["newest"].as_array().unwrap().len(), 20);
+}
