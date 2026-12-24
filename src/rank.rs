@@ -45,7 +45,7 @@ const FREE_MAIL: &[&str] = &[
 ];
 
 pub struct Who {
-    own: HashSet<String>,
+    pub own: HashSet<String>,
     /// account -> its own domain, when that is not free mail
     domains: HashMap<String, String>,
     contacts: HashSet<String>,

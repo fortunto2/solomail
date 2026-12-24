@@ -6,14 +6,15 @@
 //! robot senders count against it. With the decision model's verdict
 //! (`--judge`), that verdict counts most. What does not matter is grouped
 //! (promotions, social, notifications, production alerts, old inbox mail, senders to unsubscribe
-//! from), each group with the action it suggests. The plan is saved, and
-//! `solomail apply GROUP --yes` does exactly what was shown, nothing newer.
+//! from), each group with the action it suggests. The plan is saved under an id made from its
+//! content, and `solomail apply GROUP --plan ID --yes` does what that view showed, nothing
+//! newer, less the letters that have since left the inbox or come to matter.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
-use rusqlite::{Connection, params};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::store::iso;
@@ -203,6 +204,8 @@ pub struct Item {
     /// A production alert that is still firing, as far as the mail says (`mark_open`): it stays
     /// in the inbox, in no group of the plan, and outside `keep`'s cap.
     pub open_alert: bool,
+    /// When the owner last wrote in its thread.
+    pub replied: Option<i64>,
 }
 
 impl Item {
@@ -249,7 +252,6 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
         db,
         "SELECT e.dst FROM edges e JOIN own o ON o.email = e.src",
     )?;
-    let own = set(db, "SELECT email FROM own")?;
     let sent = last_sent(db)?;
     let who = crate::rank::Who::load(db)?;
     let mut st = db.prepare(
@@ -281,7 +283,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
     for row in rows {
         let (account, id, thread, date_ms, email, from, subject, labels, action, p, importance) =
             row?;
-        if own.contains(&email) {
+        if who.own.contains(&email) {
             continue;
         }
         let labels: Vec<String> = labels.split_whitespace().map(String::from).collect();
@@ -405,6 +407,7 @@ pub fn items(db: &Connection, since_ms: i64, before_ms: i64) -> Result<Vec<Item>
             importance,
             protected,
             waiting,
+            replied,
         });
     }
     mark_open(db, &mut out)?;
@@ -683,18 +686,39 @@ fn by_subject<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<Value> {
         .collect()
 }
 
+/// The newest plan, whoever asked for it.
 pub fn plan_path() -> PathBuf {
     crate::db_path().with_file_name("plan.json")
+}
+
+/// The plan of one view.
+fn plan_file(id: &str) -> PathBuf {
+    crate::db_path().with_file_name(format!("plan-{id}.json"))
+}
+
+/// Who reads a view. A plan remembers it: a bare `apply` acts on the owner's own view only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// `solomail` in a terminal.
+    Owner,
+    /// `mail_inbox`, or a script.
+    Agent,
 }
 
 /// How many older important letters the view lists; it counts them all.
 const OLDER: usize = 20;
 
+/// `view_for` the owner at a terminal.
+pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
+    view_for(db, days, now_ms, Reader::Owner)
+}
+
 /// The inbox view and its plan. `days`: how far back counts as new. The groups cover new mail
 /// and mail over 30 days old; what waits for a reply is listed whatever its age, and so is
 /// important mail that came before `days` (`important_older`, less what waits or is an open
-/// alert, which have lists of their own): a letter that matters is never in no list.
-pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
+/// alert, which have lists of their own): a letter that matters is never in no list. `plan` is
+/// the id under which `apply` finds this very plan again.
+pub fn view_for(db: &Connection, days: i64, now_ms: i64, reader: Reader) -> Result<Value> {
     let bar = crate::rules::load()?.weights.important;
     let since = now_ms - days * 86_400_000;
     let old_cut = now_ms - 30 * 86_400_000;
@@ -758,17 +782,18 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
                     "action": if *name == "trash" { "trash" } else { "archive" },
                     "unsubscribe": *name == "unsubscribe",
                     "picks": list.iter().map(|i| json!({"account": i.account, "id": i.id,
-                        "email": i.email, "from": i.from, "subject": i.subject, "date": iso(i.date_ms)}))
+                        "email": i.email, "from": i.from, "subject": i.subject, "date": iso(i.date_ms),
+                        "replied": i.replied}))
                         .collect::<Vec<_>>(),
                 }),
             );
         }
     }
-    let plan = json!({"made_at": now_ms, "days": days, "groups": saved});
-    std::fs::write(plan_path(), serde_json::to_string_pretty(&plan)?)?;
+    let plan = save_plan(days, now_ms, reader, saved)?;
 
     Ok(json!({
         "days": days,
+        "plan": plan,
         "new_in_inbox": recent.len(),
         "important": important.iter().map(|i| i.json()).collect::<Vec<_>>(),
         "important_older": {"messages": older.len(),
@@ -781,14 +806,82 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
     }))
 }
 
-/// A saved plan group, and how old the plan is in minutes.
-pub fn planned(group: &str) -> Result<(Value, i64)> {
-    let text = std::fs::read_to_string(plan_path())
-        .context("no plan yet: run `solomail` (or `solomail inbox`) first")?;
-    let plan: Value = serde_json::from_str(&text)?;
+/// Write a plan under its id and as the newest one. The id is a hash of what the plan would do,
+/// so two views of the same mail share it, and a plan the owner has read stays his when an
+/// agent asks for the same view.
+fn save_plan(
+    days: i64,
+    now_ms: i64,
+    reader: Reader,
+    groups: serde_json::Map<String, Value>,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(json!([days, groups]).to_string());
+    let id: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+    let owner = reader == Reader::Owner || plan(Some(&id)).is_ok_and(|p| p["owner"] == true);
+    let plan = json!({"id": id, "owner": owner, "made_at": now_ms, "days": days, "groups": groups});
+    let text = serde_json::to_string_pretty(&plan)?;
+    drop_old_plans();
+    for path in [plan_file(&id), plan_path()] {
+        write_whole(&path, &text)?;
+    }
+    Ok(id)
+}
+
+/// Replace a file in one step: a reader sees the old plan or the new one, never half of one.
+fn write_whole(path: &std::path::Path, text: &str) -> Result<()> {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// `apply` refuses a plan older than a day, so the files of those go. Best effort.
+fn drop_old_plans() {
+    let day = std::time::Duration::from_secs(86_400);
+    let dir = plan_path().with_file_name("");
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let age = e.metadata().and_then(|m| m.modified()).map(|t| t.elapsed());
+        if name.starts_with("plan-") && matches!(age, Ok(Ok(a)) if a > day) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// A saved plan: the one with this id, or the newest when the owner is the one who saw it.
+pub fn plan(id: Option<&str>) -> Result<Value> {
+    let Some(id) = id else {
+        let text = std::fs::read_to_string(plan_path())
+            .context("no plan yet: run `solomail` (or `solomail inbox`) first")?;
+        let plan: Value = serde_json::from_str(&text)?;
+        if plan["owner"] == false {
+            bail!(
+                "the newest plan ({}, last {} days) came from an agent's view, not yours: name it \
+                 with --plan, or run `solomail` again and read the new one",
+                plan["id"].as_str().unwrap_or("?"),
+                plan["days"]
+            );
+        }
+        return Ok(plan);
+    };
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("{id:?} is not a plan id");
+    }
+    let text = std::fs::read_to_string(plan_file(id))
+        .with_context(|| format!("no plan {id} (they are kept for a day): run `solomail` again"))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+/// A group of a plan as it may be applied now, and how old the plan is in minutes. Picks that
+/// left the inbox since, or are now starred, under an important label or answered, are taken
+/// out and counted in `dropped`.
+pub fn plan_group(db: &Connection, plan: &Value, group: &str) -> Result<(Value, i64)> {
     let age =
         (chrono::Utc::now().timestamp_millis() - plan["made_at"].as_i64().unwrap_or(0)) / 60_000;
-    let g = plan["groups"].get(group).cloned().with_context(|| {
+    let mut g = plan["groups"].get(group).cloned().with_context(|| {
         let names: Vec<&str> = plan["groups"]
             .as_object()
             .map(|m| m.keys().map(String::as_str).collect())
@@ -798,5 +891,55 @@ pub fn planned(group: &str) -> Result<(Value, i64)> {
             names.join(", ")
         )
     })?;
+    let (names, important) = (label_names(db)?, crate::inbox_config().important);
+    let mut keep = Vec::new();
+    let mut dropped = 0;
+    for p in g["picks"].as_array().cloned().unwrap_or_default() {
+        if still_planned(db, &p, &names, &important)? {
+            keep.push(p);
+        } else {
+            dropped += 1;
+        }
+    }
+    g["picks"] = json!(keep);
+    g["dropped"] = json!(dropped);
     Ok((g, age))
+}
+
+fn still_planned(
+    db: &Connection,
+    pick: &Value,
+    names: &HashMap<(String, String), String>,
+    important: &[String],
+) -> Result<bool> {
+    let (account, id) = (
+        pick["account"].as_str().unwrap_or(""),
+        pick["id"].as_str().unwrap_or(""),
+    );
+    let row: Option<(String, Option<i64>)> = db
+        .prepare_cached(
+            "SELECT m.labels, (SELECT max(s.date_ms) FROM messages s WHERE s.account = m.account \
+                 AND s.thread_id = m.thread_id AND s.labels LIKE '% SENT %') \
+             FROM messages m WHERE m.account = ?1 AND m.id = ?2",
+        )?
+        .query_row([account, id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((labels, replied)) = row else {
+        return Ok(false);
+    };
+    let has = |l: &str| labels.split_whitespace().any(|x| x == l);
+    let protected = labels
+        .split_whitespace()
+        .filter_map(|l| names.get(&(account.to_string(), l.to_string())))
+        .any(|n| under(n, important));
+    Ok(has("INBOX")
+        && !has("STARRED")
+        && !protected
+        && replied.unwrap_or(0) <= pick["replied"].as_i64().unwrap_or(0))
+}
+
+/// `plan_group` of the owner's newest plan.
+pub fn planned(group: &str) -> Result<(Value, i64)> {
+    let store = crate::store::Store::open(&crate::db_path())?;
+    plan_group(&store.db, &plan(None)?, group)
 }

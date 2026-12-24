@@ -172,10 +172,11 @@ pub fn graph(person: &str, path_to: Option<&str>, n: usize) -> Result<Value> {
 pub fn inbox(days: usize) -> Result<Value> {
     let mut store = Store::open(&crate::db_path())?;
     crate::graph::refresh(&mut store)?;
-    crate::inbox::view(
+    crate::inbox::view_for(
         &store.db,
         days as i64,
         chrono::Utc::now().timestamp_millis(),
+        crate::inbox::Reader::Agent,
     )
 }
 
@@ -308,7 +309,7 @@ impl Server {
 
     #[tool(
         annotations(read_only_hint = true, open_world_hint = false),
-        description = "What matters in the user's inbox now, and a plan for the rest: important messages (from people the user writes to, threads they answered, important labels), then groups (promotions, social, notifications, production alerts: archive when resolved and never unsubscribe, old, senders to unsubscribe from) with a suggested action each. Read-only: to act, the user runs `solomail apply <group> --yes`; ask them first."
+        description = "What matters in the user's inbox now, and a plan for the rest: important messages (from people the user writes to, threads they answered, important labels), `awaiting_reply` (at any age), `important_older` (important mail from before `days`), `open_alerts` (production alerts nothing has resolved: they stay in the inbox), then groups (promotions, social, notifications, resolved alerts: never unsubscribe, old, senders to unsubscribe from) with a suggested action each. `plan` is the id of this very plan. Read-only: to act, the user runs `solomail apply <group> --plan <plan> --yes`; ask them first."
     )]
     async fn mail_inbox(
         &self,

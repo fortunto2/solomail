@@ -315,3 +315,74 @@ fn a_login_code_in_a_subject_is_masked_in_the_view_and_the_plan() {
         assert!(shown.contains("Your verification code is ["), "{shown}");
     }
 }
+
+#[test]
+fn a_plan_is_applied_by_the_id_of_the_view_that_showed_it() {
+    let mut b = Box_::new();
+    let shop = "Shop <noreply@shop.example>";
+    for (id, age) in [
+        ("new", 1),
+        ("star", 1),
+        ("gone", 1),
+        ("mine", 1),
+        ("ten", 10),
+    ] {
+        b.add(Letter(id, shop, "Deals", &["INBOX"], age, PLAIN));
+    }
+    let picks = |g: &serde_json::Value| -> Vec<String> {
+        let picks = g["picks"].as_array().unwrap().iter();
+        let mut v: Vec<String> = picks
+            .map(|p| p["id"].as_str().unwrap().to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    let read = b.view(3);
+    let id = read["plan"].as_str().unwrap();
+    assert_eq!(
+        picks(&inbox::planned("notifications").unwrap().0),
+        ["gone", "mine", "new", "star"]
+    );
+
+    // the same view asked for by an agent is the plan the owner has read
+    let same = solomail::mcp::inbox(3).unwrap();
+    assert_eq!(same["plan"], id);
+    assert!(inbox::planned("notifications").is_ok());
+
+    // another one is not: a bare apply is refused, the id still finds what was read
+    let other = solomail::mcp::inbox(30).unwrap();
+    assert_ne!(other["plan"], id);
+    let refused = inbox::planned("notifications").unwrap_err().to_string();
+    assert!(
+        refused.contains("--plan") && refused.contains(other["plan"].as_str().unwrap()),
+        "{refused}"
+    );
+    let plan = inbox::plan(Some(id)).unwrap();
+    let (g, _) = inbox::plan_group(&b.s.db, &plan, "notifications").unwrap();
+    assert_eq!(picks(&g), ["gone", "mine", "new", "star"]);
+    assert_eq!(g["dropped"], 0);
+
+    // what came to matter since, or left the inbox, is not touched
+    b.add(Letter(
+        "star",
+        shop,
+        "Deals",
+        &["INBOX", "STARRED"],
+        1,
+        PLAIN,
+    ));
+    b.add(Letter("gone", shop, "Deals", &["UNREAD"], 1, PLAIN));
+    b.s.db
+        .execute(
+            "UPDATE messages SET thread_id = 't-mine', labels = ' SENT ' WHERE id = 'ten'",
+            [],
+        )
+        .unwrap();
+    let (g, _) = inbox::plan_group(&b.s.db, &plan, "notifications").unwrap();
+    assert_eq!((picks(&g), &g["dropped"]), (vec!["new".into()], &3.into()));
+
+    assert!(inbox::plan(Some("../plan")).is_err());
+    let left = std::fs::read_dir(inbox::plan_path().parent().unwrap()).unwrap();
+    let left = left.map(|e| e.unwrap().file_name().into_string().unwrap());
+    assert_eq!(left.filter(|n| n.ends_with(".tmp")).count(), 0);
+}
