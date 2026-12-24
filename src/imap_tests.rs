@@ -1,0 +1,232 @@
+//! imap.rs: messages, folders and moves, against a server in memory.
+
+use super::*;
+
+const REPLY: &[u8] = b"From: =?UTF-8?B?0JDQvdC90LA=?= <Anna@Example.com>\r\n\
+To: me@icloud.com\r\n\
+Subject: Re: =?UTF-8?Q?=D0=B4=D0=BE=D0=B3=D0=BE=D0=B2=D0=BE=D1=80?=\r\n\
+Date: Tue, 1 Dec 2026 10:00:00 +0000\r\n\
+Message-ID: <b@x>\r\n\
+In-Reply-To: <a@x>\r\n\
+References: <a@x>\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed; boundary=\"B\"\r\n\
+\r\n\
+--B\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<p>Signed &amp; attached</p>\r\n\
+--B\r\n\
+Content-Type: application/pdf; name=\"contract.pdf\"\r\n\
+Content-Disposition: attachment; filename=\"contract.pdf\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+JVBERi0=\r\n\
+--B--\r\n";
+
+const FIRST: &[u8] = b"From: me@icloud.com\r\nTo: anna@example.com\r\nSubject: contract\r\n\
+Message-ID: <a@x>\r\nDate: Mon, 30 Nov 2026 09:00:00 +0000\r\n\r\nPlease sign.\r\n";
+
+#[test]
+fn a_raw_message_becomes_a_row_in_the_thread_it_answers() {
+    let m = message("icloud", "id1".into(), REPLY, 0);
+    assert_eq!(m.subject, "Re: договор");
+    assert_eq!(
+        m.from,
+        vec![Addr {
+            name: "Анна".into(),
+            email: "anna@example.com".into()
+        }]
+    );
+    assert_eq!(m.body.trim(), "Signed & attached");
+    assert_eq!(m.attachments, ["contract.pdf"]);
+    assert_eq!(
+        m.date_ms, 1_796_119_200_000,
+        "the Date header without INTERNALDATE"
+    );
+    let first = message("icloud", "id0".into(), FIRST, 5);
+    assert_eq!(first.date_ms, 5, "INTERNALDATE wins");
+    assert_eq!(
+        m.thread_id, first.thread_id,
+        "reply and original share a thread"
+    );
+    let other = message("icloud", "id2".into(), b"Subject: x\r\n\r\nno ids", 0);
+    assert_eq!(other.thread_id, "id2");
+}
+
+#[test]
+fn folders_and_flags_map_to_the_labels_search_knows() {
+    let f = |name: &str, special: Option<&str>| {
+        folder_labels(&Folder {
+            name: name.into(),
+            special: special.map(String::from),
+        })
+    };
+    assert_eq!(f("INBOX", None), ["INBOX"]);
+    assert_eq!(f("Sent Messages", None), ["SENT"]);
+    assert_eq!(f("Junk", Some("\\Junk")), ["SPAM"]);
+    assert_eq!(f("Deleted Messages", None), ["TRASH"]);
+    assert_eq!(f("Archive", Some("\\Archive")), ["Archive"]);
+    assert_eq!(flag_labels(&["\\Flagged".into()]), ["UNREAD", "STARRED"]);
+    assert!(flag_labels(&["\\Seen".into()]).is_empty());
+}
+
+/// A server in memory: folder -> (uidvalidity, uid -> (flags, raw)).
+type Stored = (u32, Vec<String>, Vec<u8>);
+
+struct Fake {
+    boxes: Vec<(Folder, u32, Vec<Stored>)>,
+    fetched: usize,
+}
+
+impl Mailbox for Fake {
+    fn folders(&mut self) -> Result<Vec<Folder>> {
+        Ok(self.boxes.iter().map(|b| b.0.clone()).collect())
+    }
+    fn uids(&mut self, folder: &str) -> Result<Listing> {
+        let b = self.boxes.iter().find(|b| b.0.name == folder).unwrap();
+        Ok((b.1, b.2.iter().map(|(u, f, _)| (*u, f.clone())).collect()))
+    }
+    fn fetch(&mut self, folder: &str, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>, i64)>> {
+        let b = self.boxes.iter().find(|b| b.0.name == folder).unwrap();
+        let out: Vec<_> =
+            b.2.iter()
+                .filter(|(u, _, _)| uids.contains(u))
+                .map(|(u, _, raw)| (*u, raw.clone(), 1000))
+                .collect();
+        self.fetched += out.len();
+        Ok(out)
+    }
+}
+
+fn folder(name: &str, special: Option<&str>) -> Folder {
+    Folder {
+        name: name.into(),
+        special: special.map(String::from),
+    }
+}
+
+#[test]
+fn sync_fetches_new_relabels_changed_drops_gone_and_skips_junk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("m.db")).unwrap();
+    let mut api = Fake {
+        fetched: 0,
+        boxes: vec![
+            (folder("INBOX", None), 7, vec![(1, vec![], REPLY.to_vec())]),
+            (
+                folder("Sent Messages", Some("\\Sent")),
+                7,
+                vec![(1, vec!["\\Seen".into()], FIRST.to_vec())],
+            ),
+            (
+                folder("Junk", Some("\\Junk")),
+                7,
+                vec![(1, vec![], FIRST.to_vec())],
+            ),
+            (folder("Notes", None), 7, vec![(1, vec![], FIRST.to_vec())]),
+        ],
+    };
+    let r = sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
+    assert_eq!((r.mode, r.fetched, r.deleted), ("full", 2, 0));
+    let hits = crate::search_at(&dir.path().join("m.db"), "договор is:unread", None, 10).unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0]["account"], "icloud");
+    assert!(
+        crate::search_at(&dir.path().join("m.db"), "in:sent contract", None, 10)
+            .unwrap()
+            .len()
+            == 1
+    );
+
+    // Read on the phone, the sent copy deleted: nothing fetched again.
+    api.boxes[0].2[0].1 = vec!["\\Seen".into()];
+    api.boxes[1].2.clear();
+    let r = sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
+    assert_eq!(
+        (r.mode, r.fetched, r.relabeled, r.deleted),
+        ("incremental", 0, 1, 1)
+    );
+    assert_eq!(api.fetched, 2);
+    assert!(
+        crate::search_at(&dir.path().join("m.db"), "договор is:unread", None, 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.state("icloud").unwrap().email, "me@icloud.com");
+}
+
+#[test]
+fn an_imap_account_needs_its_address_and_not_both_sources() {
+    let ok = crate::parse_accounts(
+        "[accounts.icloud]\nimap = \"imap.mail.me.com\"\nemail = \"Me@iCloud.com\"\n",
+    )
+    .unwrap();
+    assert_eq!(ok[0].imap.as_deref(), Some("imap.mail.me.com"));
+    assert_eq!(ok[0].email.as_deref(), Some("me@icloud.com"));
+    assert!(crate::parse_accounts("[accounts.i]\nimap = \"h\"\n").is_err());
+    assert!(
+        crate::parse_accounts("[accounts.i]\nimap = \"h\"\ngws = \"g\"\nemail = \"a@b\"\n")
+            .is_err()
+    );
+    assert!(crate::parse_accounts("[accounts.i]\nemail = \"a@b\"\n").is_err());
+}
+
+#[test]
+fn copyuid_pairs_the_old_uids_with_the_new() {
+    let r = "* OK [COPYUID 1653292441 142,399:400 41:43] Completed\r\nA1 OK done\r\n";
+    assert_eq!(
+        copyuid(r),
+        Some((1_653_292_441, vec![(142, 41), (399, 42), (400, 43)]))
+    );
+    assert_eq!(copyuid("A1 OK [COPYUID 7 1,2 5] x"), None, "counts differ");
+    assert_eq!(copyuid("A1 OK done"), None);
+    assert_eq!(uid_set("5:3,9"), Some(vec![3, 4, 5, 9]));
+}
+
+#[test]
+fn header_fields_unfolds_and_picks() {
+    let raw = b"From: a@b\r\nList-Unsubscribe: <https://x/u?id=1>,\r\n <mailto:u@x>\r\nlist-unsubscribe-post: List-Unsubscribe=One-Click\r\n\r\n";
+    assert_eq!(
+        header_fields(raw, &["List-Unsubscribe", "List-Unsubscribe-Post"]),
+        [
+            (
+                "List-Unsubscribe".to_string(),
+                "<https://x/u?id=1>, <mailto:u@x>".to_string()
+            ),
+            (
+                "list-unsubscribe-post".to_string(),
+                "List-Unsubscribe=One-Click".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_message_solomail_moved_keeps_its_id_and_is_not_fetched_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("m.db")).unwrap();
+    let mut api = Fake {
+        fetched: 0,
+        boxes: vec![
+            (folder("INBOX", None), 1, vec![(5, vec![], REPLY.to_vec())]),
+            (folder("Archive", Some("\\Archive")), 9, vec![]),
+        ],
+    };
+    sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
+    let id = message_id("icloud", "INBOX", 1, 5);
+    assert_eq!(
+        location(&store.db, "icloud", &id).unwrap(),
+        Some(("INBOX".into(), 1, 5))
+    );
+
+    // Archived: the server now has it in Archive as UID 77, COPYUID said so.
+    let raw = api.boxes[0].2.remove(0);
+    api.boxes[1].2.push((77, raw.1, raw.2));
+    locate(&store.db, "icloud", &id, "Archive", 9, 77).unwrap();
+    let r = sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
+    assert_eq!((r.fetched, r.relabeled, r.deleted), (0, 1, 0), "{r:?}");
+    let hit = crate::search_at(&dir.path().join("m.db"), "договор", None, 5).unwrap();
+    assert_eq!(hit[0]["id"], id.as_str());
+    assert!(!hit[0]["labels"].to_string().contains("INBOX"), "{hit:?}");
+}
