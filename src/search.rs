@@ -6,7 +6,7 @@
 //! A leading `-` negates a word or an operator, as in Gmail: `-from:noreply`,
 //! `-in:inbox`, `-newsletter`.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result};
 use rusqlite::{Connection, types::Value as Sql};
 use serde_json::Value;
 
@@ -55,18 +55,21 @@ fn day_ms(s: &str) -> Result<i64> {
 
 /// `7d`, `2w`, `3m`, `1y` back from now, as epoch ms.
 fn ago_ms(s: &str, now_ms: i64) -> Result<i64> {
-    let (n, unit) = s.split_at(s.len().saturating_sub(1));
-    let n: i64 = n
-        .parse()
-        .map_err(|_| anyhow::anyhow!("not a period (7d, 2w, 3m, 1y): {s}"))?;
-    let days = match unit {
-        "d" => n,
-        "w" => n * 7,
-        "m" => n * 30,
-        "y" => n * 365,
-        _ => bail!("not a period (7d, 2w, 3m, 1y): {s}"),
+    let day = 86_400_000;
+    let (digits, unit_ms) = match s.char_indices().last() {
+        Some((i, 'd')) => (&s[..i], day),
+        Some((i, 'w')) => (&s[..i], 7 * day),
+        Some((i, 'm')) => (&s[..i], 30 * day),
+        Some((i, 'y')) => (&s[..i], 365 * day),
+        _ => ("", 0),
     };
-    Ok(now_ms - days * 86_400_000)
+    // u32: a negative count would reach into the future
+    digits
+        .parse::<u32>()
+        .ok()
+        .and_then(|n| i64::from(n).checked_mul(unit_ms))
+        .and_then(|back| now_ms.checked_sub(back))
+        .with_context(|| format!("not a period (7d, 2w, 3m, 1y): {s}"))
 }
 
 impl Query {
