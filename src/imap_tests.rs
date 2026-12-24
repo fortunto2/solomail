@@ -236,7 +236,9 @@ fn a_folder_is_sent_or_trash_by_its_whole_name() {
     let f = |name: &str| folder_labels(&folder(name, None));
     assert_eq!(f("Sentry"), ["Sentry"]);
     assert_eq!(f("Deleted projects"), ["folder:Deleted_projects"]);
-    assert_eq!(f("Sent Items"), ["SENT"]);
+    for sent in ["Sent", "Sent Items", "sent-mail", "Sent_Mail"] {
+        assert_eq!(f(sent), ["SENT"], "{sent}");
+    }
     assert_eq!(f("Deleted Items"), ["TRASH"]);
 }
 
@@ -379,6 +381,7 @@ fn writer(answer: fn(&str) -> &'static str) -> (tempfile::TempDir, Writer, Said)
         inner: std::sync::Mutex::new((server, store)),
         archive: "Archive".into(),
         trash: "Deleted Messages".into(),
+        uidplus: true,
     };
     (dir, w, said)
 }
@@ -427,10 +430,113 @@ fn only_letters_the_server_copied_are_expunged_and_counted() {
     assert_eq!(at("six"), Some(("INBOX".into(), 1, 6)));
 }
 
+/// `apply(Archive)` of `five` and `six` through `w`: its result, and the labels left in the index.
+fn archive_both(dir: &tempfile::TempDir, w: Writer) -> (Result<usize>, Vec<String>) {
+    use crate::act::{Action, GmailWrite, Pick, apply};
+    let mut store = Store::open(&dir.path().join("m.db")).unwrap();
+    let mut picks = Vec::new();
+    for id in ["five", "six"] {
+        let mut m = message("icloud", id.into(), FIRST, 5);
+        m.labels = vec!["INBOX".into()];
+        store::upsert(&store.db, "icloud", &m).unwrap();
+        let hit = serde_json::json!({"account": "icloud", "id": id});
+        picks.push(Pick::from_hit(&hit));
+    }
+    let w = std::sync::Mutex::new(Some(w));
+    let api = |_: &str| -> Result<Box<dyn GmailWrite>> {
+        Ok(Box::new(w.lock().unwrap().take().unwrap()))
+    };
+    let n = apply(&mut store, &picks, Action::Archive, &api);
+    let labels = indexed(&store, "icloud").unwrap();
+    let of = |id: &str| labels[id].trim().to_string();
+    (n, vec![of("five"), of("six")])
+}
+
+const INBOX_OPEN: &str = "* 2 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\nTAG OK done\r\n";
+
 #[test]
-fn a_server_without_uidplus_takes_no_moves() {
-    let (mut old, _) = scripted(|_| "* CAPABILITY IMAP4rev1\r\nTAG OK done\r\n");
-    assert!(needs_uidplus(&mut old).is_err());
-    let (mut new, _) = scripted(|_| "* CAPABILITY IMAP4rev1 UIDPLUS\r\nTAG OK done\r\n");
-    needs_uidplus(&mut new).unwrap();
+fn an_archive_with_a_letter_gone_from_the_inbox_changes_nothing() {
+    let (d, w, said) = writer(|c| match c {
+        "SELECT \"INBOX\"" | "EXAMINE \"INBOX\"" => INBOX_OPEN,
+        // UID 6 was moved on the phone
+        "UID SEARCH UID 5,6" => "* SEARCH 5\r\nTAG OK done\r\n",
+        "UID COPY 5,6 \"Archive\"" => "TAG OK [COPYUID 3 5 50] done\r\n",
+        _ => "TAG OK done\r\n",
+    });
+    let (n, labels) = archive_both(&d, w);
+    let e = format!("{:#}", n.expect_err("counted a letter that did not move"));
+    assert!(e.contains("1 of 2 letters") && e.contains("sync"), "{e}");
+    assert_eq!(labels, ["INBOX", "INBOX"]);
+    let said = said.lock().unwrap();
+    assert!(!said.iter().any(|c| c.starts_with("UID COPY")), "{said:?}");
+}
+
+#[test]
+fn an_archive_the_server_does_not_confirm_is_an_error() {
+    let (d, w, said) = writer(|c| match c {
+        "SELECT \"INBOX\"" | "EXAMINE \"INBOX\"" => INBOX_OPEN,
+        "UID SEARCH UID 5,6" => "* SEARCH 5 6\r\nTAG OK done\r\n",
+        _ => "TAG OK done\r\n",
+    });
+    let (n, labels) = archive_both(&d, w);
+    assert!(n.is_err(), "no COPYUID, nothing left the inbox");
+    assert_eq!(labels, ["INBOX", "INBOX"]);
+    let said = said.lock().unwrap();
+    assert!(!said.iter().any(|c| c.starts_with("UID STORE")), "{said:?}");
+}
+
+#[test]
+fn an_archive_moves_every_letter_that_is_there() {
+    use crate::act::GmailWrite;
+    let (_d, w, _) = writer(|c| match c {
+        "SELECT \"INBOX\"" | "EXAMINE \"INBOX\"" => INBOX_OPEN,
+        "UID SEARCH UID 5,6" => "* SEARCH 6 5\r\nTAG OK done\r\n",
+        "UID COPY 5,6 \"Archive\"" => "TAG OK [COPYUID 3 5:6 50:51] done\r\n",
+        _ => "TAG OK done\r\n",
+    });
+    let ids = ["five".to_string(), "six".to_string()];
+    w.modify(&ids, &[], &["INBOX"]).unwrap();
+    // Already in the archive: nothing to do, and no error.
+    w.modify(&ids, &[], &["INBOX"]).unwrap();
+    let store = &w.inner.lock().unwrap().1;
+    let at = |id: &str| location(&store.db, "icloud", id).unwrap();
+    assert_eq!(at("five"), Some(("Archive".into(), 3, 50)));
+    assert_eq!(at("six"), Some(("Archive".into(), 3, 51)));
+}
+
+#[test]
+fn a_server_without_uidplus_is_read_but_takes_no_moves() {
+    use crate::act::GmailWrite;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("m.db")).unwrap();
+    locate(&store.db, "icloud", "five", "INBOX", 1, 5).unwrap();
+    let (server, said) = scripted(|c| match c {
+        "CAPABILITY" => "* CAPABILITY IMAP4rev1\r\nTAG OK done\r\n",
+        "SELECT \"INBOX\"" | "EXAMINE \"INBOX\"" => INBOX_OPEN,
+        "UID FETCH 5 BODY.PEEK[HEADER]" => {
+            "* 1 FETCH (UID 5 BODY[HEADER] {21}\r\nList-Id: <news.x>\r\n\r\n)\r\nTAG OK done\r\n"
+        }
+        c if c.starts_with("LIST") => {
+            "* LIST () \"/\" Archive\r\n* LIST () \"/\" Trash\r\nTAG OK done\r\n"
+        }
+        _ => "TAG OK [COPYUID 3 5 50] done\r\n",
+    });
+    let w = Writer::over(server, store, "icloud").unwrap();
+    let h = w.headers("five", &["List-Id"]).unwrap();
+    assert_eq!(h, [("List-Id".to_string(), "<news.x>".to_string())]);
+    let e = w.trash("five").unwrap_err();
+    assert!(format!("{e:#}").contains("UIDPLUS"));
+    let said = said.lock().unwrap();
+    assert!(!said.iter().any(|c| c.starts_with("UID COPY")), "{said:?}");
+}
+
+#[test]
+fn a_server_with_uidplus_takes_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("m.db")).unwrap();
+    let (server, _) = scripted(|c| match c {
+        "CAPABILITY" => "* CAPABILITY IMAP4rev1 UIDPLUS\r\nTAG OK done\r\n",
+        _ => "* LIST () \"/\" Archive\r\n* LIST () \"/\" Trash\r\nTAG OK done\r\n",
+    });
+    assert!(Writer::over(server, store, "icloud").unwrap().uidplus);
 }

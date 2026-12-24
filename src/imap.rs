@@ -56,17 +56,19 @@ pub trait Mailbox {
 }
 
 /// The labels a folder gives its messages, Gmail's names where Gmail has one.
-/// Spam and trash come out as SPAM and TRASH, which the index leaves out. The names are whole
-/// ones: "Sentry" is not Sent, "Deleted projects" is not the trash.
+/// Spam and trash come out as SPAM and TRASH, which the index leaves out. Sent is any name that
+/// begins with that word ("sent-mail", "Sent Items"), so "Sentry" is not; the others are whole
+/// names, so "Deleted projects" is not the trash.
 pub fn folder_labels(f: &Folder) -> Vec<String> {
     let special = f.special.as_deref().unwrap_or("").to_ascii_lowercase();
     let name = f.name.to_ascii_lowercase();
     let is = |names: &[&str]| names.contains(&name.as_str());
+    let sent = name
+        .strip_prefix("sent")
+        .is_some_and(|rest| !rest.starts_with(char::is_alphabetic));
     let label = match () {
         _ if name == "inbox" => "INBOX",
-        _ if special == "\\sent" || is(&["sent", "sent messages", "sent items", "sent mail"]) => {
-            "SENT"
-        }
+        _ if special == "\\sent" || sent => "SENT",
         _ if special == "\\drafts" || is(&["drafts"]) => "DRAFT",
         _ if special == "\\junk" || is(&["junk", "spam"]) => "SPAM",
         _ if special == "\\trash"
@@ -662,23 +664,22 @@ pub struct Writer {
     inner: std::sync::Mutex<(Server, Store)>,
     archive: String,
     trash: String,
-}
-
-/// Without UIDPLUS a server neither says which letters a COPY took nor expunges by UID, so a
-/// move could not tell a letter moved from one that was gone.
-fn needs_uidplus(server: &mut Server) -> Result<()> {
-    if !server.session.capabilities()?.has_str("UIDPLUS") {
-        bail!("the IMAP server has no UIDPLUS: solomail cannot move mail there safely");
-    }
-    Ok(())
+    /// Without UIDPLUS a server neither says which letters a COPY took nor expunges by UID, so
+    /// a move could not tell a letter moved from one that was gone. Reading does not need it.
+    uidplus: bool,
 }
 
 impl Writer {
     pub fn connect(acct: &crate::Account) -> Result<Self> {
         let host = acct.imap.as_deref().context("not an IMAP account")?;
         let user = acct.email.clone().unwrap_or_default();
-        let mut server = Server::connect(host, &user, &acct.name, None)?;
-        needs_uidplus(&mut server)?;
+        let server = Server::connect(host, &user, &acct.name, None)?;
+        Self::over(server, Store::open(&crate::db_path())?, &acct.name)
+    }
+
+    /// A writer over a signed-in server and the index.
+    fn over(mut server: Server, store: Store, account: &str) -> Result<Self> {
+        let uidplus = server.session.capabilities()?.has_str("UIDPLUS");
         let folders = server.folders()?;
         let find = |special: &str, names: &[&str]| -> Option<String> {
             folders
@@ -695,18 +696,73 @@ impl Writer {
             find("\\Archive", &["Archive"]).context("the server has no Archive folder")?;
         let trash = find("\\Trash", &["Deleted Messages", "Trash"])
             .context("the server has no trash folder")?;
-        let store = Store::open(&crate::db_path())?;
         Ok(Self {
-            account: acct.name.clone(),
+            account: account.to_string(),
             inner: std::sync::Mutex::new((server, store)),
             archive,
             trash,
+            uidplus,
         })
+    }
+
+    /// Archive all of these or none. `modify` cannot tell its caller which letters moved, and
+    /// the caller logs and relabels every one it named, so a letter that is no longer where the
+    /// index has it (moved on the phone) stops the change before it begins.
+    fn archive_all(&self, ids: &[String]) -> Result<()> {
+        let mut to_move = 0;
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (server, store) = &mut *guard;
+            let by_folder = placed(&store.db, &self.account, ids)?;
+            let mut gone: HashSet<&String> = ids.iter().collect();
+            for (folder, at) in &by_folder {
+                if *folder == self.archive {
+                    for id in at.uids.values() {
+                        gone.remove(id);
+                    }
+                    continue;
+                }
+                still_numbered(folder, at.validity, &server.session.examine(folder)?)?;
+                let there = server.session.uid_search(format!("UID {}", at.set()))?;
+                for (_, id) in at.uids.iter().filter(|(uid, _)| there.contains(uid)) {
+                    gone.remove(id);
+                }
+                to_move += at.uids.len();
+            }
+            if !gone.is_empty() {
+                bail!(
+                    "{}: {} of {} letters are no longer where the index has them; nothing \
+                     archived, run `solomail sync` first",
+                    self.account,
+                    gone.len(),
+                    ids.len()
+                );
+            }
+        }
+        let moved = self.move_to(ids, &self.archive)?.len();
+        if moved == 0 && to_move > 0 {
+            bail!(
+                "{}: the server did not say which letters it copied to {}; none left its folder",
+                self.account,
+                self.archive
+            );
+        }
+        if moved < to_move {
+            // Gone in the moment between the look and the copy.
+            eprintln!(
+                "{}: only {moved} of {to_move} letters were archived; run `solomail sync`",
+                self.account
+            );
+        }
+        Ok(())
     }
 
     /// Move these messages to `dest`, wherever each is now. Returns the ids moved: unknown ids
     /// and those no longer in their folder are left out, and stay as they are in the index.
     fn move_to(&self, ids: &[String], dest: &str) -> Result<Vec<String>> {
+        if !self.uidplus {
+            bail!("the IMAP server has no UIDPLUS: solomail cannot move mail there safely");
+        }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (server, store) = &mut *guard;
         let mut by_folder = placed(&store.db, &self.account, ids)?;
@@ -772,7 +828,7 @@ impl crate::act::GmailWrite for Writer {
             }
         }
         if remove.contains(&"INBOX") {
-            self.move_to(ids, &self.archive)?;
+            self.archive_all(ids)?;
         } else if add.contains(&"INBOX") {
             self.move_to(ids, "INBOX")?;
         }
