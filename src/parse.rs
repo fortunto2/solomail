@@ -91,7 +91,7 @@ pub fn message(v: &Value) -> Message {
         cc: addresses(header(v, "Cc")),
         subject: header(v, "Subject").to_string(),
         snippet: html_entities(v["snippet"].as_str().unwrap_or("")),
-        body: clip(&strip_quoted(&body), BODY_CAP),
+        body: clip(&own_text(&body, header(v, "Subject")), BODY_CAP),
         attachments,
         auth: auth_results(v),
         list: Some(
@@ -256,12 +256,40 @@ pub(crate) fn one_address(raw: &str) -> Option<Addr> {
 
 /// Lines a reply quotes (`> …`) are already indexed under the message they quote.
 pub(crate) fn strip_quoted(body: &str) -> String {
-    let body = cut_reply(body);
+    unquoted(&cut_reply(body).0)
+}
+
+fn unquoted(body: &str) -> String {
     let lines: Vec<&str> = body
         .lines()
         .filter(|l| !l.trim_start().starts_with('>'))
         .collect();
     lines.join("\n").trim().to_string()
+}
+
+/// Left where quoted mail was cut from a body. No letter or digit in it: the index must not
+/// find every reply under a word of the note. A thread shows it as `[quoted mail cut]`, a search
+/// snippet leaves it out.
+pub(crate) const CUT: &str = "[>…]";
+
+/// What this message itself says: `strip_quoted`, except that a forward (by its subject) is
+/// kept whole, since the owner may never have had the forwarded letter; a cut leaves `CUT`.
+pub(crate) fn own_text(body: &str, subject: &str) -> String {
+    static FORWARD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^\s*(\[[^\]]*\]\s*)?(fwd?|wg|tr|rv|enc)\s*:").expect("static regex")
+    });
+    if FORWARD.is_match(subject) {
+        return body.trim().to_string();
+    }
+    match cut_reply(body) {
+        (text, true) => format!("{}\n\n{CUT}", unquoted(&text)),
+        (text, false) => unquoted(&text),
+    }
+}
+
+/// An indexed body as a thread shows it: cleaned again by today's rules, cuts spelled out.
+pub(crate) fn thread_text(body: &str, subject: &str) -> String {
+    own_text(&readable(body), subject).replace(CUT, "[quoted mail cut]")
 }
 
 /// "On <date>, <name> wrote:" in the languages of the owner's mail; Gmail may break it over
@@ -288,46 +316,61 @@ static FORWARDED: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static regex")
 });
 
-/// The new text of a reply: everything from the first quoted-reply header down is the earlier
-/// mail, already in the thread as its own message. Headers: "On … wrote:", "-----Original
-/// Message-----", or an Outlook block (From: then Sent:/Date: within five lines). A forwarded
+/// The new text of a reply, and whether quoted mail was cut from its end. Everything from the
+/// first quoted-reply header down is the earlier mail, already in the thread as its own
+/// message. Headers: "On … wrote:", "-----Original Message-----", or an Outlook block (From:
+/// then Sent:/Date: within five lines). When the quote below the header is marked with `>`,
+/// only the header goes here: unmarked lines between the marked ones are answers. A forwarded
 /// message is kept: its header follows a "Forwarded message" line. Nothing is cut when no new
 /// text stands above the header.
-pub(crate) fn cut_reply(body: &str) -> String {
+fn cut_reply(body: &str) -> (String, bool) {
     let lines: Vec<&str> = body.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
     let mut seen_text = false;
-    for i in 0..lines.len() {
+    let mut i = 0;
+    while i < lines.len() {
         let l = lines[i].trim();
-        let joined = format!("{} {}", l, lines.get(i + 1).map_or("", |n| n.trim()));
+        let next = lines.get(i + 1).map_or("", |n| n.trim());
+        let one = l.len() < 300 && REPLY_ON.is_match(l);
+        let two = !one && l.len() < 300 && REPLY_ON.is_match(&format!("{l} {next}"));
         let header = ORIGINAL.is_match(l)
-            || (l.len() < 300 && (REPLY_ON.is_match(l) || REPLY_ON.is_match(&joined)))
+            || one
+            || two
             || (HDR_FROM.is_match(l)
                 && lines[i + 1..lines.len().min(i + 6)]
                     .iter()
                     .any(|n| HDR_DATE.is_match(n.trim())));
         if header {
             let before = &lines[i.saturating_sub(3)..i];
-            if before.iter().any(|b| FORWARDED.is_match(b)) {
-                return body.to_string();
+            if !seen_text || before.iter().any(|b| FORWARDED.is_match(b)) {
+                break;
             }
-            if seen_text {
-                // a rule of underscores or dashes just above the header belongs to it
-                let mut end = i;
-                while end > 0 && {
-                    let p = lines[end - 1].trim();
-                    p.is_empty() || p.chars().all(|c| c == '_' || c == '-')
-                } {
-                    end -= 1;
-                }
-                return lines[..end].join("\n");
+            let below = i + 1 + two as usize;
+            let marked = lines[below.min(lines.len())..]
+                .iter()
+                .find(|n| !n.trim().is_empty())
+                .is_some_and(|n| n.trim_start().starts_with('>'));
+            if marked {
+                i = below;
+                continue;
             }
-            return body.to_string();
+            // a rule of underscores or dashes just above the header belongs to it
+            while kept.last().is_some_and(|p| {
+                let p = p.trim();
+                p.is_empty() || p.chars().all(|c| c == '_' || c == '-')
+            }) {
+                kept.pop();
+            }
+            return (kept.join("\n"), true);
         }
         if !l.is_empty() && !l.starts_with('>') {
             seen_text = true;
         }
+        kept.push(lines[i]);
+        i += 1;
     }
-    body.to_string()
+    kept.extend(&lines[i..]);
+    (kept.join("\n"), false)
 }
 
 /// A thread read in order: a paragraph of 40+ characters already shown in an earlier message
@@ -404,16 +447,7 @@ static LINK: LazyLock<Regex> = LazyLock::new(|| {
 pub fn readable(body: &str) -> String {
     let (_, smuggled) = crate::guard::strip_invisible(body);
     let t = if MARKUP.is_match(body) {
-        let linked = LINK.replace_all(body, |c: &regex::Captures| {
-            let text = TAG.replace_all(&c[2], " ").trim().to_string();
-            let url = &c[1];
-            if text.is_empty() || text == url || url.starts_with("mailto:") {
-                format!(" {text} ")
-            } else {
-                format!(" {text} ({url}) ")
-            }
-        });
-        html_to_text(&linked)
+        lay_out(body, true)
     } else {
         // plain parts of newsletters carry entities too (`Sent by Discord &bull;`)
         html_entities(body)
@@ -460,11 +494,36 @@ pub fn short_links(text: &str) -> String {
     .into_owned()
 }
 
+/// Each link as `text (url)`, its inner markup dropped.
+fn inline_links(html: &str) -> String {
+    LINK.replace_all(html, |c: &regex::Captures| {
+        let text = TAG.replace_all(&c[2], " ").trim().to_string();
+        let url = &c[1];
+        if text.is_empty() || text == url || url.starts_with("mailto:") {
+            format!(" {text} ")
+        } else {
+            format!(" {text} ({url}) ")
+        }
+    })
+    .into_owned()
+}
+
 /// An HTML message as text, laid out by a real HTML parser (html2text on html5ever): layout
 /// tables read one cell per line, entities decoded, scripts and styles dropped. A document it
 /// cannot render falls back to the tag-stripping regexes.
 pub fn html_to_text(html: &str) -> String {
-    let (marked, _) = crate::guard::mark_hidden(html);
+    lay_out(html, false)
+}
+
+/// `html_to_text`, with each link's address beside its text when `links` is set. Hidden text
+/// goes first: a link's own style is what shows or hides it, and inlining drops that style.
+fn lay_out(html: &str, links: bool) -> String {
+    let (mut marked, hidden) = crate::guard::mark_hidden(html);
+    let mut whole = std::borrow::Cow::Borrowed(html);
+    if links {
+        marked = inline_links(&marked);
+        whole = inline_links(html).into();
+    }
     let render = |doc: &str, css: bool| {
         let c = html2text::config::plain_no_decorate()
             .raw_mode(true)
@@ -478,8 +537,8 @@ pub fn html_to_text(html: &str) -> String {
     // document hides anything at all
     let mut hidden_note = None;
     if let Ok(visible) = &rendered
-        && marked.to_ascii_lowercase().contains("display")
-        && let Ok(all) = render(html, false)
+        && (hidden > 0 || marked.to_ascii_lowercase().contains("display"))
+        && let Ok(all) = render(&whole, false)
     {
         let shown = crate::guard::scan(visible);
         let hidden: Vec<&str> = crate::guard::scan(&all)
@@ -491,7 +550,7 @@ pub fn html_to_text(html: &str) -> String {
     let t = match rendered {
         Ok(t) => t,
         Err(_) => {
-            let t = DROP.replace_all(html, " ");
+            let t = DROP.replace_all(&marked, " ");
             let t = BREAK.replace_all(&t, "\n");
             html_entities(&TAG.replace_all(&t, " "))
         }
@@ -516,4 +575,45 @@ pub fn html_entities(text: &str) -> String {
         .filter(|c| !crate::guard::invisible(*c))
         .map(|c| if c == '\u{a0}' { ' ' } else { c })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn answers_between_quoted_lines_are_kept() {
+        let inline = "Answers below.\n\nOn Mon, Dec 1, 2026 at 10:00 AM Ann Lee <\nann@x.com> wrote:\n> price?\n\n5000 EUR\n\n> when?\nFriday";
+        let want = "Answers below.\n\n\n5000 EUR\n\nFriday";
+        assert_eq!(strip_quoted(inline), want);
+        assert_eq!(own_text(inline, "Re: price"), want);
+        // a reply on top of a marked quote loses the header and the quote, and says nothing
+        let top = "Ok.\n\nOn Mon, Dec 1, 2026 at 10:00 AM Ann Lee wrote:\n\n> old text";
+        assert_eq!(own_text(top, "Re: x"), "Ok.");
+    }
+
+    #[test]
+    fn an_outlook_forward_is_kept_and_an_outlook_reply_says_it_was_cut() {
+        let body = "See below.\n\nFrom: Ann <ann@x.com>\nSent: Monday\nTo: Bob\nSubject: Offer\n\nThe price is 5000 EUR";
+        for subject in ["FW: Offer", "Fwd: Offer", "[EXT] WG: Offer"] {
+            assert_eq!(own_text(body, subject), body, "{subject}");
+        }
+        let kept = own_text(body, "RE: FW: Offer");
+        assert_eq!(kept, format!("See below.\n\n{CUT}"));
+        // read back from the index: the note is spelled out, once
+        assert_eq!(
+            thread_text(&kept, "RE: FW: Offer"),
+            "See below.\n\n[quoted mail cut]"
+        );
+        assert!(crate::text::all_terms(CUT).is_empty(), "not a word to find");
+    }
+
+    #[test]
+    fn a_letter_goes_through_the_subject_rule() {
+        let v = serde_json::json!({"payload": {"mimeType": "text/plain",
+            "headers": [{"name": "Subject", "value": "FW: Offer"}],
+            "body": {"data": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                "FYI\n\nFrom: Ann <ann@x.com>\nSent: Monday\n\nThe price is 5000 EUR")}}});
+        assert!(message(&v).body.ends_with("The price is 5000 EUR"));
+    }
 }

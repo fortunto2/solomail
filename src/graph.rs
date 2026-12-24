@@ -17,6 +17,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
+use crate::secrets::masked;
 use crate::store::{Store, iso};
 
 /// Senders that write to many people and know none of them.
@@ -167,8 +168,9 @@ fn link(db: &Connection, a: &str, b: &str) -> Result<Value> {
         "SELECT account, id, date_ms, subject FROM messages WHERE rowid = ?",
         [rowid],
         |r| {
+            let (date, subject): (i64, String) = (r.get(2)?, r.get(3)?);
             Ok(json!({"messages": n, "account": r.get::<_, String>(0)?, "id": r.get::<_, String>(1)?,
-                      "date": iso(r.get(2)?), "subject": r.get::<_, String>(3)?}))
+                      "date": iso(date), "subject": masked(&subject, date)}))
         },
     )?)
 }
@@ -288,7 +290,44 @@ pub fn intro(db: &Connection, email: &str) -> Result<Value> {
         .collect();
     Ok(json!({
         "email": email, "name": name_of(db, email)?, "first_seen": iso(date), "how": how,
-        "message": {"account": account, "id": id, "subject": subject},
+        "message": {"account": account, "id": id, "subject": masked(&subject, date)},
         "others_on_it": others,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::{Addr, Message};
+
+    #[test]
+    fn a_login_code_in_a_subject_is_masked_in_the_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("mail.db")).unwrap();
+        let addr = |email: &str| Addr {
+            name: String::new(),
+            email: email.into(),
+        };
+        let m = Message {
+            id: "m1".into(),
+            thread_id: "t1".into(),
+            date_ms: 1,
+            from: vec![addr("hi@bank.com")],
+            to: vec![addr("me@x.com")],
+            subject: "Your verification code is 482915".into(),
+            ..Default::default()
+        };
+        crate::store::upsert(&store.db, "work", &m).unwrap();
+        refresh(&mut store).unwrap();
+        for v in [
+            intro(&store.db, "hi@bank.com").unwrap(),
+            path(&store.db, Some("me@x.com"), "hi@bank.com", 3).unwrap(),
+        ] {
+            let text = v.to_string();
+            assert!(
+                text.contains("[redacted:login-code]") && !text.contains("482915"),
+                "{text}"
+            );
+        }
+    }
 }

@@ -238,6 +238,43 @@ pub fn mask(text: &str, date_ms: i64, now_ms: i64, reveal: i64) -> Cow<'_, str> 
     }
 }
 
+/// Text of a letter received at `date_ms` as a reader may see it now: `mask` with today's clock
+/// and the owner's setting. For every way out of the index that is not a search hit.
+pub fn masked(text: &str, date_ms: i64) -> String {
+    mask(
+        text,
+        date_ms,
+        chrono::Utc::now().timestamp_millis(),
+        reveal_once(),
+    )
+    .into_owned()
+}
+
+/// `reveal_minutes`, read once per process.
+pub(crate) fn reveal_once() -> i64 {
+    static R: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *R.get_or_init(reveal_minutes)
+}
+
+/// Make a SQLite file, and the two that ride beside it, readable by the owner alone: it holds
+/// the text of every letter. Created here when missing, since SQLite would use the umask and
+/// gives the side files the mode of the main one. A file system without modes is left as it is.
+pub fn owner_only(db: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut new = std::fs::OpenOptions::new();
+        let _ = new.write(true).create_new(true).mode(0o600).open(db);
+        for side in ["", "-wal", "-shm"] {
+            let mut file = db.as_os_str().to_owned();
+            file.push(side);
+            let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = db;
+}
+
 /// `redact`, leaving the rules in `keep` alone.
 pub fn redact_except<'a>(text: &'a str, keep: &[&str]) -> Cow<'a, str> {
     let mut hits: Vec<(&'static str, String)> = find(text)

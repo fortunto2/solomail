@@ -1,7 +1,9 @@
 //! Optional: a decision model sorts mail and people. Jev (TypeSafe), or any
 //! server speaking its `/v1/systemone` wire format (Laya, run locally, keeps
 //! mail on the machine). Off unless asked (`--judge`): it sends the sender,
-//! subject and the first lines of a message to that server.
+//! subject and the first lines of a message to that server, secrets, login
+//! codes and login links masked (`Judge::ask`, the one way out). Reading a
+//! thread asks it only with SOLOMAIL_GUARD_MODEL=on (`Judge::for_threads`).
 //!
 //! Key: TYPESAFE_API_KEY, else the keystore item `typesafe-api-key` (any account).
 //! Server: TYPESAFE_BASE_URL (default https://api.typesafe.ai), model
@@ -94,11 +96,21 @@ impl Judge {
         }))
     }
 
+    /// The model for the injection check on a thread, only when the owner turned it on: reading
+    /// is offline by default, and a key stored for `--judge` is not a yes to this.
+    pub fn for_threads() -> Option<Self> {
+        let on = std::env::var("SOLOMAIL_GUARD_MODEL").is_ok_and(|v| v.eq_ignore_ascii_case("on"));
+        on.then(Self::from_env)?.ok().flatten()
+    }
+
     pub fn model(&self) -> &str {
         &self.model
     }
 
+    /// Every request goes through here, so nothing leaves unmasked: the index keeps codes and
+    /// login links, and a model server never gets one, fresh or not.
     fn ask(&self, state: &str, questions: Value) -> Result<Value> {
+        let state = crate::secrets::redact(state);
         let body = json!({"state": state, "model": self.model, "questions": questions});
         let mut resp = self
             .agent
@@ -214,14 +226,16 @@ pub fn messages(
         if have > 0 {
             continue;
         }
-        let state: String = db.query_row(
+        let (head, body): (String, String) = db.query_row(
             "SELECT 'From: ' || m.from_addr || char(10) || 'To: ' || m.to_addr || char(10) ||
-                    'Subject: ' || m.subject || char(10) || char(10) || substr(f.body, 1, 1500)
+                    'Subject: ' || m.subject || char(10) || char(10), f.body
              FROM messages m JOIN fts f ON f.rowid = m.rowid WHERE m.account = ? AND m.id = ?",
             params![account, id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        todo.push((account.clone(), id.clone(), state));
+        // masked before the cut: half a login link no longer looks like one
+        let body: String = crate::secrets::redact(&body).chars().take(1500).collect();
+        todo.push((account.clone(), id.clone(), head + &body));
     }
     let (got, failed) = each(&todo, |(account, id, state)| {
         let (action, p, importance) = judge.message(state)?;
@@ -286,4 +300,82 @@ pub fn people(db: &Connection, judge: &Judge, n: usize) -> Result<(usize, usize)
         )?;
     }
     Ok((got.len(), failed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::{Addr, Message};
+
+    /// What reached a fake model server while `f` ran.
+    fn sent(f: impl FnOnce(&Judge)) -> String {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let judge = Judge {
+            base: format!("http://{}", server.server_addr().to_ip().unwrap()),
+            key: "local".into(),
+            model: "fake".into(),
+            agent: crate::google::http(5),
+        };
+        std::thread::scope(|s| {
+            let got = s.spawn(|| {
+                let mut all = String::new();
+                while let Some(mut r) = server
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap()
+                {
+                    r.as_reader().read_to_string(&mut all).unwrap();
+                    r.respond(tiny_http::Response::from_string(
+                        r#"{"answers":{"action":{"choice":"read"},"kind":{"choice":"robot"}}}"#,
+                    ))
+                    .unwrap();
+                }
+                all
+            });
+            f(&judge);
+            server.unblock();
+            got.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn the_model_never_gets_a_code_or_a_login_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::store::Store::open(&dir.path().join("mail.db")).unwrap();
+        let link = "https://app.example.com/magic/Zx81Kq0pLmN2vB7cQ4w5";
+        let late = "https://app.example.com/login/Hy72Jr9sPnM3xC8dT5e6";
+        // the second link straddles the 1,500th character
+        let start = format!("Hello, sign in: {link}\n");
+        let pad = "a ".repeat((1500 - start.len()) / 2 - 18);
+        let m = Message {
+            id: "m1".into(),
+            thread_id: "t1".into(),
+            date_ms: 1,
+            from: vec![Addr {
+                name: "Bank".into(),
+                email: "hi@bank.com".into(),
+            }],
+            to: vec![Addr {
+                name: String::new(),
+                email: "me@x.com".into(),
+            }],
+            subject: "Your code is 482915".into(),
+            body: format!("{start}{pad}{late} end"),
+            ..Default::default()
+        };
+        crate::store::upsert(&store.db, "work", &m).unwrap();
+        crate::graph::refresh(&mut store).unwrap();
+        let out = sent(|j| {
+            let keys = [("work".to_string(), "m1".to_string())];
+            assert_eq!(messages(&store.db, j, &keys).unwrap(), (1, 0));
+            assert_eq!(people(&store.db, j, 5).unwrap().1, 0);
+            j.injection(&m.body).unwrap();
+        });
+        assert!(
+            out.contains("Hello, sign in") && out.contains("Correspondent"),
+            "{out}"
+        );
+        for secret in ["482915", "Zx81Kq0p", "Hy72"] {
+            assert!(!out.contains(secret), "{secret}: {out}");
+        }
+    }
 }

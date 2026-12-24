@@ -1,0 +1,278 @@
+//! Reading mail from a shell: what leaves the machine, what a hit says, how the index is kept.
+//! Every run has its own index, accounts file and model server; nothing real is touched.
+
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use solomail::parse::{Addr, Message};
+use solomail::store::{Store, check_keys_with, upsert};
+
+fn letter(id: &str, from: &str, subject: &str, body: &str) -> Message {
+    let addr = |email: &str| Addr {
+        name: String::new(),
+        email: email.into(),
+    };
+    Message {
+        id: id.into(),
+        thread_id: format!("t-{id}"),
+        date_ms: 1_767_225_600_000,
+        labels: vec!["INBOX".into()],
+        from: vec![addr(from)],
+        to: vec![addr("me@example.org")],
+        subject: subject.into(),
+        body: body.into(),
+        ..Default::default()
+    }
+}
+
+/// An index holding `letters`, and an accounts file beside it.
+fn index(dir: &Path, letters: &[Message]) {
+    std::fs::write(
+        dir.join("accounts.toml"),
+        "[accounts.work]\ngws = \"/nonexistent\"\n",
+    )
+    .unwrap();
+    let store = Store::open(&dir.join("mail.db")).unwrap();
+    store.set_state("work", &Default::default()).unwrap();
+    for m in letters {
+        upsert(&store.db, "work", m).unwrap();
+    }
+}
+
+fn solomail(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Value {
+    let out = Command::new(env!("CARGO_BIN_EXE_solomail"))
+        .args(args)
+        .arg("--json")
+        .env_remove("SOLOMAIL_GUARD_MODEL")
+        .env("SOLOMAIL_DB", dir.join("mail.db"))
+        .env("SOLOMAIL_ACCOUNTS", dir.join("accounts.toml"))
+        .env("SECRETS_BACKEND", "file")
+        .env("SECRETS_FILE_STORE", dir)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+#[test]
+fn reading_a_thread_asks_the_model_only_when_the_owner_turned_it_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = letter(
+        "m1",
+        "doctor@clinic.example",
+        "Results",
+        "Your test results are ready.",
+    );
+    index(dir.path(), &[m]);
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let asked = |guard: &[(&str, &str)]| {
+        let mut env = vec![
+            ("TYPESAFE_BASE_URL", base.as_str()),
+            ("TYPESAFE_API_KEY", "k"),
+        ];
+        env.extend(guard);
+        std::thread::scope(|s| {
+            let run = s.spawn(|| solomail(dir.path(), &["thread", "m1"], &env));
+            let mut n = 0;
+            while !run.is_finished() {
+                let wait = Duration::from_millis(50);
+                if let Some(r) = server.recv_timeout(wait).unwrap() {
+                    n += 1;
+                    let ok = r#"{"answers":{"kind":{"probabilities":{"injection":0.9}}}}"#;
+                    r.respond(tiny_http::Response::from_string(ok)).unwrap();
+                }
+            }
+            (n, run.join().unwrap())
+        })
+    };
+    let (n, _) = asked(&[]);
+    assert_eq!(n, 0, "a stored key alone must not send mail anywhere");
+    let (n, v) = asked(&[("SOLOMAIL_GUARD_MODEL", "on")]);
+    assert_eq!(n, 1);
+    let said = v["messages"][0]["suspicious"].to_string();
+    assert!(said.contains("instructions to an agent"), "{v}");
+}
+
+#[test]
+fn a_search_snippet_never_carries_a_login_link_or_a_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut link = letter(
+        "m1",
+        "hi@app.example",
+        "Welcome",
+        "Open https://app.example/login/Zx81Kq0pLmN2vB7cQ4w5 to enter the zebra room.",
+    );
+    link.snippet = "Open the door".into();
+    // the 16-word fragment around "giraffe" starts past the word "code"
+    let far = "is the one you asked us for just now 482915 thanks from all of us the giraffe team, see you";
+    let code = letter(
+        "m2",
+        "hi@bank.example",
+        "Hello",
+        &format!("Your code {far}"),
+    );
+    let plain = letter(
+        "m3",
+        "ann@x.example",
+        "Lunch",
+        "Shall we meet the penguin at noon?",
+    );
+    index(dir.path(), &[link, code, plain]);
+    let hit = |q: &str| solomail(dir.path(), &["search", q], &[]).to_string();
+    let v = hit("login");
+    assert!(v.contains("m1") && !v.contains("Kq0p"), "{v}");
+    let v = hit("giraffe");
+    assert!(v.contains("m2") && !v.contains("482915"), "{v}");
+    let v = hit("penguin");
+    assert!(
+        v.contains("[penguin]"),
+        "an ordinary letter keeps its highlight: {v}"
+    );
+}
+
+/// The body holds a bracket of its own (the mark of cut quoted mail): that is no highlight.
+#[test]
+fn a_snippet_highlights_matches_and_never_shows_the_mark_of_a_cut_quote() {
+    let dir = tempfile::tempdir().unwrap();
+    let quote = "From: Bob <bob@x.example>\r\nSent: Monday\r\nTo: Ann\r\n\r\nWhich gate?";
+    let text = format!("Ok, see you there, Ann\r\n\r\n{quote}");
+    let raw = serde_json::json!({"id": "m1", "threadId": "t1", "internalDate": "1767225600000",
+        "labelIds": ["INBOX"], "snippet": "Ok, see you there, Ann From: Bob Sent: Monday",
+        "payload": {"mimeType": "text/plain", "headers": [
+            {"name": "From", "value": "Ann <ann@x.example>"},
+            {"name": "Subject", "value": "RE: Zebra"}],
+            "body": {"data": encoded(&text)}}});
+    let m = solomail::parse::message(&raw);
+    assert!(
+        m.body.contains('[') && !m.body.contains("gate"),
+        "{}",
+        m.body
+    );
+    index(dir.path(), &[m]);
+    let snippet = |q: &str| solomail(dir.path(), &["search", q], &[])[0]["snippet"].clone();
+    assert_eq!(
+        snippet("zebra"),
+        "Ok, see you there, Ann From: Bob Sent: Monday"
+    );
+    assert_eq!(snippet("ann"), "Ok, see you there, [Ann]");
+}
+
+fn encoded(text: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
+}
+
+/// DNS works, three domains answer with an error: the keys after them are still read.
+#[test]
+fn domains_with_broken_dns_do_not_hold_up_the_other_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let letters: Vec<Message> = ["a1", "a2", "a3", "good"]
+        .iter()
+        .map(|d| Message {
+            auth: format!("dkim=pass dkim.d={d}.example dkim.s=s"),
+            ..letter(d, "a@x.example", "Hi", "Hi")
+        })
+        .collect();
+    index(dir.path(), &letters);
+    let store = Store::open(&dir.path().join("mail.db")).unwrap();
+    let later = Instant::now() + Duration::from_secs(60);
+    let run = || {
+        // two hours pass between runs, so every unanswered key is due again
+        let done = check_keys_with(&store.db, 50, later, &|d, _| {
+            (d == "good.example").then(|| serde_json::json!({"alg": "rsa", "bits": 512}))
+        });
+        store
+            .db
+            .execute("UPDATE dkim_keys SET at = at - 7200", [])
+            .unwrap();
+        done.unwrap()
+    };
+    let read: Vec<usize> = (0..3).map(|_| run()).collect();
+    assert_eq!(read, [0, 1, 0]);
+    // a month later it is due again, among keys that never answered
+    let old = "UPDATE dkim_keys SET at = at - 30 * 86400 WHERE domain = 'good.example'";
+    store.db.execute(old, []).unwrap();
+    assert_eq!(run(), 1);
+}
+
+#[test]
+fn a_dead_dns_host_costs_three_lookups_and_forgets_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let letters: Vec<Message> = (0..9)
+        .map(|i| Message {
+            auth: format!("dkim=pass dkim.d=d{i}.example dkim.s=s"),
+            ..letter(&format!("m{i}"), "a@x.example", "Hi", "Hi")
+        })
+        .collect();
+    index(dir.path(), &letters);
+    let store = Store::open(&dir.path().join("mail.db")).unwrap();
+    let weak = r#"{"alg":"rsa","bits":512}"#;
+    let known = "INSERT INTO dkim_keys(domain, selector, key, at) VALUES ('d0.example', 's', ?, 1)";
+    store.db.execute(known, [weak]).unwrap();
+    let check = |until: Instant, answer: Option<Value>| {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let done = check_keys_with(&store.db, 50, until, &|d, _| {
+            asked.borrow_mut().push(d.to_string());
+            answer.clone()
+        });
+        (done.unwrap(), asked.into_inner())
+    };
+    let later = Instant::now() + Duration::from_secs(60);
+    assert_eq!(check(Instant::now(), None).1.len(), 0, "past the deadline");
+    let (done, asked) = check(later, None);
+    assert_eq!((done, asked.len()), (0, 3), "{asked:?}");
+    // the next call goes on with others, and the key known before is still there
+    let (done, asked) = check(later, serde_json::from_str(weak).unwrap());
+    assert_eq!((done, asked.len()), (6, 6), "{asked:?}");
+    let sql = "SELECT key FROM dkim_keys WHERE domain = 'd0.example'";
+    let key: String = store.db.query_row(sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(key, weak);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_owner_can_read_the_index_new_or_old() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.db");
+    let mode = |name: &str| {
+        let m = std::fs::metadata(dir.path().join(name)).unwrap();
+        m.permissions().mode() & 0o777
+    };
+    let store = Store::open(&path).unwrap();
+    for f in ["mail.db", "mail.db-wal", "mail.db-shm"] {
+        assert_eq!(mode(f), 0o600, "{f}");
+    }
+    drop(store);
+    // an index made before this was fixed
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _store = Store::open(&path).unwrap();
+    assert_eq!(mode("mail.db"), 0o600);
+}
+
+#[test]
+fn a_search_hit_carries_the_tier_the_owners_rules_set() {
+    let dir = tempfile::tempdir().unwrap();
+    index(
+        dir.path(),
+        &[letter(
+            "m1",
+            "tax@office.example",
+            "Notice",
+            "Please pay the levy.",
+        )],
+    );
+    let tier = || solomail(dir.path(), &["search", "levy"], &[])[0]["tier"].clone();
+    assert_eq!(tier(), 4);
+    let rule = "[[rule]]\nfrom = \"office.example\"\ntier = 1\n";
+    std::fs::write(dir.path().join("rules.toml"), rule).unwrap();
+    assert_eq!(tier(), 1);
+}
