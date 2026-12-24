@@ -240,3 +240,48 @@ fn an_alert_leaves_the_inbox_only_when_its_own_recovery_came() {
         "the plan archives what is resolved, no more"
     );
 }
+
+#[test]
+fn a_letter_that_matters_is_listed_at_any_age() {
+    let mut b = Box_::new();
+    for (id, from, labels, age) in [
+        (
+            "client-new",
+            "Client <client@acme.example>",
+            &["INBOX"][..],
+            1,
+        ),
+        ("client-10", "Client <client@acme.example>", &["INBOX"], 10),
+        ("client-60", "Client <client@acme.example>", &["INBOX"], 60),
+        // waits for no reply (a robot) and matters: starred, Gmail calls it important
+        (
+            "tax-10",
+            "Tax office <noreply@tax.example>",
+            &["INBOX", "STARRED", "IMPORTANT", "Label_1"],
+            10,
+        ),
+        ("shop-10", "Shop <noreply@shop.example>", &["INBOX"], 10),
+    ] {
+        b.add(Letter(id, from, "Contract", labels, age, PLAIN));
+    }
+    std::fs::write(
+        std::env::var("SOLOMAIL_ACCOUNTS").unwrap(),
+        "[inbox]\nimportant = [\"Gov\"]\n",
+    )
+    .unwrap();
+    b.s.put_labels("rs", &[("Label_1".into(), "Gov/Tax".into())])
+        .unwrap();
+    let v = b.view(3);
+    let list = |v: &serde_json::Value| -> Vec<String> {
+        let list = v.as_array().unwrap().iter();
+        list.map(|i| i["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        list(&v["awaiting_reply"]),
+        ["client-new", "client-10", "client-60"]
+    );
+    assert_eq!(list(&v["important"]), ["client-new"]);
+    assert_eq!(v["important_older"]["messages"], 1);
+    assert_eq!(list(&v["important_older"]["newest"]), ["tax-10"]);
+}

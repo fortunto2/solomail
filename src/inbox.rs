@@ -675,25 +675,29 @@ pub fn plan_path() -> PathBuf {
     crate::db_path().with_file_name("plan.json")
 }
 
-/// The inbox view and its plan. `days`: how far back counts as new.
+/// How many older important letters the view lists; it counts them all.
+const OLDER: usize = 20;
+
+/// The inbox view and its plan. `days`: how far back counts as new. The groups cover new mail
+/// and mail over 30 days old; what waits for a reply is listed whatever its age, and so is
+/// important mail that came before `days` (`important_older`, less what waits or is an open
+/// alert, which have lists of their own): a letter that matters is never in no list.
 pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
     let bar = crate::rules::load()?.weights.important;
     let since = now_ms - days * 86_400_000;
     let old_cut = now_ms - 30 * 86_400_000;
     // one read of the inbox, split by date (items() builds its sender sets each call)
-    let (mut recent, mut old) = (Vec::new(), Vec::new());
     let all = items(db, 0, i64::MAX)?;
-    let open_alerts = by_subject(all.iter().filter(|i| i.open_alert));
-    for it in all {
-        if it.date_ms >= since {
-            recent.push(it);
-        } else if it.date_ms < old_cut {
-            old.push(it);
-        }
-    }
+    let (recent, before): (Vec<&Item>, Vec<&Item>) = all.iter().partition(|i| i.date_ms >= since);
+    let older: Vec<&Item> = before
+        .iter()
+        .filter(|i| i.score >= bar && !i.waiting && !i.open_alert)
+        .copied()
+        .collect();
     let unsub = unsubscribe_set(db)?;
 
-    let mut important: Vec<&Item> = recent.iter().filter(|i| i.score >= bar).collect();
+    let mut important = recent.clone();
+    important.retain(|i| i.score >= bar);
     important.sort_by(|a, b| {
         a.tier
             .cmp(&b.tier)
@@ -702,13 +706,13 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
     });
 
     let mut groups: BTreeMap<&str, (&str, Vec<&Item>)> = BTreeMap::new();
-    for it in recent.iter().filter(|i| i.score < bar && !i.open_alert) {
+    for &it in recent.iter().filter(|i| i.score < bar && !i.open_alert) {
         let (g, action) = group_of(it, &unsub);
         groups.entry(g).or_insert((action, Vec::new())).1.push(it);
     }
-    let stale: Vec<&Item> = old
-        .iter()
-        .filter(|i| i.score < bar && !i.open_alert)
+    let stale: Vec<&Item> = before
+        .into_iter()
+        .filter(|i| i.date_ms < old_cut && i.score < bar && !i.open_alert)
         .collect();
     if !stale.is_empty() {
         groups.insert(
@@ -755,10 +759,12 @@ pub fn view(db: &Connection, days: i64, now_ms: i64) -> Result<Value> {
         "days": days,
         "new_in_inbox": recent.len(),
         "important": important.iter().map(|i| i.json()).collect::<Vec<_>>(),
-        "awaiting_reply": recent.iter().chain(old.iter()).filter(|i| i.waiting)
+        "important_older": {"messages": older.len(),
+            "newest": older.iter().take(OLDER).map(|i| i.json()).collect::<Vec<_>>()},
+        "awaiting_reply": all.iter().filter(|i| i.waiting)
             .map(|i| { let mut j = i.json(); j["waiting_hours"] = json!((now_ms - i.date_ms) / 3_600_000); j })
             .collect::<Vec<_>>(),
-        "open_alerts": open_alerts,
+        "open_alerts": by_subject(all.iter().filter(|i| i.open_alert)),
         "groups": out_groups,
     }))
 }
