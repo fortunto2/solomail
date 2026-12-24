@@ -439,12 +439,6 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// `[secrets] reveal_codes_minutes`, read once per process.
-fn reveal() -> i64 {
-    static R: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *R.get_or_init(crate::secrets::reveal_minutes)
-}
-
 /// One result row as JSON, without the body. `_ms` (the date in milliseconds) is for
 /// `decorate`, which removes it; text fields are masked there too.
 fn row_json(r: &rusqlite::Row) -> rusqlite::Result<serde_json::Map<String, Value>> {
@@ -693,7 +687,7 @@ pub(super) fn search_rows(
             .collect::<rusqlite::Result<_>>()?
     };
     let mut st = db.prepare(&format!(
-        "SELECT {COLS}, snippet(fts, 2, '[', ']', '…', 16) AS hit FROM messages m \
+        "SELECT {COLS}, fts.body, snippet(fts, 2, '[', ']', '…', 16) AS hit FROM messages m \
          JOIN fts ON fts.rowid = m.rowid WHERE fts MATCH ?1 AND m.rowid = ?2"
     ))?;
     let mut out = Vec::new();
@@ -701,8 +695,11 @@ pub(super) fn search_rows(
         let row = st
             .query_row(params![expr, rowid], |r| {
                 let mut o = row_json(r)?;
-                let hit: String = r.get("hit")?;
-                if hit.contains('[') {
+                let (hit, body): (String, String) = (r.get("hit")?, r.get("body")?);
+                // a fragment can hide a code or a link from the mask (it starts past the word
+                // "code", its brackets split the link): such a letter keeps its stored snippet
+                let secret = crate::secrets::masked(&body, r.get("date_ms")?) != body;
+                if hit.contains('[') && !secret {
                     o.insert("snippet".into(), json!(hit));
                 }
                 Ok(o)
@@ -731,7 +728,7 @@ fn decorate(db: &Connection, rows: &mut [Value]) -> Result<()> {
     let rules = crate::rules::load()?;
     let (now, reveal, min, shared) = (
         now_ms(),
-        reveal(),
+        crate::secrets::reveal_once(),
         crate::auth::min_bits(),
         crate::auth::shared_keys(),
     );

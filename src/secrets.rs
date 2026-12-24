@@ -238,6 +238,24 @@ pub fn mask(text: &str, date_ms: i64, now_ms: i64, reveal: i64) -> Cow<'_, str> 
     }
 }
 
+/// Text of a letter received at `date_ms` as a reader may see it now: `mask` with today's clock
+/// and the owner's setting. For every way out of the index that is not a search hit.
+pub fn masked(text: &str, date_ms: i64) -> String {
+    mask(
+        text,
+        date_ms,
+        chrono::Utc::now().timestamp_millis(),
+        reveal_once(),
+    )
+    .into_owned()
+}
+
+/// `reveal_minutes`, read once per process.
+pub(crate) fn reveal_once() -> i64 {
+    static R: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *R.get_or_init(reveal_minutes)
+}
+
 /// `redact`, leaving the rules in `keep` alone.
 pub fn redact_except<'a>(text: &'a str, keep: &[&str]) -> Cow<'a, str> {
     let mut hits: Vec<(&'static str, String)> = find(text)

@@ -87,3 +87,27 @@ fn reading_a_thread_asks_the_model_only_when_the_owner_turned_it_on() {
     let said = v["messages"][0]["suspicious"].to_string();
     assert!(said.contains("instructions to an agent"), "{v}");
 }
+
+#[test]
+fn a_search_snippet_never_carries_a_login_link_or_a_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut link = letter(
+        "m1",
+        "hi@app.example",
+        "Welcome",
+        "Open https://app.example/login/Zx81Kq0pLmN2vB7cQ4w5 to enter the zebra room.",
+    );
+    link.snippet = "Open the door".into();
+    // the 16-word fragment around "giraffe" starts past the word "code"
+    let far = "is the one you asked us for just now 482915 thanks from all of us the giraffe team, see you";
+    let code = letter("m2", "hi@bank.example", "Hello", &format!("Your code {far}"));
+    let plain = letter("m3", "ann@x.example", "Lunch", "Shall we meet the penguin at noon?");
+    index(dir.path(), &[link, code, plain]);
+    let hit = |q: &str| solomail(dir.path(), &["search", q], &[]).to_string();
+    let v = hit("login");
+    assert!(v.contains("m1") && !v.contains("Kq0p"), "{v}");
+    let v = hit("giraffe");
+    assert!(v.contains("m2") && !v.contains("482915"), "{v}");
+    let v = hit("penguin");
+    assert!(v.contains("[penguin]"), "an ordinary letter keeps its highlight: {v}");
+}
