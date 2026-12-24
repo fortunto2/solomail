@@ -101,7 +101,7 @@ impl Mailbox for Fake {
         let b = self.boxes.iter().find(|b| b.0.name == folder).unwrap();
         Ok((b.1, b.2.iter().map(|(u, f, _)| (*u, f.clone())).collect()))
     }
-    fn fetch(&mut self, folder: &str, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>, i64)>> {
+    fn fetch(&mut self, folder: &str, _: u32, uids: &[u32]) -> Result<Vec<Fetched>> {
         let b = self.boxes.iter().find(|b| b.0.name == folder).unwrap();
         let out: Vec<_> =
             b.2.iter()
@@ -335,7 +335,7 @@ fn a_lost_connection_ends_the_sync_instead_of_failing_every_batch() {
         fn uids(&mut self, folder: &str) -> Result<Listing> {
             self.0.uids(folder)
         }
-        fn fetch(&mut self, _: &str, _: &[u32]) -> Result<Vec<(u32, Vec<u8>, i64)>> {
+        fn fetch(&mut self, _: &str, _: u32, _: &[u32]) -> Result<Vec<Fetched>> {
             self.1 += 1;
             Err(imap::Error::ConnectionLost.into())
         }
@@ -395,9 +395,40 @@ fn writer(answer: fn(&str) -> &'static str) -> (tempfile::TempDir, Writer, Said)
         inner: std::sync::Mutex::new((server, store)),
         archive: "Archive".into(),
         trash: "Deleted Messages".into(),
+        folders: ["INBOX", "Clients"].map(String::from).to_vec(),
         uidplus: true,
     };
     (dir, w, said)
+}
+
+#[test]
+fn a_folder_renumbered_between_the_list_and_the_letters_is_read_anew() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static LOOKS: AtomicUsize = AtomicUsize::new(0);
+    let (mut api, _said) = scripted(|c| match c {
+        c if c.starts_with("LIST") => "* LIST () \"/\" INBOX\r\nTAG OK done\r\n",
+        // UID 5 was one letter when it was listed, and is another when it is fetched
+        c if c.starts_with("EXAMINE") => match LOOKS.fetch_add(1, SeqCst) {
+            0 => "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\nTAG OK done\r\n",
+            _ => "* 1 EXISTS\r\n* OK [UIDVALIDITY 2] ok\r\nTAG OK done\r\n",
+        },
+        c if c.starts_with("UID FETCH 1:*") => {
+            "* 1 FETCH (UID 5 FLAGS (\\Seen))\r\nTAG OK done\r\n"
+        }
+        _ => "* 1 FETCH (UID 5 BODY[] {15}\r\nSubject: x\r\n\r\nB)\r\nTAG OK done\r\n",
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("m.db")).unwrap();
+    let ids = |store: &Store| -> Vec<String> {
+        let all = indexed(store, "icloud").unwrap();
+        all.into_keys().collect()
+    };
+    let r = sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
+    assert_eq!((r.fetched, r.failed), (0, 1));
+    assert!(ids(&store).is_empty());
+    let r = sync(&mut store, "icloud", "me@icloud.com", &mut api).unwrap();
+    assert_eq!((r.fetched, r.failed), (1, 0));
+    assert_eq!(ids(&store), [message_id("icloud", "INBOX", 2, 5)]);
 }
 
 #[test]
@@ -446,7 +477,7 @@ fn only_letters_the_server_copied_are_expunged_and_counted() {
 
 /// `apply(Archive)` of `five` and `six` through `w`: its result, and the labels left in the index.
 fn archive_both(dir: &tempfile::TempDir, w: Writer) -> (Result<usize>, Vec<String>) {
-    use crate::act::{Action, GmailWrite, Pick, apply};
+    use crate::act::{Action, GmailWrite, Journal, Pick, apply};
     let mut store = Store::open(&dir.path().join("m.db")).unwrap();
     let mut picks = Vec::new();
     for id in ["five", "six"] {
@@ -460,7 +491,8 @@ fn archive_both(dir: &tempfile::TempDir, w: Writer) -> (Result<usize>, Vec<Strin
     let api = |_: &str| -> Result<Box<dyn GmailWrite>> {
         Ok(Box::new(w.lock().unwrap().take().unwrap()))
     };
-    let n = apply(&mut store, &picks, Action::Archive, &api);
+    let log = Journal::at(dir.path().join("actions.jsonl"));
+    let n = apply(&log, &mut store, &picks, Action::Archive, &api).whole();
     let labels = indexed(&store, "icloud").unwrap();
     let of = |id: &str| labels[id].trim().to_string();
     (n, vec![of("five"), of("six")])
@@ -477,12 +509,38 @@ fn an_archive_with_a_letter_gone_from_the_inbox_changes_nothing() {
         "UID COPY 5,6 \"Archive\"" => "TAG OK [COPYUID 3 5 50] done\r\n",
         _ => "TAG OK done\r\n",
     });
+    let log = d.path().join("actions.jsonl");
+    let earlier = r#"{"at":"1","action":"trash","account":"icloud","ids":["four"]}"#;
+    std::fs::write(&log, format!("{earlier}\n")).unwrap();
     let (n, labels) = archive_both(&d, w);
     let e = format!("{:#}", n.expect_err("counted a letter that did not move"));
     assert!(e.contains("1 of 2 letters") && e.contains("sync"), "{e}");
     assert_eq!(labels, ["INBOX", "INBOX"]);
     let said = said.lock().unwrap();
     assert!(!said.iter().any(|c| c.starts_with("UID COPY")), "{said:?}");
+    // so the change to undo is still the one before it
+    let run = crate::act::Journal::at(log).last_run(None).unwrap();
+    assert_eq!((run.len(), &run[0].ids[..]), (1, &["four".into()][..]));
+}
+
+#[test]
+fn a_move_is_refused_until_the_server_takes_the_copy() {
+    use crate::act::{GmailWrite, Refused};
+    let refused = |answer: fn(&str) -> &'static str| {
+        let (_d, w, _) = writer(answer);
+        w.trash("five").unwrap_err().is::<Refused>()
+    };
+    assert!(refused(|_| "TAG NO not now\r\n"));
+    assert!(refused(|c| match c {
+        "SELECT \"INBOX\"" => INBOX_OPEN,
+        _ => "TAG NO over quota\r\n",
+    }));
+    // Copied, and then a no to taking it out of the inbox: that is not nothing.
+    assert!(!refused(|c| match c {
+        "SELECT \"INBOX\"" => INBOX_OPEN,
+        c if c.starts_with("UID COPY") => "TAG OK [COPYUID 3 5 50] done\r\n",
+        _ => "TAG NO not now\r\n",
+    }));
 }
 
 #[test]
@@ -509,13 +567,88 @@ fn an_archive_moves_every_letter_that_is_there() {
         _ => "TAG OK done\r\n",
     });
     let ids = ["five".to_string(), "six".to_string()];
-    w.modify(&ids, &[], &["INBOX"]).unwrap();
+    assert_eq!(w.modify(&ids, &[], &["INBOX"]).unwrap(), ids);
     // Already in the archive: nothing to do, and no error.
-    w.modify(&ids, &[], &["INBOX"]).unwrap();
+    assert!(w.modify(&ids, &[], &["INBOX"]).unwrap().is_empty());
     let store = &w.inner.lock().unwrap().1;
     let at = |id: &str| location(&store.db, "icloud", id).unwrap();
     assert_eq!(at("five"), Some(("Archive".into(), 3, 50)));
     assert_eq!(at("six"), Some(("Archive".into(), 3, 51)));
+}
+
+#[test]
+fn a_letter_gone_from_the_archive_does_not_block_the_others_way_back() {
+    use crate::act::{GmailWrite, Partly};
+    let answer = |c: &str| match c {
+        "SELECT \"Archive\"" | "SELECT \"Old\"" => INBOX_OPEN,
+        "EXAMINE \"Archive\"" | "EXAMINE \"Old\"" => INBOX_OPEN,
+        "UID COPY 5,6 \"INBOX\"" => "TAG OK [COPYUID 3 6 60] done\r\n",
+        "UID COPY 7 \"INBOX\"" => "TAG NO not now\r\n",
+        _ => "TAG OK done\r\n",
+    };
+    let (_d, w, _) = writer(answer);
+    let ids = ["five", "six", "seven"].map(String::from);
+    let put = |id: &str, folder: &str, uid| {
+        let db = &w.inner.lock().unwrap().1.db;
+        locate(db, "icloud", id, folder, 1, uid).unwrap();
+    };
+    put("five", "Archive", 5);
+    put("six", "Archive", 6);
+    assert_eq!(w.modify(&ids[..2], &["INBOX"], &[]).unwrap(), ["six"]);
+    // A folder that fails after another has moved: the error says what moved.
+    put("six", "Archive", 6);
+    put("seven", "Old", 7);
+    let e = w.modify(&ids, &["INBOX"], &[]).unwrap_err();
+    assert_eq!(e.downcast_ref::<Partly>().unwrap().0, ["six"]);
+}
+
+/// Trash `five` out of `folder` and undo it: the undo, and the folder it is in after that.
+fn trash_and_undo(folder: &str) -> (crate::act::Undone, String) {
+    use crate::act::{Action, GmailWrite, Journal, Pick, apply, undo};
+    let (d, w, _) = writer(|c| match c {
+        c if c.starts_with("SELECT") => INBOX_OPEN,
+        "UID COPY 5 \"Deleted Messages\"" => "TAG OK [COPYUID 1 5 50] done\r\n",
+        c if c.starts_with("UID COPY 50") => "TAG OK [COPYUID 1 50 8] done\r\n",
+        _ => "TAG OK done\r\n",
+    });
+    let mut store = Store::open(&d.path().join("m.db")).unwrap();
+    locate(&store.db, "icloud", "five", folder, 1, 5).unwrap();
+    let w = std::sync::Arc::new(w);
+    struct Shared(std::sync::Arc<Writer>);
+    impl GmailWrite for Shared {
+        fn modify(&self, i: &[String], a: &[&str], r: &[&str]) -> Result<Vec<String>> {
+            self.0.modify(i, a, r)
+        }
+        fn trash(&self, id: &str) -> Result<bool> {
+            self.0.trash(id)
+        }
+        fn untrash(&self, id: &str, to: Option<&str>) -> Result<Option<String>> {
+            self.0.untrash(id, to)
+        }
+        fn headers(&self, id: &str, n: &[&str]) -> Result<Vec<(String, String)>> {
+            self.0.headers(id, n)
+        }
+    }
+    let api = |_: &str| -> Result<Box<dyn GmailWrite>> { Ok(Box::new(Shared(w.clone()))) };
+    let log = Journal::at(d.path().join("actions.jsonl"));
+    let pick = Pick::from_hit(&serde_json::json!({"account": "icloud", "id": "five"}));
+    let done = apply(&log, &mut store, &[pick], Action::Trash, &api);
+    assert_eq!(done.whole().unwrap(), 1);
+    let run = log.last_run(None).unwrap();
+    let undone = undo(&log, &mut store, &run, &api).remove(0);
+    let at = location(&store.db, "icloud", "five").unwrap().unwrap().0;
+    (undone, at)
+}
+
+#[test]
+fn undo_takes_a_letter_back_to_the_folder_it_was_in() {
+    let (undone, at) = trash_and_undo("Clients");
+    assert_eq!((undone.back, at.as_str()), (vec!["five".into()], "Clients"));
+    assert!(undone.elsewhere.is_empty());
+    // The folder was deleted since: the inbox, and the owner is told.
+    let (undone, at) = trash_and_undo("Projects");
+    assert_eq!(at, "INBOX");
+    assert_eq!(undone.elsewhere, [("five".into(), "Projects".into())]);
 }
 
 #[test]

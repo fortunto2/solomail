@@ -285,7 +285,7 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
             200,
             json!({"id":"d1","message":{"id":"m0","raw":*gmail.lock().unwrap()}}),
         )),
-        "POST messages/send" => Some((200, json!({"id":"m1"}))),
+        "POST drafts/send" => Some((200, json!({"id":"m1"}))),
         _ => NOT_HERE,
     });
     let draft = Source::Draft("d1");
@@ -313,7 +313,7 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
         yes("", "")
     };
     w.send(&draft, &read).unwrap();
-    let approved = json!({"raw": raw("Another text")});
+    let approved = json!({"id":"d1", "message":{"raw": raw("Another text")}});
     assert_eq!(w.sent(), [approved]);
     assert_eq!(why(w.send(&draft, &yes)).0, Stopped::NotSent);
 
@@ -344,34 +344,15 @@ fn a_draft_edited_after_the_last_look_leaves_as_it_was_approved() {
             json!({"id":"t1","messages":[{"payload":{"headers":[
                 {"name":"From","value":"jane@example.org"}]}}]}),
         )),
-        "POST drafts/send" | "POST messages/send" => Some((200, json!({"id":"m1"}))),
+        "POST drafts/send" => Some((200, json!({"id":"m1"}))),
         _ => NOT_HERE,
     });
     w.send(&Source::Draft("d1"), &yes).unwrap();
-    let body = w.sent().remove(0);
+    let body = w.sent().remove(0)["message"].take();
     // What Gmail delivers: the text in the request, or the draft of that moment without one.
     let text = crate::parse::decode(s(&body, "raw"));
     assert!(text.ends_with("\r\n\r\nApproved"), "{body}");
     assert_eq!(body["threadId"], "t1", "still an answer in its thread");
-}
-
-#[test]
-fn a_sent_draft_leaves_drafts() {
-    let raw = URL_SAFE_NO_PAD.encode("From: team@example.org\r\nTo: jane@example.org\r\n\r\nHi");
-    // Gmail's no to the second request does not undo the sending.
-    for (send, trash, trashed) in [(200, 200, 1), (200, 400, 1), (429, 200, 0)] {
-        let raw = raw.clone();
-        let w = world(move |what| match what {
-            "GET drafts/d1" => Some((200, json!({"id":"d1","message":{"id":"m0","raw":raw}}))),
-            "POST messages/send" => Some((send, json!({"id":"m1"}))),
-            "POST messages/m0/trash" => Some((trash, json!({"id":"m0"}))),
-            _ => NOT_HERE,
-        });
-        assert_eq!(w.send(&Source::Draft("d1"), &yes).is_ok(), send == 200);
-        let seen = w.seen.lock().unwrap();
-        let n = seen.iter().filter(|(w, _)| w == "POST messages/m0/trash");
-        assert_eq!(n.count(), trashed, "{seen:?}");
-    }
 }
 
 #[test]
@@ -383,7 +364,7 @@ fn a_draft_whose_answer_was_lost_is_not_sent_again() {
                 let raw = URL_SAFE_NO_PAD.encode(text);
                 Some((200, json!({"id":"d1","message":{"id":"m0","raw":raw}})))
             }
-            "POST messages/send" => answer.clone(),
+            "POST drafts/send" => answer.clone(),
             _ => NOT_HERE,
         });
         let draft = Source::Draft("d1");

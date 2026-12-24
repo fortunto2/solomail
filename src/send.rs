@@ -21,7 +21,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::act::GmailWrite;
+use crate::act::put_line;
 use crate::approve::{Answer, Reply, note};
 use crate::args::Args;
 use crate::cli::{pretty, s};
@@ -301,8 +301,6 @@ struct Ready {
     /// The Gmail message to submit; of a draft, the text Gmail held when it was read.
     message: Value,
     letter: Letter,
-    /// The id of the message a draft held then: an edit gives it another one.
-    held: Option<String>,
 }
 
 impl Desk<'_> {
@@ -343,7 +341,7 @@ impl Desk<'_> {
                 crate::config_path().display()
             );
         }
-        let (message, letter, held) = match source {
+        let (message, letter) = match source {
             Source::File {
                 from,
                 name,
@@ -373,7 +371,7 @@ impl Desk<'_> {
                 if let Some(thread) = &thread {
                     letter.reply = self.reply(thread, aliases, &letter)?;
                 }
-                (mail.request(thread.as_ref())?, letter, None)
+                (mail.request(thread.as_ref())?, letter)
             }
             Source::Draft(id) => {
                 let draft = self.api.draft(id)?;
@@ -386,15 +384,10 @@ impl Desk<'_> {
                 if letter.reply.is_some() {
                     message["threadId"] = draft["message"]["threadId"].clone();
                 }
-                let held = draft["message"]["id"].as_str().map(str::to_string);
-                (message, letter, held)
+                (message, letter)
             }
         };
-        let ready = Ready {
-            message,
-            letter,
-            held,
-        };
+        let ready = Ready { message, letter };
         Ok((ready, primary.unwrap_or_default().to_string()))
     }
 
@@ -469,16 +462,15 @@ impl Desk<'_> {
         note(&format!("Submitting the letter to {}", letter.whom()));
         self.api.finish_within(SUBMITTING);
         // The approved bytes, a draft's too: by its id alone Gmail sends what it holds by then.
-        // AI-TODO: `submit_draft` with {"id", "message"} would take the place of the trash below.
-        let _ = Google::submit_draft;
-        match self.api.submit(ready.message.clone(), true) {
+        let message = ready.message.clone();
+        let sent = match source {
+            Source::File { .. } => self.api.submit(message, true),
+            Source::Draft(draft) => self.api.submit_draft(draft, message),
+        };
+        match sent {
             Ok(response) => {
                 self.record(json!({"action":"send", "ids":[s(&response, "id")],
                     "attempt":id, "hash":hash}));
-                // Left in Drafts, it could be sent again. An edited one is not this message.
-                if matches!(&ready.held, Some(id) if !self.api.trash(id).unwrap_or(false)) {
-                    note("The draft is still in Gmail's Drafts: delete it there");
-                }
                 Ok(response)
             }
             Err(e) => {
@@ -580,19 +572,6 @@ impl Desk<'_> {
             note(&format!("Gmail answered, but logging it failed: {e:#}"));
         }
     }
-}
-
-/// One line into `log`, open as `f`: on the disk and read back before this returns.
-fn put_line(mut f: File, log: &Path, line: &str) -> Result<()> {
-    // A line some process was cut off in would swallow this one: start a fresh one.
-    let cut = std::fs::read(log).is_ok_and(|l| l.last().is_some_and(|b| *b != b'\n'));
-    // One write, so that two processes never mix their lines.
-    f.write_all(format!("{}{line}\n", if cut { "\n" } else { "" }).as_bytes())?;
-    f.sync_data()?;
-    let held = std::fs::read(log)?;
-    let found = held.split(|b| *b == b'\n').any(|l| l == line.as_bytes());
-    ensure!(found, "{} does not hold the entry", log.display());
-    Ok(())
 }
 
 /// What a failed submission leaves behind.

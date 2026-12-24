@@ -565,11 +565,12 @@ fn plan_file(id: &str) -> PathBuf {
 pub enum Reader {
     /// `solomail` in a terminal.
     Owner,
-    /// `mail_inbox`, or a script.
+    /// `mail_inbox`, or a script (`--json`).
     Agent,
 }
 
-/// How many older important letters the view lists; it counts them all.
+/// How many older important letters a view lists for an agent, which reads all it is given; it
+/// counts them all. The owner's lists them all, and `-n` says how many the terminal shows.
 const OLDER: usize = 20;
 
 /// `view_for` the owner at a terminal.
@@ -594,6 +595,10 @@ pub fn view_for(db: &Connection, days: i64, now_ms: i64, reader: Reader) -> Resu
         .filter(|i| i.score >= bar && !i.waiting && !i.open_alert)
         .copied()
         .collect();
+    let older_listed = match reader {
+        Reader::Owner => older.len(),
+        Reader::Agent => OLDER,
+    };
     let unsub = unsubscribe_set(db)?;
 
     let mut important = recent.clone();
@@ -661,7 +666,7 @@ pub fn view_for(db: &Connection, days: i64, now_ms: i64, reader: Reader) -> Resu
         "new_in_inbox": recent.len(),
         "important": important.iter().map(|i| i.json()).collect::<Vec<_>>(),
         "important_older": {"messages": older.len(),
-            "newest": older.iter().take(OLDER).map(|i| i.json()).collect::<Vec<_>>()},
+            "newest": older.iter().take(older_listed).map(|i| i.json()).collect::<Vec<_>>()},
         "awaiting_reply": all.iter().filter(|i| i.waiting)
             .map(|i| { let mut j = i.json(); j["waiting_hours"] = json!((now_ms - i.date_ms) / 3_600_000); j })
             .collect::<Vec<_>>(),
@@ -728,8 +733,8 @@ pub fn plan(id: Option<&str>) -> Result<Value> {
         let plan: Value = serde_json::from_str(&text)?;
         if plan["owner"] == false {
             bail!(
-                "the newest plan ({}, last {} days) came from an agent's view, not yours: name it \
-                 with --plan, or run `solomail` again and read the new one",
+                "the newest plan ({}, last {} days) came from the view of an agent or a script (--json), \
+                 not yours: name it with --plan, or run `solomail` again and read the new one",
                 plan["id"].as_str().unwrap_or("?"),
                 plan["days"]
             );

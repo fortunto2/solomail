@@ -14,10 +14,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
+use crate::act::refused;
 use crate::parse::{Addr, BODY_CAP, Message, clip, html_entities, html_to_text, own_text};
 use crate::store::{self, State, Store, excluded};
 use crate::sync::Report;
@@ -46,13 +47,17 @@ pub struct Folder {
 /// A folder's UIDVALIDITY and every UID in it with its flags.
 pub type Listing = (u32, Vec<(u32, Vec<String>)>);
 
+/// UID, raw bytes, INTERNALDATE in ms.
+pub type Fetched = (u32, Vec<u8>, i64);
+
 /// What a sync needs from a server; the tests give a fake one.
 pub trait Mailbox {
     fn folders(&mut self) -> Result<Vec<Folder>>;
     /// UIDVALIDITY and every UID in the folder with its flags.
     fn uids(&mut self, folder: &str) -> Result<Listing>;
-    /// Whole messages: UID, raw RFC 822 bytes, INTERNALDATE in ms (0 if missing).
-    fn fetch(&mut self, folder: &str, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>, i64)>>;
+    /// Whole messages: UID, raw RFC 822 bytes, INTERNALDATE in ms (0 if missing). An error when
+    /// the folder is no longer under `validity`: its UIDs name other letters by then.
+    fn fetch(&mut self, folder: &str, validity: u32, uids: &[u32]) -> Result<Vec<Fetched>>;
 }
 
 /// The labels a folder gives its messages, Gmail's names where Gmail has one.
@@ -344,7 +349,7 @@ pub fn sync(
         for chunk in new.chunks(FETCH_BATCH) {
             let want: Vec<u32> = chunk.iter().map(|(u, _)| *u).collect();
             let labels: HashMap<u32, &Vec<String>> = chunk.iter().map(|(u, l)| (*u, l)).collect();
-            let got = match api.fetch(&folder.name, &want) {
+            let got = match api.fetch(&folder.name, validity, &want) {
                 Ok(g) => g,
                 // Every further batch would wait out the same silence; the next run goes on.
                 Err(e) if connection_lost(&e) => {
@@ -522,11 +527,15 @@ impl Mailbox for Server {
         Ok((validity, out))
     }
 
-    fn fetch(&mut self, folder: &str, uids: &[u32]) -> Result<Vec<(u32, Vec<u8>, i64)>> {
+    fn fetch(&mut self, folder: &str, validity: u32, uids: &[u32]) -> Result<Vec<Fetched>> {
         if uids.is_empty() {
             return Ok(Vec::new());
         }
-        self.session.examine(folder)?;
+        let now = self.session.examine(folder)?.uid_validity.unwrap_or(0);
+        ensure!(
+            now == validity,
+            "the server renumbered the folder while it was read; the next sync reads it anew"
+        );
         let set: Vec<String> = uids.iter().map(u32::to_string).collect();
         let fetches = self
             .session
@@ -658,13 +667,15 @@ fn still_numbered(folder: &str, validity: u32, now: &imap::types::Mailbox) -> Re
 
 /// The write side for an IMAP box, behind the same trait as Gmail's: archive is a
 /// move to the Archive folder, trash a move to the trash folder (the server's own
-/// 30 days apply), undo a move back to INBOX. A move is UID COPY, \Deleted and UID
+/// 30 days apply), undo a move back to INBOX, or to the folder a trashed letter was in. A move is UID COPY, \Deleted and UID
 /// EXPUNGE of those UIDs only (iCloud has no MOVE); UIDPLUS gives the new UIDs.
 pub struct Writer {
     account: String,
     inner: std::sync::Mutex<(Server, Store)>,
     archive: String,
     trash: String,
+    /// Every folder the server has, to put a letter back where it was.
+    folders: Vec<String>,
     /// Without UIDPLUS a server neither says which letters a COPY took nor expunges by UID, so
     /// a move could not tell a letter moved from one that was gone. Reading does not need it.
     uidplus: bool,
@@ -702,113 +713,134 @@ impl Writer {
             inner: std::sync::Mutex::new((server, store)),
             archive,
             trash,
+            folders: folders.into_iter().map(|f| f.name).collect(),
             uidplus,
         })
     }
 
-    /// Archive all of these or none. `modify` cannot tell its caller which letters moved, and
-    /// the caller logs and relabels every one it named, so a letter that is no longer where the
-    /// index has it (moved on the phone) stops the change before it begins.
-    fn archive_all(&self, ids: &[String]) -> Result<()> {
-        let mut to_move = 0;
-        {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let (server, store) = &mut *guard;
-            let by_folder = placed(&store.db, &self.account, ids)?;
-            let mut gone: HashSet<&String> = ids.iter().collect();
-            for (folder, at) in &by_folder {
-                if *folder == self.archive {
-                    for id in at.uids.values() {
-                        gone.remove(id);
-                    }
-                    continue;
-                }
-                still_numbered(folder, at.validity, &server.session.examine(folder)?)?;
-                let there = server.session.uid_search(format!("UID {}", at.set()))?;
-                for (_, id) in at.uids.iter().filter(|(uid, _)| there.contains(uid)) {
+    /// Archive all of these or none: a letter that is no longer where the index has it (moved
+    /// on the phone) says the index is stale, and stops the change before it begins. Returns
+    /// the ids moved, without those that were in the archive already.
+    fn archive_all(&self, ids: &[String]) -> Result<Vec<String>> {
+        self.all_there(ids).map_err(refused)?;
+        self.move_to(ids, &self.archive)
+    }
+
+    /// Whether every one of these is where the index has it. It only reads.
+    fn all_there(&self, ids: &[String]) -> Result<()> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (server, store) = &mut *guard;
+        let by_folder = placed(&store.db, &self.account, ids)?;
+        let mut gone: HashSet<&String> = ids.iter().collect();
+        for (folder, at) in &by_folder {
+            if *folder == self.archive {
+                for id in at.uids.values() {
                     gone.remove(id);
                 }
-                to_move += at.uids.len();
+                continue;
             }
-            if !gone.is_empty() {
-                bail!(
-                    "{}: {} of {} letters are no longer where the index has them; nothing \
-                     archived, run `solomail sync` first",
-                    self.account,
-                    gone.len(),
-                    ids.len()
-                );
+            still_numbered(folder, at.validity, &server.session.examine(folder)?)?;
+            let there = server.session.uid_search(format!("UID {}", at.set()))?;
+            for (_, id) in at.uids.iter().filter(|(uid, _)| there.contains(uid)) {
+                gone.remove(id);
             }
         }
-        let moved = self.move_to(ids, &self.archive)?.len();
-        if moved == 0 && to_move > 0 {
+        if !gone.is_empty() {
             bail!(
-                "{}: the server did not say which letters it copied to {}; none left its folder",
+                "{}: {} of {} letters are no longer where the index has them; nothing \
+                 archived, run `solomail sync` first",
                 self.account,
-                self.archive
-            );
-        }
-        if moved < to_move {
-            // Gone in the moment between the look and the copy.
-            eprintln!(
-                "{}: only {moved} of {to_move} letters were archived; run `solomail sync`",
-                self.account
+                gone.len(),
+                ids.len()
             );
         }
         Ok(())
     }
 
     /// Move these messages to `dest`, wherever each is now. Returns the ids moved: unknown ids
-    /// and those no longer in their folder are left out, and stay as they are in the index.
+    /// and those no longer in their folder are left out, and stay as they are in the index. An
+    /// error after some have moved carries them (`act::Partly`), and one before the server took
+    /// a COPY is a refusal (`act::Refused`).
     fn move_to(&self, ids: &[String], dest: &str) -> Result<Vec<String>> {
         if !self.uidplus {
-            bail!("the IMAP server has no UIDPLUS: solomail cannot move mail there safely");
+            return Err(refused(anyhow!(
+                "the IMAP server has no UIDPLUS: solomail cannot move mail there safely"
+            )));
         }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (server, store) = &mut *guard;
-        let mut by_folder = placed(&store.db, &self.account, ids)?;
+        let mut by_folder = placed(&store.db, &self.account, ids).map_err(refused)?;
         by_folder.remove(dest);
         let s = &mut server.session;
         // All folders before the first change: a stop half-way would leave some mail moved.
         if by_folder.len() > 1 {
             for (folder, at) in &by_folder {
-                still_numbered(folder, at.validity, &s.examine(folder)?)?;
+                let now = s.examine(folder).map_err(refused)?;
+                still_numbered(folder, at.validity, &now).map_err(refused)?;
             }
         }
         let mut moved = Vec::new();
         for (folder, at) in by_folder {
-            still_numbered(&folder, at.validity, &s.select(&folder)?)?;
-            let (data, _) = s.run(format!("UID COPY {} {}", at.set(), quoted(dest)))?;
-            // A UID that is gone is not an error to COPY; COPYUID names those that were there.
-            let Some((validity, pairs)) = copyuid(&String::from_utf8_lossy(&data)) else {
-                continue;
-            };
-            let set: Vec<String> = pairs.iter().map(|(from, _)| from.to_string()).collect();
-            let set = set.join(",");
-            s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)")?;
-            s.uid_expunge(&set)?;
-            // The folder's label follows at once, as the next sync would set it.
-            let label = |name: &str| {
-                folder_labels(&Folder {
-                    name: name.into(),
-                    special: None,
-                })
-            };
-            let (old, new) = (label(&folder), label(dest));
-            let remove: Vec<&str> = old.iter().map(String::as_str).collect();
-            let add: Vec<&str> = new.iter().map(String::as_str).collect();
-            for (from, to) in pairs {
-                if let Some(id) = at.uids.get(&from) {
-                    locate(&store.db, &self.account, id, dest, validity, to)?;
-                    crate::act::relabel_local(&store.db, &self.account, id, &add, &remove)?;
-                    moved.push(id.clone());
-                }
+            if let Err(e) = self.move_folder(s, store, (&folder, &at), dest, &mut moved) {
+                return Err(crate::act::partly(e, moved));
             }
         }
         Ok(moved)
     }
 
-    fn flag(&self, ids: &[String], op: &str) -> Result<()> {
+    /// `move_to` for the letters of one folder.
+    fn move_folder(
+        &self,
+        s: &mut imap::Session<imap::Connection>,
+        store: &Store,
+        (folder, at): (&str, &Placed),
+        dest: &str,
+        moved: &mut Vec<String>,
+    ) -> Result<()> {
+        let now = s.select(folder).map_err(refused)?;
+        still_numbered(folder, at.validity, &now).map_err(refused)?;
+        let copied = s.run(format!("UID COPY {} {}", at.set(), quoted(dest)));
+        let (data, _) = copied.map_err(|e| match e {
+            // the server's no: a COPY it does not take whole leaves nothing behind
+            imap::Error::No(_) | imap::Error::Bad(_) => refused(e),
+            e => e.into(),
+        })?;
+        // A UID that is gone is not an error to COPY; COPYUID names those that were there.
+        let Some((validity, pairs)) = copyuid(&String::from_utf8_lossy(&data)) else {
+            if !s.uid_search(format!("UID {}", at.set()))?.is_empty() {
+                return Err(refused(anyhow!(
+                    "the server did not say which letters it copied to {dest}; none left {folder}"
+                )));
+            }
+            return Ok(());
+        };
+        let set: Vec<String> = pairs.iter().map(|(from, _)| from.to_string()).collect();
+        let set = set.join(",");
+        s.uid_store(&set, "+FLAGS.SILENT (\\Deleted)")?;
+        s.uid_expunge(&set)?;
+        // The folder's label follows at once, as the next sync would set it.
+        let label = |name: &str| {
+            folder_labels(&Folder {
+                name: name.into(),
+                special: None,
+            })
+        };
+        let (old, new) = (label(folder), label(dest));
+        let remove: Vec<&str> = old.iter().map(String::as_str).collect();
+        let add: Vec<&str> = new.iter().map(String::as_str).collect();
+        for (from, to) in pairs {
+            if let Some(id) = at.uids.get(&from) {
+                moved.push(id.clone());
+                locate(&store.db, &self.account, id, dest, validity, to)?;
+                crate::act::relabel_local(&store.db, &self.account, id, &add, &remove)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Set or clear `\Seen`. Returns the ids the index knows a place for.
+    fn flag(&self, ids: &[String], op: &str) -> Result<Vec<String>> {
+        let mut flagged = Vec::new();
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (server, store) = &mut *guard;
         for (folder, at) in placed(&store.db, &self.account, ids)? {
@@ -816,37 +848,59 @@ impl Writer {
             server
                 .session
                 .uid_store(at.set(), format!("{op}FLAGS.SILENT (\\Seen)"))?;
+            flagged.extend(at.uids.into_values());
         }
-        Ok(())
+        Ok(flagged)
     }
 }
 
 impl crate::act::GmailWrite for Writer {
-    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()> {
+    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<Vec<String>> {
         for l in add.iter().chain(remove) {
             if !["INBOX", "UNREAD"].contains(l) {
                 bail!("{}: an IMAP box has folders, not label {l}", self.account);
             }
         }
-        if remove.contains(&"INBOX") {
-            self.archive_all(ids)?;
+        let mut changed = if remove.contains(&"INBOX") {
+            self.archive_all(ids)?
         } else if add.contains(&"INBOX") {
-            self.move_to(ids, "INBOX")?;
-        }
-        if remove.contains(&"UNREAD") {
-            self.flag(ids, "+")?;
+            self.move_to(ids, "INBOX")?
+        } else {
+            Vec::new()
+        };
+        let flagged = if remove.contains(&"UNREAD") {
+            self.flag(ids, "+")
         } else if add.contains(&"UNREAD") {
-            self.flag(ids, "-")?;
+            self.flag(ids, "-")
+        } else {
+            return Ok(changed);
+        };
+        match flagged {
+            Ok(ids) => {
+                let new = ids.into_iter().filter(|id| !changed.contains(id));
+                changed.extend(new.collect::<Vec<_>>());
+                Ok(changed)
+            }
+            Err(e) => Err(crate::act::partly(e, changed)),
         }
-        Ok(())
     }
 
     fn trash(&self, id: &str) -> Result<bool> {
         Ok(!self.move_to(&[id.to_string()], &self.trash)?.is_empty())
     }
 
-    fn untrash(&self, id: &str) -> Result<bool> {
-        Ok(!self.move_to(&[id.to_string()], "INBOX")?.is_empty())
+    fn untrash(&self, id: &str, to: Option<&str>) -> Result<Option<String>> {
+        let to = to
+            .filter(|to| self.folders.iter().any(|f| f == to))
+            .unwrap_or("INBOX");
+        let at = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            location(&guard.1.db, &self.account, id)?
+        };
+        // there already: an undo that was cut off before it could say so
+        let there = at.is_some_and(|(folder, ..)| folder == to);
+        let back = there || !self.move_to(&[id.to_string()], to)?.is_empty();
+        Ok(back.then(|| to.to_string()))
     }
 
     fn headers(&self, id: &str, names: &[&str]) -> Result<Vec<(String, String)>> {

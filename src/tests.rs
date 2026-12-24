@@ -596,20 +596,20 @@ struct FakeWrite {
 }
 
 impl crate::act::GmailWrite for FakeWrite {
-    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<()> {
+    fn modify(&self, ids: &[String], add: &[&str], remove: &[&str]) -> Result<Vec<String>> {
         self.calls
             .lock()
             .unwrap()
             .push(format!("modify {} +{add:?} -{remove:?}", ids.join(",")));
-        Ok(())
+        Ok(ids.to_vec())
     }
     fn trash(&self, id: &str) -> Result<bool> {
         self.calls.lock().unwrap().push(format!("trash {id}"));
         Ok(id != "gone")
     }
-    fn untrash(&self, id: &str) -> Result<bool> {
+    fn untrash(&self, id: &str, _: Option<&str>) -> Result<Option<String>> {
         self.calls.lock().unwrap().push(format!("untrash {id}"));
-        Ok(true)
+        Ok(Some("INBOX".into()))
     }
     fn headers(&self, _id: &str, _names: &[&str]) -> Result<Vec<(String, String)>> {
         Ok(vec![])
@@ -639,8 +639,7 @@ fn inbox_puts_people_you_answer_above_robots() {
 #[test]
 fn archive_trash_and_undo_change_gmail_and_the_index_and_log() {
     let (d, mut s) = store();
-    // SAFETY: the only test that reads SOLOMAIL_DB (for the action log path).
-    unsafe { std::env::set_var("SOLOMAIL_DB", d.path().join("mail.db")) };
+    let log = || crate::act::Journal::at(d.path().join("actions.jsonl"));
     sync(&mut s, "rs", &mailbox(), &opt()).unwrap();
     let w = std::sync::Arc::new(FakeWrite::default());
     let pick = |id: &str| crate::act::Pick {
@@ -655,14 +654,14 @@ fn archive_trash_and_undo_change_gmail_and_the_index_and_log() {
         move |_: &str| -> Result<Box<dyn crate::act::GmailWrite>> {
             struct Shared(std::sync::Arc<FakeWrite>);
             impl crate::act::GmailWrite for Shared {
-                fn modify(&self, i: &[String], a: &[&str], r: &[&str]) -> Result<()> {
+                fn modify(&self, i: &[String], a: &[&str], r: &[&str]) -> Result<Vec<String>> {
                     self.0.modify(i, a, r)
                 }
                 fn trash(&self, id: &str) -> Result<bool> {
                     self.0.trash(id)
                 }
-                fn untrash(&self, id: &str) -> Result<bool> {
-                    self.0.untrash(id)
+                fn untrash(&self, id: &str, to: Option<&str>) -> Result<Option<String>> {
+                    self.0.untrash(id, to)
                 }
                 fn headers(&self, id: &str, n: &[&str]) -> Result<Vec<(String, String)>> {
                     self.0.headers(id, n)
@@ -671,37 +670,33 @@ fn archive_trash_and_undo_change_gmail_and_the_index_and_log() {
             Ok(Box::new(Shared(w.clone())))
         }
     };
-    let n = crate::act::apply(&mut s, &[pick("m1")], crate::act::Action::Archive, &api).unwrap();
-    assert_eq!(n, 1);
+    let archive = crate::act::Action::Archive;
+    let n = crate::act::apply(&log(), &mut s, &[pick("m1")], archive, &api);
+    assert_eq!(n.whole().unwrap(), 1);
     assert!(
         find(&s, "in:inbox invoice").is_empty(),
         "local copy left the inbox"
     );
-    let n = crate::act::apply(
-        &mut s,
-        &[pick("m3"), pick("gone")],
-        crate::act::Action::Trash,
-        &api,
-    )
-    .unwrap();
-    assert_eq!(n, 1, "a 404 is not counted");
+    let (picks, trash) = ([pick("m3"), pick("gone")], crate::act::Action::Trash);
+    let n = crate::act::apply(&log(), &mut s, &picks, trash, &api);
+    assert_eq!(n.whole().unwrap(), 1, "a 404 is not counted");
     assert!(
         find(&s, "digest").is_empty(),
         "trashed mail leaves the index"
     );
 
     // Undo reverses the newest change first: the trash.
-    let last = crate::act::last_action().unwrap().unwrap();
-    assert_eq!(last["action"], "trash");
-    crate::act::undo(&mut s, &last, w.as_ref()).unwrap();
-    let last = crate::act::last_action().unwrap().unwrap();
+    let last = log().last_run(None).unwrap();
+    assert_eq!(last[0].action, trash);
+    crate::act::undo(&log(), &mut s, &last, &api);
+    let last = log().last_run(None).unwrap();
     assert_eq!(
-        last["action"], "archive",
+        last[0].action, archive,
         "the trash is undone, the archive is next"
     );
-    crate::act::undo(&mut s, &last, w.as_ref()).unwrap();
+    crate::act::undo(&log(), &mut s, &last, &api);
     assert_eq!(find(&s, "in:inbox invoice"), ["m1"]);
-    assert!(crate::act::last_action().unwrap().is_none());
+    assert!(log().last_run(None).unwrap().is_empty());
     assert_eq!(
         *w.calls.lock().unwrap(),
         [
@@ -1688,14 +1683,14 @@ fn in_drafts_finds_drafts_as_gmail_spells_it() {
 struct ListHeaders;
 
 impl crate::act::GmailWrite for ListHeaders {
-    fn modify(&self, _: &[String], _: &[&str], _: &[&str]) -> Result<()> {
-        Ok(())
+    fn modify(&self, ids: &[String], _: &[&str], _: &[&str]) -> Result<Vec<String>> {
+        Ok(ids.to_vec())
     }
     fn trash(&self, _: &str) -> Result<bool> {
         Ok(true)
     }
-    fn untrash(&self, _: &str) -> Result<bool> {
-        Ok(true)
+    fn untrash(&self, _: &str, _: Option<&str>) -> Result<Option<String>> {
+        Ok(None)
     }
     fn headers(&self, id: &str, _names: &[&str]) -> Result<Vec<(String, String)>> {
         Ok(if id == "old-list" {

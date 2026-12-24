@@ -15,15 +15,20 @@ pub const USAGE: &str =
   solomail [--days N] [--judge] [-n N]    the inbox: what matters from the last N days (3),
                                           then the rest in groups, each with an action;
                                           --judge asks the decision model (Jev) first
-  solomail apply GROUP|all [--yes]        do what the last inbox view suggested for a group
+  solomail apply GROUP|all [--plan ID] [--yes]
+                                          do what an inbox view suggested for a group: the
+                                          view with that plan id, or your own last one
   solomail keep [-n MAX] [--yes]          hold each inbox to MAX (10) messages that need you:
                                           protected labels, then important, then people;
                                           the rest archived (never trashed), logged
   solomail archive QUERY [--yes]          take matching mail out of the inbox
   solomail trash QUERY [--yes]            move matching mail to Gmail's trash (30 days)
-  solomail undo [--yes]                   reverse the last archive or trash
+  solomail undo [--yes]                   reverse the last command that archived or trashed,
+                                          in every account it changed
+                                          (all of these take --account A for one box)
   solomail unsubscribe [SENDER] [--yes]   senders to unsubscribe from; with SENDER, the
-                                          RFC 8058 one-click POST (never sends mail)
+                                          RFC 8058 one-click POST (never sends mail);
+                                          --yes takes a whole address, not part of one
   solomail judge [-n N]                   the decision model labels your N top people
   solomail identities [--account A]       list Gmail send-as addresses and verification
   solomail send --account A --from EMAIL --to EMAIL[,..] [--cc EMAIL[,..]]
@@ -65,6 +70,7 @@ print a preview. Every change is logged (~/.solo/mail/actions.jsonl).
 By default, send, trash and unsubscribe with --yes open an approval window when
 ~/.solo/bin/approve is installed (Touch ID or password). SOLOMAIL_APPROVE=off or
 [approve] window = [] disables it. Add \"archive\" to the defaults to ask for it too.
+Exit codes: 4 the owner declined in the window, 5 nobody answered it or it did not open.
 
 Accounts: ~/.solo/mail/accounts.toml (SOLOMAIL_ACCOUNTS), one table per box:
   [accounts.work]
@@ -89,7 +95,20 @@ pub(crate) fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
+/// Run a command line. When the owner's window did not say yes to a change, the exit code is
+/// 4 for a no and 5 for no answer, as `send` ends.
 pub fn run(raw: &[String]) -> Result<()> {
+    let done = dispatch(raw);
+    if let Err(e) = &done
+        && let Some(refused) = e.downcast_ref::<crate::tidy::NotApproved>()
+    {
+        crate::approve::note(&format!("Error: {e:#}"));
+        std::process::exit(refused.code());
+    }
+    done
+}
+
+fn dispatch(raw: &[String]) -> Result<()> {
     // No command, or only options: the inbox view.
     let Some(sub) = raw
         .first()
