@@ -149,7 +149,7 @@ fn a_snippet_highlights_matches_and_never_shows_the_mark_of_a_cut_quote() {
         "payload": {"mimeType": "text/plain", "headers": [
             {"name": "From", "value": "Ann <ann@x.example>"},
             {"name": "Subject", "value": "RE: Zebra"}],
-            "body": {"data": base64(&text)}}});
+            "body": {"data": encoded(&text)}}});
     let m = solomail::parse::message(&raw);
     assert!(
         m.body.contains('[') && !m.body.contains("gate"),
@@ -162,10 +162,10 @@ fn a_snippet_highlights_matches_and_never_shows_the_mark_of_a_cut_quote() {
         snippet("zebra"),
         "Ok, see you there, Ann From: Bob Sent: Monday"
     );
-    assert_eq!(snippet("there"), "Ok, see you [there], Ann");
+    assert_eq!(snippet("ann"), "Ok, see you there, [Ann]");
 }
 
-fn base64(text: &str) -> String {
+fn encoded(text: &str) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(text)
 }

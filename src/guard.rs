@@ -173,8 +173,9 @@ impl SheetSizes {
     /// The size the sheet gives this element: the most specific selector, then the last rule.
     fn of(&self, tag: &str, class: Option<String>, id: Option<String>) -> Option<f64> {
         let plain = |v: &&str| {
-            v.chars()
-                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+            !v.is_empty()
+                && v.chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
         };
         let (class, id) = (class.unwrap_or_default(), id.unwrap_or_default());
         let names = class.split_whitespace().filter(plain).map(|c| (10, '.', c));
@@ -265,7 +266,9 @@ fn font_px(style: &str, inherited: f64) -> Option<f64> {
             )
             .then(|| size(v))?;
         }
-        let (i, px) = (t.iter().enumerate())
+        let (i, px) = t
+            .iter()
+            .enumerate()
             .find_map(|(i, t)| Some((i, size(t.split('/').next().unwrap_or(t))?)))?;
         let family = |t: &&str| t.starts_with(|c: char| c.is_alphabetic() || "\"'-_".contains(c));
         t[i + 1..].iter().any(family).then_some(px)
@@ -347,8 +350,8 @@ fn length_px(v: &str) -> Option<f64> {
 /// A CSS number and the unit right after it (`14 px` has none a browser knows).
 fn number(v: &str) -> Option<(f64, &str)> {
     let digits = |c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+');
-    let (n, unit) = v.split_at(v.find(|c| !digits(c)).unwrap_or(v.len()));
-    let n = (!n.ends_with('.')).then(|| n.parse().ok())??;
+    let (n, unit) = v.split_at(v.find(|c: char| !digits(c)).unwrap_or(v.len()));
+    let n = (!n.ends_with('.')).then(|| n.parse::<f64>().ok())??;
     Some((n, unit))
 }
 
@@ -730,6 +733,7 @@ mod tests {
             "@media print{.t{font-size:14px}}",
             ".other .t{font-size:14px}",
             ".t:hover{font-size:14px}",
+            "#{font-size:14px}",
             ".t{font-size:14px} .t{font-size:0}",
             ".t{font-size:14px} p.t{font-size:0}",
             ".t{font-size:2em}",
