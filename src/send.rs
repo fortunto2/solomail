@@ -171,6 +171,7 @@ fn run(a: &Args) -> Result<()> {
         log: crate::act::log_path(),
         confirm: &|title, preview| crate::approve::decide("send", title, preview),
         again: a.on("again"),
+        handover: a.on("handover"),
     };
     let done = desk.handle(&source, yes)?;
     let action = if yes { "send" } else { "draft" };
@@ -275,6 +276,8 @@ struct Desk<'a> {
     confirm: &'a dyn Fn(&str, &str) -> Result<Reply>,
     /// Send even a letter that went out before, or may have.
     again: bool,
+    /// Reply in a thread to somebody who took no part in it.
+    handover: bool,
 }
 
 /// What Gmail took: its answer, the mailbox's primary address and the sender.
@@ -313,7 +316,7 @@ impl Desk<'_> {
         let (ready, mailbox) = self.prepare(source).map_err(not_sent)?;
         let from = ready.letter.from.email.clone();
         let response = if yes {
-            self.deliver(source, &ready)?
+            self.deliver(source, &ready, &mailbox)?
         } else {
             self.save_draft(ready.message)?
         };
@@ -354,7 +357,10 @@ impl Desk<'_> {
                     subject,
                     body,
                 };
-                let letter = mail.letter();
+                let mut letter = mail.letter();
+                if let Some(thread) = &thread {
+                    letter.reply = self.reply(thread, aliases, &letter)?;
+                }
                 Ready {
                     message: mail.request(thread.as_ref())?,
                     letter,
@@ -362,8 +368,11 @@ impl Desk<'_> {
             }
             Source::Draft(id) => {
                 let draft = self.api.draft(id)?;
-                let letter = Letter::parse(&draft["message"])?;
+                let mut letter = Letter::parse(&draft["message"])?;
                 sender(aliases, &letter.from.email)?;
+                if let Some(id) = draft["message"]["threadId"].as_str() {
+                    letter.reply = self.reply(&self.api.thread_headers(id)?, aliases, &letter)?;
+                }
                 Ready {
                     message: draft,
                     letter,
@@ -371,6 +380,41 @@ impl Desk<'_> {
             }
         };
         Ok((ready, primary.unwrap_or_default().to_string()))
+    }
+
+    /// Who is answered and when they wrote, None in a thread with nothing but drafts. Refused
+    /// when nobody in To took part in the thread: the letter would reach the wrong person
+    /// under a conversation that is not theirs.
+    fn reply(&self, thread: &Value, aliases: &[Value], letter: &Letter) -> Result<Option<String>> {
+        let real: Vec<&Value> = real_messages(thread).collect();
+        let Some(last) = real.last() else {
+            return Ok(None);
+        };
+        let all: Vec<String> = real
+            .iter()
+            .flat_map(|m| ["From", "Reply-To", "To", "Cc"].map(|h| addresses(header(m, h))))
+            .flatten()
+            .map(|a| a.email)
+            .collect();
+        let own = |email: &String| {
+            aliases
+                .iter()
+                .any(|a| s(a, "sendAsEmail").eq_ignore_ascii_case(email))
+        };
+        let mut others: BTreeSet<&str> = all.iter().filter(|e| !own(e)).map(|e| &**e).collect();
+        if others.is_empty() {
+            others = all.iter().map(|e| &**e).collect(); // a note to oneself
+        }
+        ensure!(
+            self.handover || letter.to.iter().any(|a| others.contains(&*a.email)),
+            "nobody in --to took part in this thread (its people: {}). Use --handover to answer somebody else in it",
+            others.into_iter().collect::<Vec<_>>().join(", ")
+        );
+        Ok(Some(format!(
+            "{}, {}",
+            header(last, "From"),
+            header(last, "Date")
+        )))
     }
 
     fn save_draft(&self, message: Value) -> Result<Value> {
@@ -384,12 +428,12 @@ impl Desk<'_> {
     }
 
     /// Approval, then one submission between two log entries.
-    fn deliver(&self, source: &Source, ready: &Ready) -> Result<Value> {
+    fn deliver(&self, source: &Source, ready: &Ready, mailbox: &str) -> Result<Value> {
         let (letter, name) = (&ready.letter, &self.acct.name);
         let hash = letter.hash(name);
         self.check_repeat(&hash).context(Stopped::NotSent)?;
         let title = format!("Send this email to {}?", letter.whom());
-        let preview = letter.preview();
+        let preview = letter.preview(&format!("{name} ({mailbox})"));
         let reply = (self.confirm)(&title, &preview).context(Stopped::NotSent)?;
         if let Some(why) = reply.refusal() {
             return Err(anyhow!(why).context(match reply.answer {
@@ -545,6 +589,8 @@ struct Letter {
     /// Name, size and hash of each attachment.
     files: Vec<(String, usize, String)>,
     body: String,
+    /// Who it answers, and when they wrote.
+    reply: Option<String>,
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -611,6 +657,7 @@ impl Letter {
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
+            reply: None,
         };
         ensure!(!letter.to.is_empty(), "the draft has nobody in To");
         Ok(letter)
@@ -631,9 +678,9 @@ impl Letter {
         said
     }
 
-    fn preview(&self) -> String {
+    fn preview(&self, mailbox: &str) -> String {
         let mut out = format!(
-            "From: {}\nTo: {}\nCc: {}\n",
+            "Mailbox: {mailbox}\nFrom: {}\nTo: {}\nCc: {}\n",
             joined(std::slice::from_ref(&self.from)),
             joined(&self.to),
             joined(&self.cc)
@@ -646,6 +693,7 @@ impl Letter {
         for (name, value) in [
             ("Bcc", joined(&self.bcc)),
             ("Reply-To", joined(&self.reply_to)),
+            ("In reply to", self.reply.clone().unwrap_or_default()),
             ("Attachments", files.join(", ")),
         ] {
             if !value.is_empty() {
@@ -725,6 +773,7 @@ impl Mail<'_> {
             bcc: Vec::new(),
             reply_to: Vec::new(),
             files: Vec::new(),
+            reply: None,
         }
     }
 

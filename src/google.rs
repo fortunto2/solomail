@@ -604,6 +604,11 @@ impl Google {
                 ("metadataHeaders", "Message-ID"),
                 ("metadataHeaders", "References"),
                 ("metadataHeaders", "In-Reply-To"),
+                ("metadataHeaders", "From"),
+                ("metadataHeaders", "Reply-To"),
+                ("metadataHeaders", "To"),
+                ("metadataHeaders", "Cc"),
+                ("metadataHeaders", "Date"),
             ],
         )
     }

@@ -41,6 +41,7 @@ struct World {
     api: Google,
     seen: crate::google::fake::Seen,
     again: bool,
+    handover: bool,
 }
 
 /// Gmail for me@example.org with a verified alias. `on` answers first; None from it hangs up.
@@ -64,6 +65,7 @@ fn world(on: impl Fn(&str) -> Option<(u16, Value)> + Send + Sync + 'static) -> W
         api,
         seen,
         again: false,
+        handover: false,
     }
 }
 
@@ -114,6 +116,7 @@ impl World {
             log: self.log(),
             confirm,
             again: self.again,
+            handover: self.handover,
         }
     }
 
@@ -315,7 +318,7 @@ fn only_delivery_requires_approval_of_the_full_message() {
             assert_eq!(
                 preview,
                 format!(
-                    "From: {} <team@example.org>\nTo: a@example.org, b+work@example.org\nCc: copy@example.org\nSubject: {}\n\n{}",
+                    "Mailbox: work (me@example.org)\nFrom: {} <team@example.org>\nTo: a@example.org, b+work@example.org\nCc: copy@example.org\nSubject: {}\n\n{}",
                     m.name, m.subject, m.body
                 )
             );
@@ -331,6 +334,58 @@ fn only_delivery_requires_approval_of_the_full_message() {
     assert_eq!(w.posts(), 1);
     w.send(&source, &answer(Answer::Approved)).unwrap();
     assert_eq!(w.posts(), 2);
+}
+
+#[test]
+fn a_reply_goes_to_somebody_in_the_thread() {
+    let mut w = world(|what| match what {
+        "GET threads/t1" => Some((
+            200,
+            json!({"id":"t1","messages":[
+                {"payload":{"headers":[
+                    {"name":"Subject","value":"Plan"},
+                    {"name":"From","value":"Me <me@example.org>"},
+                    {"name":"To","value":"Jane <jane@example.org>"},
+                    {"name":"Message-ID","value":"<1@example.org>"}]}},
+                {"payload":{"headers":[
+                    {"name":"Subject","value":"Re: Plan"},
+                    {"name":"From","value":"Jane <jane@example.org>"},
+                    {"name":"To","value":"me@example.org"},
+                    {"name":"Date","value":"Tue, 1 Dec 2026 10:00:00 +0000"},
+                    {"name":"Message-ID","value":"<2@example.org>"}]}},
+                {"labelIds":["DRAFT"],"payload":{"headers":[
+                    {"name":"To","value":"stranger@example.org"}]}}
+            ]}),
+        )),
+        other => takes_all(other),
+    });
+    let to = |to: &'static str| Source::File {
+        from: "me@example.org",
+        name: None,
+        to,
+        cc: None,
+        subject: "Re: Plan",
+        body: "Yes".into(),
+        thread: Some("t1"),
+    };
+    // Named only in a draft, or the owner: neither took part.
+    for wrong in ["stranger@example.org", "team@example.org", "me@example.org"] {
+        let (stopped, said) = why(w.send(&to(wrong), &yes));
+        assert_eq!(stopped, Stopped::NotSent);
+        assert!(
+            said.contains("jane@example.org") && said.contains("--handover"),
+            "{said}"
+        );
+    }
+    assert_eq!(w.posts(), 0);
+    let read = |_: &str, preview: &str| {
+        let line = "In reply to: Jane <jane@example.org>, Tue, 1 Dec 2026 10:00:00 +0000\n";
+        assert!(preview.contains(line), "{preview}");
+        yes("", "")
+    };
+    w.send(&to("jane@example.org"), &read).unwrap();
+    w.handover = true;
+    w.send(&to("stranger@example.org"), &yes).unwrap();
 }
 
 #[test]
