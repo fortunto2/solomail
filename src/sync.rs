@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::TransactionBehavior;
 use serde_json::Value;
 
@@ -169,15 +169,27 @@ fn put_labels(store: &Store, account: &str, api: &dyn Gmail) -> Result<()> {
     Ok(tx.commit()?)
 }
 
+/// The rows of a page under `key`. A page without any still has `sign`; anything else with
+/// status 200 (an empty body, another object) is no listing, and must not read as an empty one.
+fn rows<'a>(page: &'a Value, key: &str, sign: &str) -> Result<&'a [Value]> {
+    let token = &page["nextPageToken"];
+    match &page[key] {
+        Value::Array(rows) if token.is_null() || token.is_string() => Ok(rows),
+        Value::Null if !page[sign].is_null() => Ok(&[]),
+        _ => bail!("Gmail's answer is not a list of {key}; nothing was changed"),
+    }
+}
+
 fn list_all(api: &dyn Gmail, progress: bool) -> Result<HashSet<String>> {
     let mut ids = HashSet::new();
     let mut page: Option<String> = None;
     loop {
         let v = api.list(page.as_deref())?;
-        for m in v["messages"].as_array().into_iter().flatten() {
-            if let Some(id) = m["id"].as_str() {
-                ids.insert(id.to_string());
-            }
+        for m in rows(&v, "messages", "resultSizeEstimate")? {
+            let id = m["id"]
+                .as_str()
+                .context("Gmail listed a message without an id")?;
+            ids.insert(id.to_string());
         }
         if progress {
             eprint!("\r  listed {} ids", ids.len());
@@ -203,9 +215,9 @@ struct Changes {
 }
 
 impl Changes {
-    fn read(&mut self, page: &Value) {
+    fn read(&mut self, page: &Value) -> Result<()> {
         self.latest = self.latest.max(num(&page["historyId"]));
-        for rec in page["history"].as_array().into_iter().flatten() {
+        for rec in rows(page, "history", "historyId")? {
             for a in rec["messagesAdded"].as_array().into_iter().flatten() {
                 let m = &a["message"];
                 if let Some(id) = m["id"].as_str() {
@@ -235,6 +247,7 @@ impl Changes {
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -255,7 +268,7 @@ fn incremental(
         let Some(v) = api.history(start, page.as_deref())? else {
             return Ok(None);
         };
-        ch.read(&v);
+        ch.read(&v)?;
         match v["nextPageToken"].as_str() {
             Some(t) if !t.is_empty() => page = Some(t.to_string()),
             _ => break,
@@ -443,6 +456,7 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
     use serde_json::json;
+    use std::collections::VecDeque;
     use std::sync::Mutex;
 
     /// A mailbox of `ids`; a get of one in `bad` fails, as Gmail does for some letters.
@@ -452,6 +466,8 @@ mod tests {
         bad: Vec<String>,
         names: Mutex<Vec<(String, String)>>,
         gets: Mutex<usize>,
+        /// Pages to answer a listing with, messages or history, before the true ones.
+        canned: Mutex<VecDeque<Value>>,
     }
 
     impl Fake {
@@ -462,6 +478,9 @@ mod tests {
                 bad: own(bad),
                 ..Default::default()
             }
+        }
+        fn answer_first(&self, pages: &[Value]) {
+            *self.canned.lock().unwrap() = pages.to_vec().into();
         }
         fn at(&self) -> String {
             (100 + self.ids.lock().unwrap().len()).to_string()
@@ -481,6 +500,9 @@ mod tests {
             Ok(json!({"labels": l}))
         }
         fn list(&self, _: Option<&str>) -> Result<Value> {
+            if let Some(page) = self.canned.lock().unwrap().pop_front() {
+                return Ok(page);
+            }
             let ids = self.ids.lock().unwrap();
             let m: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
             Ok(json!({"messages": m}))
@@ -497,6 +519,9 @@ mod tests {
         }
         /// Every letter past the first `start - 100`, as added since.
         fn history(&self, start: u64, _: Option<&str>) -> Result<Option<Value>> {
+            if let Some(page) = self.canned.lock().unwrap().pop_front() {
+                return Ok(Some(page));
+            }
             let ids = self.ids.lock().unwrap();
             let added: Vec<Value> = ids
                 .iter()
@@ -532,6 +557,45 @@ mod tests {
         assert_eq!(r.history_id, Some(104));
         let r = sync(&mut s, "rs", &api, &opt).unwrap();
         assert_eq!((r.fetched, r.failed, r.pending), (0, 1, 1), "still queued");
+    }
+
+    #[test]
+    fn an_answer_that_is_no_listing_deletes_nothing() {
+        let (_d, mut s) = store();
+        let api = Fake::new(&["a", "b"], &[]);
+        let opt = Options::default();
+        sync(&mut s, "rs", &api, &opt).unwrap();
+        for page in [
+            Value::Null,
+            json!({}),
+            json!([]),
+            json!({"error": {"code": 500}}),
+            json!({"messages": "a", "resultSizeEstimate": 2}),
+            json!({"messages": [{"id": "a"}, {}]}),
+            json!({"messages": [{"id": "a"}], "nextPageToken": 7}),
+        ] {
+            // The history expired: everything is listed again.
+            s.set_state("rs", &store::State::default()).unwrap();
+            api.answer_first(std::slice::from_ref(&page));
+            assert!(sync(&mut s, "rs", &api, &opt).is_err(), "{page}");
+            assert_eq!(s.count().unwrap(), 2, "{page}");
+        }
+        // An empty mailbox, as Gmail says it.
+        api.answer_first(&[json!({"resultSizeEstimate": 0})]);
+        assert_eq!(sync(&mut s, "rs", &api, &opt).unwrap().deleted, 2);
+    }
+
+    #[test]
+    fn a_history_page_cut_to_nothing_does_not_move_the_cursor() {
+        let (_d, mut s) = store();
+        let api = Fake::new(&["a"], &[]);
+        let opt = Options::default();
+        sync(&mut s, "rs", &api, &opt).unwrap();
+        api.ids.lock().unwrap().push("new".into());
+        let first = json!({"history": [], "historyId": "102", "nextPageToken": "2"});
+        api.answer_first(&[first, Value::Null]);
+        assert!(sync(&mut s, "rs", &api, &opt).is_err());
+        assert_eq!(sync(&mut s, "rs", &api, &opt).unwrap().fetched, 1, "new");
     }
 
     #[test]

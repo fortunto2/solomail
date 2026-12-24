@@ -136,7 +136,9 @@ impl Inbound for Api {
             q.push(("after", a));
         }
         let v = self.get("/emails/receiving", &q)?;
-        let rows = v["data"].as_array().cloned().unwrap_or_default();
+        // An answer without its rows is not an empty box: the listing would end there for good.
+        let rows = v["data"].as_array().cloned();
+        let rows = rows.context("GET /emails/receiving: no list of emails in the answer")?;
         Ok((rows, v["has_more"].as_bool().unwrap_or(false)))
     }
 
@@ -482,7 +484,13 @@ mod tests {
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}", server.server_addr().to_ip().unwrap());
         let served = std::thread::spawn(move || {
-            for (status, body) in [(503, ""), (200, "{\"id\": \"r1\"}"), (404, "{}")] {
+            for (status, body) in [
+                (503, ""),
+                (200, "{\"id\": \"r1\"}"),
+                (404, "{}"),
+                (200, "{\"data\": []}"),
+                (200, "{}"),
+            ] {
                 let r = tiny_http::Response::from_string(body).with_status_code(status);
                 server.recv().unwrap().respond(r).unwrap();
             }
@@ -494,6 +502,8 @@ mod tests {
         };
         assert_eq!(api.one("r1").unwrap()["id"], "r1");
         assert!(api.one("r2").unwrap_err().is::<Gone>());
+        assert_eq!(api.page(None).unwrap(), (vec![], false));
+        assert!(api.page(None).is_err(), "no rows is not an empty box");
         served.join().unwrap();
     }
 }
