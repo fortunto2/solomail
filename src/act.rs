@@ -8,7 +8,7 @@
 //! Unsubscribing uses the RFC 8058 one-click POST only. A `mailto:` link is printed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -186,17 +186,28 @@ impl Change {
 }
 
 /// One line into `log`, open as `f`: on the disk and read back before this returns. The one writer
-/// of `actions.jsonl`, for every change here and for what is sent (send.rs).
+/// of `actions.jsonl`, for every change here and for what is sent (send.rs). Only the end of the
+/// log is read: it grows for years, and a trash run writes a line a letter.
 pub(crate) fn put_line(mut f: std::fs::File, log: &Path, line: &str) -> Result<()> {
+    let size = std::fs::metadata(log).map_or(0, |m| m.len());
     // A line some process was cut off in would swallow this one: start a fresh one.
-    let cut = std::fs::read(log).is_ok_and(|l| l.last().is_some_and(|b| *b != b'\n'));
+    let last = read_from(log, size.saturating_sub(1))?;
+    let cut = last.last().is_some_and(|b| *b != b'\n');
     // One write, so that two processes never mix their lines.
     f.write_all(format!("{}{line}\n", if cut { "\n" } else { "" }).as_bytes())?;
     f.sync_data()?;
-    let held = std::fs::read(log)?;
+    let held = read_from(log, size)?;
     let found = held.split(|b| *b == b'\n').any(|l| l == line.as_bytes());
     ensure!(found, "{} does not hold the entry", log.display());
     Ok(())
+}
+
+fn read_from(path: &Path, at: u64) -> std::io::Result<Vec<u8>> {
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(at))?;
+    let mut out = Vec::new();
+    f.read_to_end(&mut out)?;
+    Ok(out)
 }
 
 fn strings(v: &Value) -> impl Iterator<Item = String> + '_ {
@@ -250,7 +261,7 @@ impl Journal {
         let (mut entries, mut damaged) = (Vec::new(), Vec::new());
         for (n, line) in (1..).zip(text.lines()) {
             match serde_json::from_str::<Value>(line) {
-                Ok(e) if e.is_object() => entries.push((n, e)),
+                Ok(e) if e.is_object() && says_what(&e) => entries.push((n, e)),
                 _ if line.trim().is_empty() => {}
                 _ => damaged.push(n),
             }
@@ -295,6 +306,13 @@ impl Journal {
         let last = entries.iter().rev().find(|(_, e)| taken(e));
         Ok(last.and_then(|(_, e)| e["at"].as_str().map(String::from)))
     }
+}
+
+/// An archive or a trash names letters, whichever way it went; without any, part of it is lost.
+fn says_what(e: &Value) -> bool {
+    let changes = e["action"] == "archive" || e["action"] == "trash";
+    let lists = ["ids", "intended", "missing", "untouched"];
+    !changes || lists.iter().any(|k| e[k].is_array())
 }
 
 /// The archives and trashes of the log in order, less what was undone.
@@ -380,6 +398,11 @@ fn place(db: &Connection, account: &str, id: &str) -> Result<Option<String>> {
 pub fn has_mail(db: &Connection, account: &str) -> Result<bool> {
     let sql = "SELECT EXISTS (SELECT 1 FROM messages WHERE account = ?)";
     Ok(db.query_row(sql, [account], |r| r.get(0))?)
+}
+
+/// Whether the index has the letter in the inbox.
+pub(crate) fn in_inbox(db: &Connection, account: &str, id: &str) -> Result<bool> {
+    Ok(raw_labels(db, account, id)?.is_some_and(|l| has_inbox(&l)))
 }
 
 fn has_inbox(labels: &[String]) -> bool {
@@ -474,10 +497,7 @@ fn apply_to(
     // Undo puts an archived letter into the inbox, so only what is there may be archived.
     let mut there = Vec::new();
     for id in ids {
-        let inbox = || -> Result<bool> {
-            Ok(raw_labels(&store.db, account, id)?.is_some_and(|l| has_inbox(&l)))
-        };
-        if action == Action::Trash || inbox()? {
+        if action == Action::Trash || in_inbox(&store.db, account, id)? {
             there.push(id.clone());
         }
     }
@@ -516,13 +536,17 @@ fn apply_to(
                     // it stops here, so the letters after this one are as they were too
                     journal.change(action, account, json!({"untouched": ids[i..]}))?;
                 }
-                if trashed? {
+                // moved, though the index could not follow: it is in the trash all the same
+                let half = matches!(&trashed, Err(e) if e.is::<Partly>());
+                if half || *trashed.as_ref().unwrap_or(&false) {
                     out.changed += 1;
                     journal
                         .change(action, account, json!({"ids": [id], "from": from}))
                         .with_context(|| format!("{id} is in the trash and not in the log"))?;
+                    trashed?;
                     store::delete(&store.db, account, id)?;
                 } else {
+                    trashed?;
                     out.missing.push(id.clone());
                     journal.change(action, account, json!({"ids": [], "missing": [id]}))?;
                 }
@@ -598,14 +622,8 @@ fn restore(
         Action::Archive => {
             let (moved, ended) = changed(g.modify(ids, &["INBOX"], &[]));
             u.back = moved;
-            // a letter an undo cut off before its log line has moved already
-            for id in without(ids, &u.back) {
-                let at = crate::imap::location(&store.db, account, &id)?;
-                match at.is_some_and(|(folder, ..)| folder == "INBOX") {
-                    true => u.back.push(id),
-                    false if ended.is_ok() => u.missing.push(id),
-                    false => {}
-                }
+            if ended.is_ok() {
+                u.missing = without(ids, &u.back);
             }
             for id in &u.back {
                 relabel_local(&store.db, account, id, &["INBOX"], &[])?;

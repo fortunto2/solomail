@@ -4,6 +4,8 @@
 //! Gmail answers (`send`, or `send-failed` with what is known), so a send that was cut off
 //! is seen by the next one: the same letter is not sent twice without `--again`.
 
+mod draft;
+
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::File;
@@ -617,7 +619,7 @@ fn joined(list: &[Addr]) -> String {
 impl Letter {
     /// A draft as Gmail holds it (`message` of `drafts.get` format=raw).
     fn parse(message: &Value) -> Result<Self> {
-        use mail_parser::{HeaderName, MessageParser, PartKind, decoders::html::html_to_text};
+        use mail_parser::{HeaderName, MessageParser};
         let raw = crate::attach::decode_b64(s(message, "raw"))?;
         let m = MessageParser::default()
             .parse(&raw)
@@ -651,18 +653,7 @@ impl Letter {
                     (name, p.decoded_len(), sha(p.raw_body()))
                 })
                 .collect(),
-            // What the reader's client shows: the HTML version where there is one.
-            body: m
-                .html_body()
-                .filter_map(|p| {
-                    let text = p.text()?;
-                    Some(match p.kind() {
-                        PartKind::Html => html_to_text(&text),
-                        _ => text.into_owned(),
-                    })
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
+            body: draft::body(&m),
             reply: None,
         };
         ensure!(!letter.to.is_empty(), "the draft has nobody in To");

@@ -394,6 +394,62 @@ fn a_dead_unsubscribe_link_stops_nothing_and_nobody_is_asked_twice() {
     assert_eq!(posts(&d.calls()), ["post https://a.example/u"]);
 }
 
+/// The plan showed the mail of one box; a newer letter of the sender in another is not in it.
+#[test]
+fn a_plan_unsubscribes_in_the_account_it_showed() {
+    let d = Desk::new();
+    newsletters(&d);
+    d.add("l2f/z", "noreply@a.example", "News", &["INBOX"], 0);
+    let other = "https://other.example/u".to_string();
+    d.mail.lock().unwrap().links.insert("z".into(), other);
+    d.run(&["unsubscribe", "--yes"], tidy::apply_with).unwrap();
+    let calls = d.calls();
+    assert!(
+        calls.contains(&"post https://a.example/u".into()),
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.contains("other.example")),
+        "{calls:?}"
+    );
+}
+
+/// One letter of a killed run is back and nobody knows about the other: that is no success.
+#[test]
+fn an_undo_that_leaves_letters_unaccounted_for_says_so() {
+    let d = Desk::new();
+    let line =
+        r#"{"at":"1","run":"r","action":"trash","account":"rs","intended":["a","b"],"ids":["a"]}"#;
+    std::fs::write(d.dir.path().join("actions.jsonl"), format!("{line}\n")).unwrap();
+    let e = d.run(&["--yes"], tidy::undo_with).unwrap_err().to_string();
+    assert!(e.contains("no record of 1 more"), "{e}");
+    assert_eq!(d.calls(), ["untrash rs/a"]);
+}
+
+/// Left unread, the option would look like a limit on what is taken.
+#[test]
+fn an_option_a_command_does_not_take_stops_it() {
+    let d = Desk::new();
+    d.add("rs/a", "a@acme.org", "one", &["INBOX"], 1);
+    for line in [
+        "archive from:acme.org --plan abc --yes",
+        "trash from:acme.org --days 3 --yes",
+        "keep --plan abc --yes",
+        "undo -n 1 --yes",
+        "unsubscribe a@acme.org --plan abc --yes",
+        "apply all -n 1 --yes",
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_solomail"))
+            .args(line.split(' '))
+            .output()
+            .unwrap();
+        let said = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(1), "{line}: {said}");
+        assert!(said.contains("nothing was done"), "{line}: {said}");
+    }
+    assert!(!d.dir.path().join("actions.jsonl").exists());
+}
+
 #[test]
 fn an_unsubscribe_logged_after_a_torn_line_is_not_asked_again() {
     let d = Desk::new();
@@ -453,6 +509,12 @@ fn a_no_and_a_window_nobody_answered_end_differently() {
         assert_eq!(code, 5, "{said}");
         assert!(said.contains("gave no answer"), "{said}");
     }
+    // A no to unsubscribing leaves the mail of that group where it is, too.
+    std::fs::write(&config, asks.replace("[]", "[\"unsubscribe\"]")).unwrap();
+    let no = r#"{"approved": false, "how": "refused", "comment": ""}"#;
+    let (code, said) = shell(&["apply", "unsubscribe", "--yes"], no);
+    assert_eq!(code, 4, "{said}");
+    assert!(!said.contains("/nonexistent"), "went on to archive: {said}");
     assert!(!d.dir.path().join("actions.jsonl").exists());
 }
 
@@ -481,6 +543,7 @@ fn keep_reports_what_it_did_and_forgets_no_run() {
         (&1.into(), &"no connection".into())
     );
     assert_eq!(rs["people_archived"][0]["subject"], "The roof");
+    assert_eq!(l2f["people_archived"], serde_json::json!([]), "still there");
 
     // The next run leaves nothing over; the first one can still be read.
     d.mail.lock().unwrap().down.clear();

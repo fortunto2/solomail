@@ -475,6 +475,47 @@ fn only_letters_the_server_copied_are_expunged_and_counted() {
     assert_eq!(at("six"), Some(("INBOX".into(), 1, 6)));
 }
 
+/// The server moved both and the index could not write the first down: both are said to be moved,
+/// and an undo looks on the server and not into that index.
+#[test]
+fn what_the_server_moved_is_known_even_when_the_index_fails() {
+    use crate::act::{GmailWrite, Partly};
+    let (_d, w, said) = writer(|c| match c {
+        "SELECT \"INBOX\"" | "EXAMINE \"INBOX\"" => {
+            "* 2 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\nTAG OK done\r\n"
+        }
+        "UID COPY 5,6 \"Archive\"" => "TAG OK [COPYUID 3 5,6 50,51] done\r\n",
+        _ => "TAG OK done\r\n",
+    });
+    let index = |sql: &str| w.inner.lock().unwrap().1.db.execute_batch(sql).unwrap();
+    index(
+        "CREATE TEMP TRIGGER full BEFORE INSERT ON imap_uids
+         BEGIN SELECT raise(ABORT, 'disk full'); END;",
+    );
+    let ids = ["five".to_string(), "six".to_string()];
+    let e = w.move_to(&ids, "Archive").unwrap_err();
+    assert_eq!(e.downcast_ref::<Partly>().unwrap().0, ids, "{e:#}");
+    // The index still has both in the inbox, where the server finds neither.
+    index("DROP TRIGGER full;");
+    assert!(w.modify(&ids, &["INBOX"], &[]).unwrap().is_empty());
+    assert_eq!(w.untrash("five", Some("INBOX")).unwrap(), None);
+    let said = said.lock().unwrap();
+    assert_eq!(said.last().unwrap(), "UID SEARCH UID 5");
+}
+
+/// What a list leaves out is dropped from the index, so a short one is asked for again and is
+/// an error when it stays short.
+#[test]
+fn a_list_shorter_than_the_folder_drops_nothing() {
+    let (mut api, said) = scripted(|c| match c {
+        c if c.starts_with("EXAMINE") => INBOX_OPEN,
+        _ => "* 1 FETCH (UID 10 FLAGS ())\r\nTAG OK done\r\n",
+    });
+    let e = api.uids("INBOX").unwrap_err().to_string();
+    assert!(e.contains("1 of 2 letters"), "{e}");
+    assert_eq!(said.lock().unwrap().len(), 4, "asked twice");
+}
+
 /// `apply(Archive)` of `five` and `six` through `w`: its result, and the labels left in the index.
 fn archive_both(dir: &tempfile::TempDir, w: Writer) -> (Result<usize>, Vec<String>) {
     use crate::act::{Action, GmailWrite, Journal, Pick, apply};

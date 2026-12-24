@@ -324,6 +324,27 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
     assert!(w.send(&draft, &yes).unwrap_err().is::<InvalidFrom>());
 }
 
+/// Both versions of a letter leave, so a price in the plain one cannot hide behind the HTML.
+#[test]
+fn a_draft_that_says_two_things_shows_both() {
+    let preview = |plain: &str| {
+        let text = format!(
+            "From: team@example.org\r\nTo: jane@example.org\r\n\
+             Content-Type: multipart/alternative; boundary=b\r\n\r\n\
+             --b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{plain}\r\n\
+             --b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+             <p>Approved for <b>$100</b>, <a href=\"https://x.org/a\">see here</a></p>\r\n--b--\r\n"
+        );
+        let raw = URL_SAFE_NO_PAD.encode(text);
+        Letter::parse(&json!({"raw": raw})).unwrap().preview("work")
+    };
+    let two = preview("Approved for $10,000, see here");
+    assert!(two.contains("$100,") && two.contains("$10,000"), "{two}");
+    // As Gmail writes the plain version of its own HTML.
+    let one = preview("Approved for *$100*, see here <https://x.org/a>");
+    assert_eq!(one.matches("Approved").count(), 1, "{one}");
+}
+
 #[test]
 fn a_draft_edited_after_the_last_look_leaves_as_it_was_approved() {
     let raw = |body: &str| {

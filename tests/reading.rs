@@ -139,6 +139,24 @@ fn a_search_snippet_never_carries_a_login_link_or_a_code() {
 }
 
 /// What shows no secret when read alone: only the rest of the letter says that it is one.
+/// Named in the subject and bare in the body: the index keeps neither.
+#[test]
+fn a_password_named_in_the_subject_is_not_kept_in_the_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = letter(
+        "m1",
+        "a@x.com",
+        "Password: Qwer1234",
+        "Qwer1234\n\nThe heron.",
+    );
+    index(dir.path(), &[m]);
+    let store = Store::open(&dir.path().join("mail.db")).unwrap();
+    let sql = "SELECT subject || ' ' || body FROM fts";
+    let kept: String = store.db.query_row(sql, [], |r| r.get(0)).unwrap();
+    assert!(kept.contains("heron"), "{kept}");
+    assert!(!kept.to_lowercase().contains("qwer1234"), "{kept}");
+}
+
 #[test]
 fn a_letter_known_to_hold_a_secret_shows_no_piece_of_it() {
     let dir = tempfile::tempdir().unwrap();

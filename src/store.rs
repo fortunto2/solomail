@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 use serde_json::{Value, json};
 
 use super::parse::{Addr, Message};
-use crate::secrets::{Known, SHORT_LIVED, redact, redact_except};
+use crate::secrets::{Known, SHORT_LIVED, redact};
 use crate::text::fold;
 
 /// Bump when the layout changes: an older file is dropped and synced again.
@@ -392,7 +392,7 @@ pub fn upsert(db: &Connection, account: &str, m: &Message) -> Result<()> {
             rowid,
             fold(&subject),
             fold(&people.join(" ")),
-            fold(&redact_except(&text, SHORT_LIVED)),
+            fold(&known.hide_in(&text)),
         ],
     )?;
     Ok(())

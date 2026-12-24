@@ -226,16 +226,18 @@ pub fn messages(
         if have > 0 {
             continue;
         }
-        let (head, body): (String, String) = db.query_row(
-            "SELECT 'From: ' || m.from_addr || char(10) || 'To: ' || m.to_addr || char(10) ||
-                    'Subject: ' || m.subject || char(10) || char(10), f.body
+        let (head, subject, body): (String, String, String) = db.query_row(
+            "SELECT 'From: ' || m.from_addr || char(10) || 'To: ' || m.to_addr, m.subject, f.body
              FROM messages m JOIN fts f ON f.rowid = m.rowid WHERE m.account = ? AND m.id = ?",
             params![account, id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        // masked before the cut: half a login link no longer looks like one
-        let body: String = crate::secrets::redact(&body).chars().take(1500).collect();
-        todo.push((account.clone(), id.clone(), head + &body));
+        // masked by what the whole letter shows, and before the cut: half a login link no longer
+        // looks like one
+        let known = crate::secrets::Known::of(&subject, &body, &[]);
+        let body: String = known.hide_in(&body).chars().take(1500).collect();
+        let state = format!("{head}\nSubject: {}\n\n{body}", known.hide_in(&subject));
+        todo.push((account.clone(), id.clone(), state));
     }
     let (got, failed) = each(&todo, |(account, id, state)| {
         let (action, p, importance) = judge.message(state)?;
@@ -262,27 +264,30 @@ pub fn messages(
 /// Label the `n` best-connected people that have no kind yet. Returns (labelled, failed).
 pub fn people(db: &Connection, judge: &Judge, n: usize) -> Result<(usize, usize)> {
     let mut st = db.prepare(
-        "SELECT nd.email, ifnull(nd.name, ''),
-                (SELECT group_concat(subject, ' | ') FROM (
-                   SELECT m.subject FROM addrs a JOIN messages m ON m.rowid = a.msg
-                   WHERE a.email = nd.email ORDER BY m.date_ms DESC LIMIT 6))
-         FROM nodes nd
+        "SELECT nd.email, ifnull(nd.name, '') FROM nodes nd
          WHERE nd.email NOT IN (SELECT email FROM own) AND nd.email NOT IN (SELECT email FROM kinds)
          ORDER BY nd.weight DESC LIMIT ?",
     )?;
-    let todo: Vec<(String, String)> = st
-        .query_map([n as i64], |r| {
-            let (email, name, subjects): (String, String, Option<String>) =
-                (r.get(0)?, r.get(1)?, r.get(2)?);
-            Ok((
-                email.clone(),
-                format!(
-                    "Correspondent: {name} <{email}>\nRecent subjects: {}",
-                    subjects.unwrap_or_default()
-                ),
-            ))
-        })?
+    let mut recent = db.prepare(
+        "SELECT m.account, m.id, m.subject FROM addrs a JOIN messages m ON m.rowid = a.msg
+         WHERE a.email = ? ORDER BY m.date_ms DESC LIMIT 6",
+    )?;
+    let known: Vec<(String, String)> = st
+        .query_map([n as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    let mut todo: Vec<(String, String)> = Vec::new();
+    for (email, name) in known {
+        let subjects: Vec<String> = recent
+            .query_map([&email], |r| {
+                let (account, id): (String, String) = (r.get(0)?, r.get(1)?);
+                let subject: String = r.get(2)?;
+                crate::secrets::subject_for_model(db, &account, &id, &subject)
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let subjects = subjects.join(" | ");
+        let state = format!("Correspondent: {name} <{email}>\nRecent subjects: {subjects}");
+        todo.push((email, state));
+    }
     let (got, failed) = each(&todo, |(email, state)| {
         let (kind, p) = judge.person(state)?;
         Ok((email.clone(), kind, p))
@@ -363,10 +368,23 @@ mod tests {
             ..Default::default()
         };
         crate::store::upsert(&store.db, "work", &m).unwrap();
+        // codes only by what the other half of the letter says
+        for (id, subject, body) in [
+            ("pin", "Your PIN", "571204 is it. Do not share."),
+            ("bare", "630718", "Your code is 630718."),
+        ] {
+            let m = Message {
+                id: id.into(),
+                subject: subject.into(),
+                body: body.into(),
+                ..m.clone()
+            };
+            crate::store::upsert(&store.db, "work", &m).unwrap();
+        }
         crate::graph::refresh(&mut store).unwrap();
         let out = sent(|j| {
-            let keys = [("work".to_string(), "m1".to_string())];
-            assert_eq!(messages(&store.db, j, &keys).unwrap(), (1, 0));
+            let keys = ["m1", "pin", "bare"].map(|id| ("work".to_string(), id.to_string()));
+            assert_eq!(messages(&store.db, j, &keys).unwrap(), (3, 0));
             assert_eq!(people(&store.db, j, 5).unwrap().1, 0);
             j.injection(&m.body).unwrap();
         });
@@ -374,7 +392,7 @@ mod tests {
             out.contains("Hello, sign in") && out.contains("Correspondent"),
             "{out}"
         );
-        for secret in ["482915", "Zx81Kq0p", "Hy72"] {
+        for secret in ["482915", "571204", "630718", "Zx81Kq0p", "Hy72"] {
             assert!(!out.contains(secret), "{secret}: {out}");
         }
     }

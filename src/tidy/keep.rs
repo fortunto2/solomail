@@ -79,6 +79,17 @@ pub fn keep_with(a: &Args, h: &Hands) -> Result<()> {
                 .map_or(Ok(()), |(_, e)| Err(e))
         });
         row["applied"] = json!(ended.is_ok());
+        // what the mailbox did not take is still in the inbox, and is not listed as archived
+        for list in ["important_archived", "people_archived"] {
+            let planned = row[list].as_array().cloned().unwrap_or_default();
+            let mut went = Vec::new();
+            for letter in planned {
+                if !crate::act::in_inbox(&store.db, &account, s(&letter, "id"))? {
+                    went.push(letter);
+                }
+            }
+            row[list] = json!(went);
+        }
         if let Err(e) = ended {
             row["error"] = json!(format!("{e:#}"));
             trouble.add(&account, e);

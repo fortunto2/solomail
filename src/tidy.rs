@@ -393,9 +393,13 @@ pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
             .filter(|p| account.is_none_or(|a| p["account"] == a))
             .collect();
         if g["unsubscribe"] == true {
-            let senders: BTreeSet<&str> = mine.iter().filter_map(|p| p["email"].as_str()).collect();
-            if let Err(e) = unsubscribe_all(h, &store, &senders, a, &mut trouble) {
+            let senders: BTreeSet<(&str, &str)> = (mine.iter())
+                .filter_map(|p| Some((p["email"].as_str()?, p["account"].as_str()?)))
+                .collect();
+            // a no to the first half of the group's action is a no to the whole of it
+            if let Err(e) = unsubscribe_all(h, &store, &senders, a.on("yes"), &mut trouble) {
                 trouble.add("unsubscribe", e);
+                continue;
             }
         }
         let picks: Vec<Pick> = mine.into_iter().map(Pick::from_hit).collect();
@@ -411,18 +415,18 @@ pub fn apply_with(a: &Args, h: &Hands) -> Result<()> {
     trouble.end()
 }
 
-/// Unsubscribe from these senders, less those that took one already, or say what is there.
+/// Unsubscribe from these senders, each in the account whose mail the plan showed, less those
+/// that took one already, or say what is there. An error: nobody was asked.
 fn unsubscribe_all(
     h: &Hands,
     store: &Store,
-    senders: &BTreeSet<&str>,
-    a: &Args,
+    senders: &BTreeSet<(&str, &str)>,
+    yes: bool,
     trouble: &mut Trouble,
 ) -> Result<()> {
-    let (locked, account, yes) = (read_only()?, scope(a)?, a.on("yes"));
     let mut targets = Vec::new();
-    for sender in senders {
-        let Some((account, id)) = act::latest_from(&store.db, sender, account, &locked)? else {
+    for (sender, account) in senders {
+        let Some((account, id)) = act::latest_from(&store.db, sender, Some(account), &[])? else {
             println!("  {sender}: no message from them in the index");
             continue;
         };
@@ -567,6 +571,11 @@ pub fn undo_with(a: &Args, h: &Hands) -> Result<()> {
         } else if u.change.ids.is_empty() {
             left.push(format!(
                 "{account}: the run was cut off, nothing to restore"
+            ));
+        } else if !u.change.unrecorded.is_empty() {
+            left.push(format!(
+                "{account}: the run was cut off, no record of {} more",
+                u.change.unrecorded.len()
             ));
         }
     }

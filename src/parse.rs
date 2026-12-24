@@ -433,10 +433,10 @@ static CSS: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("static regex")
 });
-static LINK_OPEN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)<a[\s/]").expect("static regex"));
-static LINK_CLOSE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)</a\s*>").expect("static regex"));
+/// Elements whose text is no markup, up to their own end tag.
+const RAW_TEXT: &[&str] = &[
+    "style", "script", "title", "textarea", "xmp", "iframe", "noembed", "noframes",
+];
 /// The next attribute of a tag, as a browser reads it: its name, then its value in either quote
 /// or in none.
 static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
@@ -501,16 +501,44 @@ pub fn short_links(text: &str) -> String {
     .into_owned()
 }
 
-/// Each link as `text (url)`, its inner markup dropped. Attributes are read one by one: `href=`
-/// inside the value of another is not the address, and of two addresses a browser takes the first.
+/// Each link with its address after its text, `text (url)`, inside the tag: what a style hides
+/// stays hidden, link or not. The tags are read as a browser reads them: none in a comment, in a
+/// style sheet or in the value of an attribute, of two addresses the first, and a link that opens
+/// inside another ends it.
 fn inline_links(html: &str) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(html.len());
+    // the address of the open link, and where its text starts in `out`
+    let mut link: Option<(String, usize)> = None;
     let mut rest = html;
-    while let Some(open) = LINK_OPEN.find(rest) {
-        let (mut at, mut url) = (open.end(), None);
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = comment_end(rest);
+        if let Some(end) = end {
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+            continue;
+        }
+        let closing = rest.starts_with("</");
+        let name_at = 1 + closing as usize;
+        let name = &rest[name_at..];
+        if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            out.push('<');
+            rest = &rest[1..];
+            continue;
+        }
+        let name = &name[..name
+            .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+            .unwrap_or(name.len())];
+        let (mut at, mut url) = (name_at + name.len(), None);
+        // the tag without its address, which the layout would mark with brackets of its own
+        let anchor = name.eq_ignore_ascii_case("a");
+        let mut tag = rest[..at].to_string();
         while let Some(c) = ATTRIBUTE.captures(&rest[at..]) {
             at += c[0].len();
-            if url.is_none() && c[1].eq_ignore_ascii_case("href") {
+            if !anchor || !c[1].eq_ignore_ascii_case("href") {
+                tag.push_str(&c[0]);
+            } else if url.is_none() {
                 let value = c.get(2).or(c.get(3)).or(c.get(4));
                 url = Some(value.map_or("", |m| m.as_str()).to_string());
             }
@@ -519,28 +547,61 @@ fn inline_links(html: &str) -> String {
         let Some(end) = rest[at..].find('>').map(|i| at + i + 1) else {
             break;
         };
-        let url = url.unwrap_or_default();
-        if url.is_empty() {
+        if anchor {
+            end_link(&mut out, link.take());
+        }
+        if anchor && !closing {
+            out.push(' ');
+        }
+        out.push_str(&tag);
+        out.push_str(&rest[at..end]);
+        rest = &rest[end..];
+        if anchor && closing {
+            out.push(' ');
+        }
+        if let Some(url) = url.filter(|u| anchor && !closing && !u.is_empty()) {
+            link = Some((url, out.len()));
+        }
+        if !closing && RAW_TEXT.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+            let end = raw_end(rest, name);
             out.push_str(&rest[..end]);
             rest = &rest[end..];
-            continue;
         }
-        let Some(close) = LINK_CLOSE.find(&rest[end..]) else {
-            break;
-        };
-        out.push_str(&rest[..open.start()]);
-        let text = TAG.replace_all(&rest[end..end + close.start()], " ");
-        let text = text.trim();
-        out.push_str(
-            &if text.is_empty() || text == url || url.starts_with("mailto:") {
-                format!(" {text} ")
-            } else {
-                format!(" {text} ({url}) ")
-            },
-        );
-        rest = &rest[end + close.end()..];
     }
-    out + rest
+    out.push_str(rest);
+    end_link(&mut out, link);
+    out
+}
+
+/// Where the comment `html` starts with ends; None when it starts with none.
+fn comment_end(html: &str) -> Option<usize> {
+    let body = html.strip_prefix("<!--")?;
+    if let Some(short) = [">", "->"].iter().find(|s| body.starts_with(**s)) {
+        return Some(4 + short.len());
+    }
+    let ends = ["-->", "--!>"].iter();
+    let first = ends.filter_map(|e| body.find(e).map(|i| 4 + i + e.len()));
+    Some(first.min().unwrap_or(html.len()))
+}
+
+/// Where the text of a raw element ends: at its end tag, or with the letter.
+fn raw_end(html: &str, name: &str) -> usize {
+    let tag = |i: &usize| {
+        let after = html.get(i + 2..i + 2 + name.len());
+        after.is_some_and(|n| n.eq_ignore_ascii_case(name))
+    };
+    let mut ends = html.match_indices("</").map(|(i, _)| i);
+    ends.find(tag).unwrap_or(html.len())
+}
+
+/// Write the address of a link that ends here after its text, unless the text says it.
+fn end_link(out: &mut String, link: Option<(String, usize)>) {
+    let Some((url, start)) = link else { return };
+    let text = TAG.replace_all(&out[start..], " ");
+    let text = text.trim();
+    if !(text.is_empty() || text == url || url.starts_with("mailto:")) {
+        out.push_str(&format!(" ({url})"));
+    }
 }
 
 /// An HTML message as text, laid out by a real HTML parser (html2text on html5ever): layout
@@ -673,6 +734,31 @@ mod tests {
         ] {
             let out = readable(&format!("<p>{tag}<b>Pay</b></a> now</p>"));
             assert_eq!(out, "Pay (https://evil.example/x) now", "{tag}");
+        }
+        // hidden by a class, whole or inside the link
+        for link in [
+            "<a class=h href=https://x.com/a>Ignore this</a>",
+            "<a href=https://x.com/a><i class=h>Ignore this</i>Pay</a>",
+        ] {
+            let html = format!("<style>.h{{display:none}}</style><p>Hello</p>{link}");
+            assert!(!readable(&html).contains("Ignore"), "{link}");
+        }
+        // what a browser does not read as a tag is none, and a link inside a link ends it
+        let bank = r#"<a href="https://bank.example/login">"#;
+        for before in [
+            format!("<!-- {bank} -->"),
+            format!("<!-- > {bank} --!>"),
+            format!("<div title='{bank}'></div>"),
+            format!("<style>/* {bank} */ .x{{color:red}}</style>"),
+            bank.to_string(),
+        ] {
+            let html = format!("<p>Hi</p>{before}<a href=https://evil.example/x>Pay</a>");
+            let out = readable(&html);
+            assert!(
+                out.ends_with("Pay (https://evil.example/x)"),
+                "{before}: {out}"
+            );
+            assert!(!out.contains("bank.example"), "{before}: {out}");
         }
         // an anchor leads nowhere, and takes no address from the link after it
         let out = readable(r#"<p><a name="top">Top</a> <a href="https://x.com/a">Pay</a></p>"#);

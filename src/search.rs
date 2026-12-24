@@ -219,7 +219,8 @@ impl Query {
             }
             _ if v.is_empty() => self.word(t)?,
             "from" => self.people(&["from"], v)?,
-            "to" | "cc" => self.people(&["to", "cc"], v)?,
+            "to" => self.people(&["to", "cc"], v)?,
+            "cc" => self.people(&["cc"], v)?,
             "label" | "in" | "is" => self.label(v)?,
             "has" if v.eq_ignore_ascii_case("attachment") => {
                 self.filter(" AND m.attachments != ''", []);

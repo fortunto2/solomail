@@ -12,6 +12,8 @@ struct Mail {
     at: BTreeMap<String, String>,
     broken: HashSet<String>,
     refuses: HashSet<String>,
+    /// Moved, and then the call fails: the index could not follow.
+    half: HashSet<String>,
     calls: Vec<String>,
 }
 
@@ -42,7 +44,14 @@ impl Boxes {
         if m.refuses.contains(id) {
             return Err(refused(anyhow::anyhow!("read-only token")));
         }
-        Ok(m.at.get_mut(id).map(|at| *at = to.into()).is_some())
+        let there = m.at.get_mut(id).map(|at| *at = to.into()).is_some();
+        if m.half.contains(id) {
+            return Err(partly(
+                anyhow::anyhow!("database is locked"),
+                vec![id.into()],
+            ));
+        }
+        Ok(there)
     }
 }
 
@@ -146,6 +155,29 @@ fn a_trash_that_broke_off_is_undone_as_far_as_it_got() {
     assert_eq!(d.mail.at("old"), "", "the archive before it is not touched");
     let calls = &d.mail.0.lock().unwrap().calls;
     assert_eq!(calls.last().unwrap(), "b to \"INBOX\"");
+}
+
+#[test]
+fn an_entry_that_names_no_letters_is_damaged_and_not_passed_over() {
+    let mut d = Desk::new(&["rs/old"]);
+    d.run(Action::Archive, 0..1).whole().unwrap();
+    let journal = Journal::at(d.log());
+    journal
+        .log(&json!({"action": "trash", "account": "rs", "run": "r2"}))
+        .unwrap();
+    let e = journal.last_run(None).unwrap_err().to_string();
+    assert!(e.contains("line 3") && e.contains("damaged"), "{e}");
+}
+
+#[test]
+fn a_letter_trashed_before_the_index_failed_can_be_undone() {
+    let mut d = Desk::new(&["rs/a", "rs/b"]);
+    d.mail.0.lock().unwrap().half.insert("a".into());
+    let done = d.run(Action::Trash, 0..2);
+    assert_eq!((done.changed, done.failed.len()), (1, 1));
+    d.mail.0.lock().unwrap().half.clear();
+    assert_eq!(d.undo()[0].back, ["a"]);
+    assert_eq!(d.mail.at("a"), "INBOX");
 }
 
 #[test]

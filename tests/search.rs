@@ -63,6 +63,23 @@ fn ids(hits: &[serde_json::Value]) -> Vec<String> {
     out
 }
 
+/// `trash cc:jane` must not take what was written to her.
+#[test]
+fn cc_is_not_to() {
+    let ix = Index::new(&[("m1", "a@x.com", "jane@x.com", "Hello", &["INBOX"])]);
+    let m = Message {
+        id: "m2".into(),
+        thread_id: "m2".into(),
+        date_ms: 1_767_225_600_000,
+        to: addresses("bob@x.com"),
+        cc: addresses("jane@x.com"),
+        ..Default::default()
+    };
+    upsert(&ix.store().db, "rs", &m).unwrap();
+    assert_eq!(ix.find("cc:jane@x.com"), ["m2"]);
+    assert_eq!(ix.find("to:jane@x.com"), ["m1", "m2"], "as Gmail's to:");
+}
+
 #[test]
 fn a_period_that_is_not_one_is_an_error() {
     let ix = Index::new(&[("m1", "a@x.com", "me@x.com", "Hello", &["INBOX"])]);

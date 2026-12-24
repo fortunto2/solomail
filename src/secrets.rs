@@ -137,15 +137,16 @@ static COMMON_WORD: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static regex")
 });
 
-/// A subject that brings the reader a code: a word for it, and one that says whose or what for.
-/// `How we ship code` has the first alone.
-static CODE_WORD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(code_word!()).expect("static regex"));
-static CODE_FOR: LazyLock<Regex> = LazyLock::new(|| {
+/// A subject that brings the reader a login code: named by its purpose or by its own word, or `your
+/// code` and nothing after it. `Your code review`, `Your discount code` and `Domain verification`
+/// bring none.
+static CODE_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)\b(?:otp|passcode|pin|your|tu|seu|dein|ihr|bestätigungscode|",
+        r"(?i)\b",
         code_purpose!(),
-        r")\b|ваш|вход|доступ|подтвержд"
+        r"\s+(?:\S+\s+)?(?:codes?|kod\w*|pin)\b|\b(?:otp|passcode|bestätigungscode)\b",
+        r"|\b(?:your|tu|seu|dein|ihr)\s+(?:code|código|pin)(?:\W*$|\s+(?:for|from|to)\b)",
+        r"|код\w*\s+(?:для\s+)?(?:подтвержд|доступ|вход)\w*|ваш\w*\s+код\W*$"
     ))
     .expect("static regex")
 });
@@ -328,8 +329,7 @@ impl Known {
         // the subject is the line above the body
         let mut found = secrets_in(&format!("{subject}\n{body}"), keep);
         if !keep.contains(&"login-code")
-            && CODE_WORD.is_match(subject)
-            && CODE_FOR.is_match(subject)
+            && CODE_SUBJECT.is_match(subject)
             && let Some(c) = FIRST_NUMBER.captures(body)
             && !is_year(&c[1])
         {
@@ -392,7 +392,6 @@ pub(crate) fn mask_letter(
 
 /// The subject of an indexed letter for a list that does not show the letter itself, masked by
 /// what the whole letter says: `482915` alone is a number, and a code above `Your code is 482915`.
-/// Only a secret with a digit is carried from one field to another, so other subjects cost no read.
 pub(crate) fn masked_subject(
     db: &rusqlite::Connection,
     account: &str,
@@ -400,8 +399,32 @@ pub(crate) fn masked_subject(
     subject: &str,
     date_ms: i64,
 ) -> rusqlite::Result<String> {
-    if !DIGIT.is_match(subject) {
-        return Ok(masked(subject, date_ms));
+    let age = chrono::Utc::now().timestamp_millis() - date_ms;
+    subject_without(db, account, id, subject, kept(age, reveal_once()))
+}
+
+/// `masked_subject` for a model server, which gets no code however fresh.
+pub(crate) fn subject_for_model(
+    db: &rusqlite::Connection,
+    account: &str,
+    id: &str,
+    subject: &str,
+) -> rusqlite::Result<String> {
+    subject_without(db, account, id, subject, &[])
+}
+
+/// What lasts was masked when the letter was indexed, so its text is read only for a subject that
+/// can hold a login code: one with a run of four digits.
+fn subject_without(
+    db: &rusqlite::Connection,
+    account: &str,
+    id: &str,
+    subject: &str,
+    keep: &'static [&'static str],
+) -> rusqlite::Result<String> {
+    static RUN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{4}").expect("static regex"));
+    if !RUN.is_match(subject) {
+        return Ok(redact_except(subject, keep).into_owned());
     }
     let body: String = db.query_row(
         "SELECT fts.body FROM messages m JOIN fts ON fts.rowid = m.rowid \
@@ -409,8 +432,7 @@ pub(crate) fn masked_subject(
         [account, id],
         |r| r.get(0),
     )?;
-    let age = chrono::Utc::now().timestamp_millis() - date_ms;
-    Ok(Known::of(subject, &body, kept(age, reveal_once())).hide_in(subject))
+    Ok(Known::of(subject, &body, keep).hide_in(subject))
 }
 
 /// `reveal_minutes`, read once per process.
@@ -659,6 +681,38 @@ mod tests {
                 "{out}"
             );
             assert_eq!(text.contains("14829155"), out.contains("14829155"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_subject_that_brings_a_code_says_so() {
+        let shown = |subject: &str, body: &str| super::Known::of(subject, body, &[]).hide_in(body);
+        for subject in [
+            "Your login code",
+            "Your PIN",
+            "Your code",
+            "OTP",
+            "Ваш код",
+            "Код для входа",
+        ] {
+            assert!(
+                !shown(subject, "482915 is it.").contains("482915"),
+                "{subject}"
+            );
+        }
+        for (subject, body) in [
+            (
+                "Domain verification for acme.com",
+                "Invoice 48213 is attached.",
+            ),
+            (
+                "Your code review is ready",
+                "10000 lines changed in this release.",
+            ),
+            ("Your discount code", "Save 5000 on it."),
+            ("Pin this: the offsite", "Room 4021."),
+        ] {
+            assert_eq!(shown(subject, body), body, "{subject}");
         }
     }
 

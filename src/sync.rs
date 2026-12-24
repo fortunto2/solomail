@@ -238,36 +238,42 @@ struct Changes {
     latest: u64,
 }
 
+/// The letter a change is about, and its id. One without an id would be lost for good: the
+/// cursor moves past it.
+fn named(change: &Value) -> Result<(&Value, &str)> {
+    let m = &change["message"];
+    let id = m["id"].as_str();
+    Ok((
+        m,
+        id.context("Gmail's history has a change without its letter")?,
+    ))
+}
+
 impl Changes {
     fn read(&mut self, page: &Value) -> Result<()> {
         self.latest = self.latest.max(num(&page["historyId"]));
         for rec in rows(page, "history", "historyId")? {
             for a in rec["messagesAdded"].as_array().into_iter().flatten() {
-                let m = &a["message"];
-                if let Some(id) = m["id"].as_str() {
-                    self.deleted.remove(id);
-                    if excluded(&label_ids(&m["labelIds"])) {
-                        self.added.remove(id);
-                    } else {
-                        self.added.insert(id.to_string());
-                    }
+                let (m, id) = named(a)?;
+                self.deleted.remove(id);
+                if excluded(&label_ids(&m["labelIds"])) {
+                    self.added.remove(id);
+                } else {
+                    self.added.insert(id.to_string());
                 }
             }
             for d in rec["messagesDeleted"].as_array().into_iter().flatten() {
-                if let Some(id) = d["message"]["id"].as_str() {
-                    self.added.remove(id);
-                    self.labels.remove(id);
-                    self.deleted.insert(id.to_string());
-                }
+                let (_, id) = named(d)?;
+                self.added.remove(id);
+                self.labels.remove(id);
+                self.deleted.insert(id.to_string());
             }
             for key in ["labelsAdded", "labelsRemoved"] {
                 for c in rec[key].as_array().into_iter().flatten() {
                     // The record carries the message's whole label set after the change.
-                    let m = &c["message"];
-                    if let Some(id) = m["id"].as_str() {
-                        self.labels
-                            .insert(id.to_string(), label_ids(&m["labelIds"]));
-                    }
+                    let (m, id) = named(c)?;
+                    self.labels
+                        .insert(id.to_string(), label_ids(&m["labelIds"]));
                 }
             }
         }
@@ -384,6 +390,11 @@ fn drain(
         let mut ok = 0;
         for (id, labels_only, res) in got {
             match res {
+                // An empty answer is no letter, and would be taken for the one that was asked for.
+                Ok(Some(v)) if v["id"] != *id => {
+                    first_err.get_or_insert(anyhow!("Gmail answered for {id} without the letter"));
+                    continue;
+                }
                 Ok(Some(v)) => {
                     let labels = label_ids(&v["labelIds"]);
                     if excluded(&labels) {
@@ -438,20 +449,19 @@ fn drain(
     }
 }
 
-/// Whether Gmail returns a letter it returned before: the newest one in the index that is not
-/// queued. The profile would not do: it can answer while no letter does. With no such letter
+/// Whether Gmail returns a letter it returned before: one of the newest three in the index that
+/// are not queued. The profile would not do: it can answer while no letter does. With no such letter
 /// nothing tells bad letters from an outage, and it counts as one.
 fn returns_letters(store: &Store, account: &str, api: &dyn Gmail) -> Result<bool> {
     let mut known = store.db.prepare(
         "SELECT id FROM messages WHERE account = ?1
-         AND id NOT IN (SELECT id FROM pending WHERE account = ?1) ORDER BY date_ms DESC LIMIT 1",
+         AND id NOT IN (SELECT id FROM pending WHERE account = ?1) ORDER BY date_ms DESC LIMIT 3",
     )?;
-    let id = known
+    let ids = known
         .query_map([account], |r| r.get::<_, String>(0))?
-        .next();
-    Ok(id
-        .transpose()?
-        .is_some_and(|id| api.get(&id, false).is_ok()))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut back = ids.iter().map(|id| (id, api.get(id, false)));
+    Ok(back.any(|(id, got)| matches!(got, Ok(Some(v)) if v["id"] == **id)))
 }
 
 /// The letters that failed in runs an outage ended, kept in `meta` for the next run.
@@ -546,6 +556,8 @@ mod tests {
     struct Fake {
         ids: Mutex<Vec<String>>,
         bad: Vec<String>,
+        /// Letters answered with 200 and nothing in it.
+        empty: Vec<String>,
         /// No letter comes back; everything else answers.
         down: Mutex<bool>,
         names: Mutex<Vec<(String, String)>>,
@@ -595,6 +607,9 @@ mod tests {
             *self.gets.lock().unwrap() += 1;
             if *self.down.lock().unwrap() || self.bad.iter().any(|b| b == id) {
                 return Err(anyhow!("HTTP 500"));
+            }
+            if self.empty.iter().any(|e| e == id) {
+                return Ok(Some(Value::Null));
             }
             Ok(Some(
                 json!({"id": id, "threadId": id, "internalDate": "1000",
@@ -687,6 +702,48 @@ mod tests {
         api.answer_first(&[json!({"historyId": "102", "nextPageToken": 7})]);
         assert!(sync(&mut s, "rs", &api, &opt).is_err());
         assert_eq!(sync(&mut s, "rs", &api, &opt).unwrap().fetched, 1, "new");
+    }
+
+    #[test]
+    fn a_change_without_its_letter_does_not_move_the_cursor() {
+        let (_d, mut s) = store();
+        let api = Fake::new(&["a"], &[]);
+        let opt = Options::default();
+        sync(&mut s, "rs", &api, &opt).unwrap();
+        api.ids.lock().unwrap().push("new".into());
+        for key in ["messagesAdded", "messagesDeleted", "labelsAdded"] {
+            let page = json!({"historyId": "102", "history": [{key: [{"message": {}}]}]});
+            api.answer_first(&[page]);
+            assert!(sync(&mut s, "rs", &api, &opt).is_err(), "{key}");
+        }
+        assert_eq!(sync(&mut s, "rs", &api, &opt).unwrap().fetched, 1, "new");
+    }
+
+    #[test]
+    fn an_empty_answer_for_a_letter_is_no_letter() {
+        let (_d, mut s) = store();
+        let mut api = Fake::new(&["a", "b"], &[]);
+        api.empty = vec!["b".into()];
+        let r = sync(&mut s, "rs", &api, &Options::default()).unwrap();
+        assert_eq!((r.fetched, r.failed, r.pending), (1, 1, 1));
+        assert_eq!(s.count().unwrap(), 1);
+        // Nor does one show that letters come back again.
+        let (_e, one) = store();
+        one.db
+            .execute(
+                "INSERT INTO messages(account, id, thread_id, date_ms) VALUES ('rs', 'b', 'b', 1)",
+                [],
+            )
+            .unwrap();
+        assert!(!returns_letters(&one, "rs", &api).unwrap());
+        api.empty.clear();
+        assert!(returns_letters(&one, "rs", &api).unwrap());
+        assert_eq!(
+            sync(&mut s, "rs", &api, &Options::default())
+                .unwrap()
+                .fetched,
+            1
+        );
     }
 
     #[test]

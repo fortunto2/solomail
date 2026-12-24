@@ -114,6 +114,17 @@ pub fn run(raw: &[String]) -> Result<()> {
     done
 }
 
+/// The options of the commands that change mail; None for a command that only reads.
+fn takes(command: &str) -> Option<&'static [&'static str]> {
+    Some(match command {
+        "apply" => &["account", "plan", "yes", "json"],
+        "archive" | "trash" | "keep" => &["account", "limit", "yes", "json"],
+        "undo" => &["account", "yes", "json"],
+        "unsubscribe" => &["account", "days", "limit", "yes", "json"],
+        _ => return None,
+    })
+}
+
 fn dispatch(raw: &[String]) -> Result<()> {
     // No command, or only options: the inbox view.
     let Some(sub) = raw
@@ -126,6 +137,9 @@ fn dispatch(raw: &[String]) -> Result<()> {
         return crate::send::send(&Args::parse_send(&raw[1..])?);
     }
     let a = Args::parse(&raw[1..])?;
+    if let Some(takes) = takes(sub) {
+        a.only(sub, takes)?;
+    }
     match sub.as_str() {
         "inbox" => crate::tidy::inbox(&a),
         "apply" => crate::tidy::apply(&a),

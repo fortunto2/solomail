@@ -104,6 +104,16 @@ impl Args {
         Ok(a)
     }
 
+    /// Refuse an option `command` does not take. Left unread, `archive QUERY --plan ID` would
+    /// look limited to that plan and take everything the query finds.
+    pub fn only(&self, command: &str, takes: &[&str]) -> Result<()> {
+        let mut given = self.vals.keys().chain(&self.switches);
+        if let Some(name) = given.find(|name| !takes.contains(name)) {
+            bail!("{command} takes no --{name}; nothing was done");
+        }
+        Ok(())
+    }
+
     pub fn val(&self, name: &str) -> Option<&str> {
         self.vals.get(name).map(String::as_str)
     }

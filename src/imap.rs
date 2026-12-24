@@ -514,17 +514,26 @@ impl Mailbox for Server {
     }
 
     fn uids(&mut self, folder: &str) -> Result<Listing> {
-        let mb = self.session.examine(folder)?;
-        let validity = mb.uid_validity.unwrap_or(0);
-        if mb.exists == 0 {
-            return Ok((validity, Vec::new()));
+        let mut short = String::new();
+        // What the list leaves out is dropped from the index, so it has to be whole. A letter
+        // that went while it was read makes one list short, not two.
+        for _ in 0..2 {
+            let mb = self.session.examine(folder)?;
+            let validity = mb.uid_validity.unwrap_or(0);
+            if mb.exists == 0 {
+                return Ok((validity, Vec::new()));
+            }
+            let fetches = self.session.uid_fetch("1:*", "FLAGS")?;
+            let flags = |f: &imap::types::Fetch| f.flags().iter().map(|l| l.to_string()).collect();
+            let out: Vec<(u32, Vec<String>)> = (fetches.iter())
+                .filter_map(|f| Some((f.uid?, flags(f))))
+                .collect();
+            if out.len() >= mb.exists as usize {
+                return Ok((validity, out));
+            }
+            short = format!("{} of {} letters", out.len(), mb.exists);
         }
-        let fetches = self.session.uid_fetch("1:*", "FLAGS")?;
-        let out = fetches
-            .iter()
-            .filter_map(|f| Some((f.uid?, f.flags().iter().map(|fl| format!("{fl}")).collect())))
-            .collect();
-        Ok((validity, out))
+        bail!("the server listed {short}; nothing was dropped from the index")
     }
 
     fn fetch(&mut self, folder: &str, validity: u32, uids: &[u32]) -> Result<Vec<Fetched>> {
@@ -651,6 +660,18 @@ fn placed(
     Ok(out)
 }
 
+/// Which of these letters the server has in `folder`.
+fn present(
+    s: &mut imap::Session<imap::Connection>,
+    folder: &str,
+    at: &Placed,
+) -> Result<Vec<String>> {
+    still_numbered(folder, at.validity, &s.examine(folder)?)?;
+    let there = s.uid_search(format!("UID {}", at.set()))?;
+    let found = at.uids.iter().filter(|(uid, _)| there.contains(uid));
+    Ok(found.map(|(_, id)| id.clone()).collect())
+}
+
 fn renumbered(folder: &str) -> anyhow::Error {
     anyhow!(
         "the server renumbered folder {folder}; nothing changed in it, run `solomail sync` first"
@@ -757,8 +778,31 @@ impl Writer {
         Ok(())
     }
 
-    /// Move these messages to `dest`, wherever each is now. Returns the ids moved: unknown ids
-    /// and those no longer in their folder are left out, and stay as they are in the index. An
+    /// `move_to` for an undo: the ids that are in `dest` now, moved or found there already (an undo
+    /// that was cut off). The index may be behind the server, so those are looked up there.
+    fn back_to(&self, ids: &[String], dest: &str) -> Result<Vec<String>> {
+        let mut there = Vec::new();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (server, store) = &mut *guard;
+            let at = placed(&store.db, &self.account, ids).map_err(refused)?;
+            if let Some(at) = at.get(dest) {
+                there = present(&mut server.session, dest, at).map_err(refused)?;
+            }
+        }
+        match self.move_to(ids, dest) {
+            Ok(moved) => there.extend(moved),
+            Err(e) => {
+                let moved = e.downcast_ref::<crate::act::Partly>();
+                there.extend(moved.map(|p| p.0.clone()).unwrap_or_default());
+                return Err(crate::act::partly(e, there));
+            }
+        }
+        Ok(there)
+    }
+
+    /// Move these messages to `dest`, wherever each is now. Returns the ids moved: unknown ids,
+    /// those already there and those no longer in their folder are left out. An
     /// error after some have moved carries them (`act::Partly`), and one before the server took
     /// a COPY is a refusal (`act::Refused`).
     fn move_to(&self, ids: &[String], dest: &str) -> Result<Vec<String>> {
@@ -828,9 +872,11 @@ impl Writer {
         let (old, new) = (label(folder), label(dest));
         let remove: Vec<&str> = old.iter().map(String::as_str).collect();
         let add: Vec<&str> = new.iter().map(String::as_str).collect();
+        // All of them have moved, whatever the index has to say about one of them below.
+        let known = |from: &u32| at.uids.get(from).cloned();
+        moved.extend(pairs.iter().filter_map(|(from, _)| known(from)));
         for (from, to) in pairs {
             if let Some(id) = at.uids.get(&from) {
-                moved.push(id.clone());
                 locate(&store.db, &self.account, id, dest, validity, to)?;
                 crate::act::relabel_local(&store.db, &self.account, id, &add, &remove)?;
             }
@@ -864,7 +910,7 @@ impl crate::act::GmailWrite for Writer {
         let mut changed = if remove.contains(&"INBOX") {
             self.archive_all(ids)?
         } else if add.contains(&"INBOX") {
-            self.move_to(ids, "INBOX")?
+            self.back_to(ids, "INBOX")?
         } else {
             Vec::new()
         };
@@ -893,13 +939,7 @@ impl crate::act::GmailWrite for Writer {
         let to = to
             .filter(|to| self.folders.iter().any(|f| f == to))
             .unwrap_or("INBOX");
-        let at = {
-            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            location(&guard.1.db, &self.account, id)?
-        };
-        // there already: an undo that was cut off before it could say so
-        let there = at.is_some_and(|(folder, ..)| folder == to);
-        let back = there || !self.move_to(&[id.to_string()], to)?.is_empty();
+        let back = !self.back_to(&[id.to_string()], to)?.is_empty();
         Ok(back.then(|| to.to_string()))
     }
 
