@@ -242,7 +242,7 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
             200,
             json!({"id":"d1","message":{"id":"m0","raw":*gmail.lock().unwrap()}}),
         )),
-        "POST drafts/send" => Some((200, json!({"id":"m1"}))),
+        "POST messages/send" => Some((200, json!({"id":"m1"}))),
         _ => NOT_HERE,
     });
     let draft = Source::Draft("d1");
@@ -271,7 +271,8 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
     };
     w.send(&draft, &read).unwrap();
     let last = w.seen.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(last, ("POST drafts/send".into(), json!({"id":"d1"})));
+    let approved = json!({"raw": raw("Another text")});
+    assert_eq!(last, ("POST messages/send".into(), approved));
     assert_eq!(why(w.send(&draft, &yes)).0, Stopped::NotSent);
 
     // Someone else's address in From.
@@ -279,6 +280,37 @@ fn an_approved_draft_is_sent_as_it_is_in_gmail() {
     let text = "From: x@example.org\r\nTo: jane@example.org\r\n\r\nHi";
     *held.lock().unwrap() = URL_SAFE_NO_PAD.encode(text);
     assert!(w.send(&draft, &yes).unwrap_err().is::<InvalidFrom>());
+}
+
+#[test]
+fn a_draft_edited_after_the_last_look_leaves_as_it_was_approved() {
+    let raw = |body: &str| {
+        let text = format!("From: team@example.org\r\nTo: jane@example.org\r\n\r\n{body}");
+        URL_SAFE_NO_PAD.encode(text)
+    };
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    let w = world(move |what| match what {
+        "GET drafts/d1" => {
+            // Both reads see the approved text; the edit comes right after them.
+            let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let now = raw(if n < 2 { "Approved" } else { "Edited" });
+            let message = json!({"id":"m0","threadId":"t1","raw":now});
+            Some((200, json!({"id":"d1","message":message})))
+        }
+        "GET threads/t1" => Some((
+            200,
+            json!({"id":"t1","messages":[{"payload":{"headers":[
+                {"name":"From","value":"jane@example.org"}]}}]}),
+        )),
+        "POST drafts/send" | "POST messages/send" => Some((200, json!({"id":"m1"}))),
+        _ => NOT_HERE,
+    });
+    w.send(&Source::Draft("d1"), &yes).unwrap();
+    let (_, body) = w.seen.lock().unwrap().last().cloned().unwrap();
+    // What Gmail delivers: the text in the request, or the draft of that moment without one.
+    let text = crate::parse::decode(s(&body, "raw"));
+    assert!(text.ends_with("\r\n\r\nApproved"), "{body}");
+    assert_eq!(body["threadId"], "t1", "still an answer in its thread");
 }
 
 #[test]
@@ -290,7 +322,7 @@ fn a_draft_whose_answer_was_lost_is_not_sent_again() {
                 let raw = URL_SAFE_NO_PAD.encode(text);
                 Some((200, json!({"id":"d1","message":{"id":"m0","raw":raw}})))
             }
-            "POST drafts/send" => answer.clone(),
+            "POST messages/send" => answer.clone(),
             _ => NOT_HERE,
         });
         let draft = Source::Draft("d1");

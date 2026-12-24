@@ -296,7 +296,7 @@ impl Done {
 
 /// A letter as Gmail gets it, and as the owner reads it.
 struct Ready {
-    /// The Gmail message to submit, or the draft as Gmail holds it.
+    /// The Gmail message to submit; of a draft, the text Gmail held when it was read.
     message: Value,
     letter: Letter,
 }
@@ -381,10 +381,11 @@ impl Desk<'_> {
                 if let Some(id) = draft["message"]["threadId"].as_str() {
                     letter.reply = self.reply(&self.api.thread_headers(id)?, aliases, &letter)?;
                 }
-                Ready {
-                    message: draft,
-                    letter,
+                let mut message = json!({"raw": draft["message"]["raw"]});
+                if letter.reply.is_some() {
+                    message["threadId"] = draft["message"]["threadId"].clone();
                 }
+                Ready { message, letter }
             }
         };
         Ok((ready, primary.unwrap_or_default().to_string()))
@@ -460,12 +461,15 @@ impl Desk<'_> {
             .context(Stopped::NotSent)?;
         note(&format!("Submitting the letter to {}", letter.whom()));
         self.api.finish_within(SUBMITTING);
-        let sent = match source {
-            Source::File { .. } => self.api.submit(ready.message.clone(), true),
-            Source::Draft(draft) => self.api.submit_draft(draft),
-        };
-        match sent {
+        // The approved bytes, a draft's too: by its id alone Gmail sends what it holds by then.
+        // AI-TODO: `submit_draft` should take the message and post {"id", "message"} to
+        // drafts/send, which also removes the draft; call it here for a draft then.
+        let _ = Google::submit_draft;
+        match self.api.submit(ready.message.clone(), true) {
             Ok(response) => {
+                if matches!(source, Source::Draft(_)) {
+                    note("The draft itself stays in Gmail's Drafts: delete it there");
+                }
                 self.record(json!({"action":"send", "ids":[s(&response, "id")],
                     "attempt":id, "hash":hash}));
                 Ok(response)
@@ -494,7 +498,7 @@ impl Desk<'_> {
         if let Source::Draft(id) = source {
             let now = self.api.draft(id)?;
             ensure!(
-                now["message"]["raw"] == ready.message["message"]["raw"],
+                now["message"]["raw"] == ready.message["raw"],
                 "the draft changed in Gmail while it waited for approval: run this again to approve the new text"
             );
         }
